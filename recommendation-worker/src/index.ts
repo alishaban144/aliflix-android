@@ -256,14 +256,16 @@ export default {
     const party = await watchPartyRoute(request, env);
     if (party) return party;
     if (url.pathname === '/health' && request.method === 'GET') {
+      const credentials = tmdbCredentials(env);
       return json({
         status: 'ok',
         service: 'aliflix-recommendations',
         cloudflareAiConfigured: Boolean(env.AI?.run),
         geminiConfigured: hasGeminiCredentials(env),
         groqConfigured: Boolean(env.GROQ_API_KEY),
-        tmdbConfigured: tmdbCredentials(env).length > 0,
-        tmdbApiKeysConfigured: tmdbCredentials(env).filter(credential => credential.kind === 'key').length,
+        tmdbConfigured: credentials.length > 0,
+        tmdbApiKeysConfigured: credentials.filter(credential => credential.kind === 'key').length,
+        tmdbDistinctCredentialsConfigured: credentials.length,
         subdlConfigured: Boolean(env.SUBDL_API_KEY),
         wyzieConfigured: Boolean(env.WYZIE_API_KEY?.trim()),
       });

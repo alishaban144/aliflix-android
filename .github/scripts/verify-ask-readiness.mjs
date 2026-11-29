@@ -39,7 +39,7 @@ async function main(){
  const identity=await json('/v1/party/identity',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
  assert.equal(typeof identity.token,'string');const headers={Authorization:'Bearer '+identity.token};let last='',reported=0;
  const health=await json('/health');
- assert(health.tmdbApiKeysConfigured>=3,`Three distinct TMDB API keys required; production reports ${health.tmdbApiKeysConfigured ?? 0}`);
+ assert(health.tmdbDistinctCredentialsConfigured>=3,`Three distinct TMDB apps required; production reports ${health.tmdbDistinctCredentialsConfigured ?? 0}`);
  const started=Date.now();
  const smoke=await json('/v4/ask/recommendations',{
   method:'POST',headers:{...headers,'content-type':'application/json'},
@@ -48,7 +48,7 @@ async function main(){
  assert(smoke.results?.length>=3,'Short feel-good search returned fewer than three films');
  assert(smoke.results.every(row=>row.mediaType==='movie'&&row.tmdbId>0&&row.posterPath&&row.runtimeMinutes>0&&row.runtimeMinutes<100),
   'Short feel-good search returned a title without a verified runtime under 100 minutes');
- console.log(JSON.stringify({tmdbApiKeysConfigured:health.tmdbApiKeysConfigured,shortFilmCount:smoke.results.length,
+ console.log(JSON.stringify({tmdbCredentials:health.tmdbDistinctCredentialsConfigured,shortFilmCount:smoke.results.length,
   shortFilmLatencyMs:Date.now()-started,pipeline:smoke.metrics?.pipeline}));
  const collections=await awaitAskReadiness({maxWaitMs:Number(process.env.ALIFLIX_ASK_WAIT_MS||0),read:()=>Promise.all(['movie','tv'].map(type=>json('/v4/ask/daily?type='+type,{headers}))),progress:values=>{
   const state=JSON.stringify(values.map((c,i)=>({type:i?'tv':'movie',count:c.results?.length||0,state:c.state,retryAt:c.retryAt})));

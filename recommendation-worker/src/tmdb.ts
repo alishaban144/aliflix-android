@@ -80,14 +80,34 @@ export type TmdbTrendingItem = TmdbListItem & { media_type?: MediaType | 'person
 
 interface TmdbCredential { kind: 'key' | 'token'; value: string }
 
+function readTokenAudience(token: string): string | undefined {
+  try {
+    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const audience = (JSON.parse(atob(payload)) as { aud?: unknown }).aud;
+    return typeof audience === 'string' && /^[a-f0-9]{32}$/i.test(audience) ? audience.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function tmdbCredentials(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'TMDB_READ_ACCESS_TOKEN'>): TmdbCredential[] {
   const keys = Object.entries(env)
     .filter(([name, value]) => /^TMDB_API_KEY(?:S|\d+|_[A-Z0-9]+(?:_[A-Z0-9]+)*)?$/.test(name) && typeof value === 'string')
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([, value]) => (value as string).split(/[\s,]+/).filter(Boolean));
-  const credentials: TmdbCredential[] = [...new Set(keys)].map(value => ({ kind: 'key', value }));
-  const token = env.TMDB_READ_ACCESS_TOKEN?.trim();
-  if (token) credentials.push({ kind: 'token', value: token });
+  const identity = (key: string) => /^[a-f0-9]{32}$/i.test(key) ? key.toLowerCase() : key;
+  const distinct = new Map(keys.map(value => [identity(value), { kind: 'key' as const, value }]));
+  const credentials: TmdbCredential[] = [...distinct.values()];
+  const tokens = Object.entries(env)
+    .filter(([name, value]) => /^TMDB_READ_ACCESS_TOKEN(?:_[A-Z0-9]+)?$/.test(name) && typeof value === 'string')
+    .map(([, value]) => (value as string).trim()).filter(Boolean);
+  const audiences = new Set(distinct.keys());
+  for (const value of new Set(tokens)) {
+    const audience = readTokenAudience(value);
+    if (audience && audiences.has(audience)) continue;
+    if (audience) audiences.add(audience);
+    credentials.push({ kind: 'token', value });
+  }
   return credentials;
 }
 
@@ -100,9 +120,8 @@ export class TmdbClient {
   // provider-retry path stays below Cloudflare Free's 50-subrequest ceiling.
   constructor(env: RecommendationEnv, private readonly budget = 38, private readonly deadline?: AbortSignal) {
     const credentials = tmdbCredentials(env);
-    const keyCount = credentials.filter(credential => credential.kind === 'key').length;
-    const start = Math.floor(Math.random() * keyCount);
-    this.credentials = [...credentials.slice(start, keyCount), ...credentials.slice(0, start), ...credentials.slice(keyCount)];
+    const start = Math.floor(Math.random() * credentials.length);
+    this.credentials = [...credentials.slice(start), ...credentials.slice(0, start)];
   }
   get callsUsed(): number { return this.used; }
   get callsRemaining(): number { return this.budget - this.used; }

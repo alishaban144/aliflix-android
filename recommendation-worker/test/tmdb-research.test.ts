@@ -1,7 +1,7 @@
 import {editorialSeedCandidates,catalogueSuggestions} from '../src/askResearch';
 import {afterEach,expect,it,vi} from 'vitest';
 import {env} from 'cloudflare:test';
-import {TmdbClient} from '../src/tmdb';
+import {TmdbClient,tmdbCredentials} from '../src/tmdb';
 afterEach(()=>vi.restoreAllMocks());
 it('does not retry or start another TMDB call after a rate limit', async () => {
  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', {
@@ -29,6 +29,16 @@ it('tries every distinct configured key after throttling and auth failure within
  await new TmdbClient(bindings).genres('tv');
  expect(upstream).toHaveBeenCalledTimes(4);
  expect(keys.at(-1)).toBe('third');
+});
+it('counts an API key and a TMDB read token from its same app once', () => {
+ const apiKey = '1'.repeat(32);
+ const token = (aud: string) => 'header.' + btoa(JSON.stringify({ aud })).replace(/=+$/, '') + '.signature';
+ const bindings = {
+  TMDB_API_KEY: apiKey,
+  TMDB_READ_ACCESS_TOKEN: token(apiKey),
+  TMDB_READ_ACCESS_TOKEN_2: token('2'.repeat(32)),
+ };
+ expect(tmdbCredentials(bindings).map(credential => credential.kind)).toEqual(['key', 'token']);
 });
 it('research fetches only structured details and TV identifiers, leaving full title pages unchanged',async()=>{
  const urls:string[]=[];
