@@ -2084,12 +2084,15 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
 
     private fun startStandaloneSpokenDiscovery() {
-        if (!state.value.sending || recommendationRequestTurn == userTurn.get()) return
+        val turn = userTurn.get()
+        if (!permitted || !state.value.sending || speechInputTurn != turn || recommendationRequestTurn == turn ||
+            recommendationResultTurn == turn || pendingAnswerNeedsTitle || awaitingToolAnswer) return
         val question = currentQuestion()
         if (!talkDiscoveryQuestion(question, state.value.cards.group.isNotEmpty())) return
         commitQuestion()
+        val wasLookingUp = recommendationLookup
         recommendationLookup = true
-        startNativeRecommendations()
+        if (!startNativeRecommendations()) recommendationLookup = wasLookingUp
     }
 
     /** Own the lookup if Live finishes without dispatching it. The same pool,
