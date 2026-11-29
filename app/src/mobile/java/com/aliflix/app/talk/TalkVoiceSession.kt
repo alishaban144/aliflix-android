@@ -2158,9 +2158,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 tools.remove(key)
                 if (TalkPlayerConnection.current() == null && recommendationPool.isNotEmpty()) {
                     publishVoiceCards(turn, recommendationPool, recommendationCount)
-                    // Give the provider's current turn a brief boundary. The
-                    // result is already on screen even if it never arrives.
-                    withTimeoutOrNull(900) { while (socketReady && (generationOpen || speaking)) delay(25) }
+                    // The cards stay visible while the current audio turn drains.
+                    withTimeoutOrNull(2_000) { while (socketReady && !continuationIsIdle()) delay(25) }
                     if (turn == userTurn.get() && !closed) commitSynthesizedVoicePresentation(turn, epoch)
                     return@launch
                 }
@@ -2201,6 +2200,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             pendingTitles.isEmpty() || TalkPlayerConnection.current() != null) return false
         val script = recommendationReply?.optString("speechText")?.takeIf(String::isNotBlank) ?: return false
         recommendationDelivery.clear()
+        endOfAudio = true
         pendingAnswerNeedsTitle = false
         awaitingToolAnswer = false
         pendingToolReply = null
@@ -2211,9 +2211,12 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         persistHistory()
         return true
     }
-    private fun emitContinuation(text:String) {
-        check(!generationOpen&&!remoteSpeechActive&&!speaking){"A continuation cannot replace active speech"}
+    private fun continuationIsIdle() = !generationOpen && !remoteSpeechActive && !speaking
+
+    private fun emitContinuation(text:String): Boolean {
+        if (!socketReady || !continuationIsIdle()) return false
         emit(JSONObject().put("clientContent",JSONObject().put("turns",JSONArray().put(JSONObject().put("role","user").put("parts",JSONArray().put(JSONObject().put("text",text))))).put("turnComplete",true)))
+        return true
     }
     private fun enqueueAudio(bytes:ByteArray,ticket:Long) {
         require(bytes.size%2==0){"PCM16 requires complete samples"}
@@ -2306,13 +2309,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val reply=JSONObject().put("status","approved").put("results",JSONArray(chosen.map{it.json()})).put("speechText",spoken)
         recommendationReply=reply;pendingToolReply=reply
         hydrateCards(chosen.filter{it.posterPath==null},turn,ticket)
-        if(socketReady) {
-            emitContinuation("Read EXACTLY this approved recommendation answer now, with no introduction or additions: $spoken")
+        if(emitContinuation("Read EXACTLY this approved recommendation answer now, with no introduction or additions: $spoken")) {
             answerDeadline.awaiting(6500)
         } else {
+            recommendationDelivery.clear()
+            endOfAudio = true
+            outputText="";assistantLine=-1;turnHasAudio=false;responseTurn=-1L
             addLine(TalkLine("assistant",spoken,finalReferences,titles=chosen))
             awaitingToolAnswer=false;pendingAnswerNeedsTitle=false;pendingToolReply=null;presentationDelivered=true
+            answerDeadline.clear()
             update{it.copy(sending=false,answerComplete=true,phase=if(muted)"Muted" else "Listening")}
+            debugTurnCompleteAt=SystemClock.elapsedRealtime()
             persistHistory()
         }
     }
