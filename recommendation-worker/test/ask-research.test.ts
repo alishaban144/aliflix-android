@@ -680,7 +680,8 @@ it('shares pinned-model research across Android aliases without merging taste or
  expect(JSON.stringify(researchCacheIdentity(input))).not.toBe(JSON.stringify(researchCacheIdentity({...mobile,filters:{...mobile.filters,originalLanguage:'de'}})));
 });
 // The runtime-constrained route must work even with all generation providers down.
-it('returns verified feel-good films under 100 minutes directly from TMDB', async () => {
+it.each(['Feel-good movies under 100 min', 'Make me three feel good movies under one hundred minutes.'])(
+ 'returns verified feel-good films directly from TMDB for %s', async (query) => {
  const service = (env as unknown as RecommendationEnv).ASK_RESEARCH.getByName('feel-good-runtime-' + crypto.randomUUID());
  const calls: string[] = [];
  await runInDurableObject(service, async (instance) => {
@@ -705,7 +706,7 @@ it('returns verified feel-good films under 100 minutes directly from TMDB', asyn
   });
   try {
    const result = await (instance as AskResearch).recommend('fixture', {
-    requestId: crypto.randomUUID(), mode: 'describe', mediaType: 'movie', query: 'Feel-good movies under 100 min',
+    requestId: crypto.randomUUID(), mode: 'describe', mediaType: 'movie', query,
     aiModel: 'gemini-4-hydrogen', pageSize: 6,
    });
    expect(result.results.map(row => row.runtimeMinutes)).toEqual([96, 92]);

@@ -18,7 +18,7 @@ import type {
 } from "./types";
 import { ServiceError } from "./types";
 import { createCursor, parseCursor } from './session';
-import { discoveryConstraints } from './discoveryConstraints';
+import { discoveryConstraints, normalizeSpokenRuntime } from './discoveryConstraints';
 import { discoveryParams, validDiscoveryItem } from './discover';
 import { simpleTalkDiscoveryGenres } from './talkIntent';
 
@@ -66,7 +66,8 @@ export function catalogueDiscoveryPlan(query: string) {
     hindi: 'hi', tamil: 'ta', telugu: 'te', malayalam: 'ml', kannada: 'kn' };
   const moodWord = mood.exec(query)?.[1].toLowerCase();
   const languageName = language.exec(query)?.[1].toLowerCase();
-  const genres = simpleTalkDiscoveryGenres(query.replace(runtime, ' ').replace(mood, ' ').replace(language, ' '));
+  const plainQuery = normalizeSpokenRuntime(query).replace(/\b(?:make|pick)\s+(?:me|us)\b|\b(?:a )?list of\b/gi, ' ');
+  const genres = simpleTalkDiscoveryGenres(plainQuery.replace(runtime, ' ').replace(mood, ' ').replace(language, ' '));
   if (genres === null) return null;
   const category = moodWord?.startsWith('mind') ? 'mind-bending' : moodWord && !moodWord.startsWith('hidden') ? 'feel-good' : undefined;
   return { genres, category, hiddenGems: moodWord?.startsWith('hidden') === true, language: languageName ? languages[languageName] : undefined } as const;

@@ -43,7 +43,7 @@ async function main(){
  const started=Date.now();
  const smoke=await json('/v4/ask/recommendations',{
   method:'POST',headers:{...headers,'content-type':'application/json'},
-  body:JSON.stringify({requestId:randomUUID(),mode:'describe',query:'Feel-good movies under 100 min',mediaType:'movie',pageSize:6}),
+  body:JSON.stringify({requestId:randomUUID(),mode:'describe',query:'Make me three feel good movies under one hundred minutes.',mediaType:'movie',pageSize:6}),
  });
  assert(smoke.results?.length>=3,'Short feel-good search returned fewer than three films');
  assert(smoke.results.every(row=>row.mediaType==='movie'&&row.tmdbId>0&&row.posterPath&&row.runtimeMinutes>0&&row.runtimeMinutes<100),

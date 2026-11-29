@@ -75,7 +75,7 @@ export function simpleTalkDiscoveryGenres(query:string,now=new Date()):string[]|
  const genres:string[]=[];
  const patterns:Array<[RegExp,string]>=[[/\b(?:science fiction|sci fi|scifi)\b/g,'Science Fiction'],[/\bhorror\b/g,'Horror'],[/\bthrillers?\b/g,'Thriller'],[/\bcomed(?:y|ies)\b/g,'Comedy'],[/\bdramas?\b/g,'Drama'],[/\baction\b/g,'Action'],[/\bcrime\b/g,'Crime'],[/\bromance\b/g,'Romance'],[/\bdocumentar(?:y|ies)\b/g,'Documentary']];
  for(const [pattern,genre] of patterns)rest=rest.replace(pattern,()=>{genres.push(genre);return ' ';});
- rest=rest.replace(/\b(?:i|we|what|should|would|like|you|can|could|please|instead|suggest|suggestions|recommend|recommendations|find|give|me|us|a|an|the|some|one|two|three|[1-9][0-9]?|recent|latest|new|released|releases|movies?|films?|series|shows?|include|their|release|years?|to|watch|for|from|between|with|today|now|tonight|something|best|good|top)\b/g,'').replace(/[\s,.!?;:+]/g,'');
+ rest=rest.replace(/\b(?:i|we|what|should|would|like|you|can|could|please|instead|suggest|suggestions|recommend|recommendations|find|give|show|pick|me|us|a|an|the|some|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|[1-9][0-9]?|recent|latest|new|released|releases|movies?|films?|series|shows?|include|their|release|years?|to|watch|for|from|between|with|today|now|tonight|something|best|good|top)\b/g,'').replace(/[\s,.!?;:+]/g,'');
  return rest||new Set(genres).size>1?null:genres;
 }
 
