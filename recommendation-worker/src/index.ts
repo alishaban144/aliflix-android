@@ -22,7 +22,7 @@ import { lookupOmdb, omdbCacheKey, parseOmdbLookup } from './omdb';
 export { CatalogueHome } from './catalogueCache';
 import { downloadSubdlSubtitle, searchSubdlSubtitles } from './subdl';
 import { downloadWyzieSubtitle, isWyzieSubtitleToken, searchWyzieSubtitles } from './wyzie';
-import { TmdbClient } from './tmdb';
+import { TmdbClient, tmdbCredentials } from './tmdb';
 import { subtitleAudioTiming } from './subtitleAudio';
 
 export { RecommendationSession };
@@ -262,7 +262,8 @@ export default {
         cloudflareAiConfigured: Boolean(env.AI?.run),
         geminiConfigured: hasGeminiCredentials(env),
         groqConfigured: Boolean(env.GROQ_API_KEY),
-        tmdbConfigured: Boolean(env.TMDB_API_KEY || env.TMDB_READ_ACCESS_TOKEN),
+        tmdbConfigured: tmdbCredentials(env).length > 0,
+        tmdbApiKeysConfigured: tmdbCredentials(env).filter(credential => credential.kind === 'key').length,
         subdlConfigured: Boolean(env.SUBDL_API_KEY),
         wyzieConfigured: Boolean(env.WYZIE_API_KEY?.trim()),
       });

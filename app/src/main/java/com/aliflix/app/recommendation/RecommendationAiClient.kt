@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.collect
 import okhttp3.Call
 import okhttp3.Callback
@@ -146,7 +147,35 @@ class RecommendationAiClient(
             "search/catalogue?query=${URLEncoder.encode(query.trim(), "UTF-8")}"
         val exclusions = excludedTmdbIds.filter { it > 0 }.take(500).joinToString(",")
         val exclusionQuery = if (exclusions.isBlank()) "" else "&exclude=$exclusions"
-        JSONObject(getJson("$baseUrl/v3/$endpoint&type=$type&page=$page$exclusionQuery"))
+        val url = "$baseUrl/v3/$endpoint&type=$type&page=$page$exclusionQuery"
+        val cache = metadataCacheDir?.takeIf {
+            page == 1 && exclusions.isEmpty() && category in setOf("trending", "new", "top-rated", "mind-bending", "feel-good", "dark", "fast-paced")
+        }?.let { java.io.File(it, "discover-$category-$type.json") }
+        if (cache == null) return@withContext JSONObject(getJson(url))
+
+        val age = System.currentTimeMillis() - cache.lastModified()
+        val atomicCache = android.util.AtomicFile(cache)
+        val saved = if (age in 0..7L * 86_400_000) runCatching {
+            JSONObject(atomicCache.readFully().decodeToString()).takeIf { it.optJSONArray("results")?.length() ?: 0 > 0 }
+        }.getOrNull() else null
+        if (saved != null && age < 15 * 60_000) return@withContext saved
+
+        val fresh = try {
+            withTimeoutOrNull(6_500) { JSONObject(getJson(url)) }
+        } catch (error: RecommendationAiClientException) {
+            saved ?: throw error
+        } ?: saved ?: throw RecommendationAiClientException(message = "Catalogue request timed out")
+        if (fresh !== saved && (fresh.optJSONArray("results")?.length() ?: 0) > 0) runCatching {
+            cache.parentFile?.mkdirs()
+            val stream = atomicCache.startWrite()
+            try {
+                stream.write(fresh.toString().encodeToByteArray())
+                atomicCache.finishWrite(stream)
+            } catch (error: IOException) {
+                atomicCache.failWrite(stream)
+            }
+        }
+        fresh
     }
 
     suspend fun searchCompanies(query: String): List<ProductionCompanyFilter> = withContext(ioDispatcher) {

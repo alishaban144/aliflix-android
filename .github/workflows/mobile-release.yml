@@ -271,6 +271,7 @@ jobs:
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN"
           secret_names="$(npx wrangler secret list --format json)"
+          jq -c '[.[] | .name | select(test("^TMDB_(API_KEY|READ_ACCESS_TOKEN)"))]' <<< "$secret_names"
           if ! jq -e 'any(.[]; .name == "OMDB_API_KEY")' <<< "$secret_names" >/dev/null; then
             if [[ -z "$OMDB_RELEASE_KEY" ]]; then
               echo '::error::Set OMDB_API_KEY on the production Worker or add it as a GitHub Actions secret.'

@@ -187,22 +187,6 @@ internal fun RecentRail(
                                 ),
                             ),
                     )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp)
-                            .clip(AliflixCorners.Small)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.82f))
-                            .padding(horizontal = AliflixSpacing.Small, vertical = 5.dp),
-                    ) {
-                        Text(
-                            text = "RECENT",
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 1.0.sp,
-                        )
-                    }
                     if (progress != null) {
                         val remainingMinutes = ((progress.durationSeconds - progress.positionSeconds).coerceAtLeast(0.0) / 60.0).toInt()
                         Box(

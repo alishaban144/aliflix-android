@@ -19,6 +19,8 @@ import type {
 import { ServiceError } from "./types";
 import { createCursor, parseCursor } from './session';
 import { discoveryConstraints } from './discoveryConstraints';
+import { discoveryParams, validDiscoveryItem } from './discover';
+import { simpleTalkDiscoveryGenres } from './talkIntent';
 
 const DAY = 86_400_000;
 const Taste = z
@@ -56,6 +58,19 @@ type AskRequest = z.infer<typeof AskRequestSchema>;
 // pipeline has its own result identity so older cached results cannot win.
 export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined});
 const usesHydrogen=(request:AskRequest)=>(request.aiModel||request.geminiModel)==='gemini-4-hydrogen'&&!request.candidateHints?.length;
+export function catalogueDiscoveryPlan(query: string) {
+  const runtime = /\b(?:under|less than|at most|max(?:imum)?|no longer than)\s+\d{1,3}\s*(?:minutes?|mins?|hours?|hrs?|h)\b/gi;
+  const mood = /\b(feel[- ]good|uplifting|mind[- ]bending|hidden gems?)\b/i;
+  const language = /\b(Korean|Japanese|French|Spanish|German|Hindi|Tamil|Telugu|Malayalam|Kannada)\b/i;
+  const languages: Record<string, string> = { korean: 'ko', japanese: 'ja', french: 'fr', spanish: 'es', german: 'de',
+    hindi: 'hi', tamil: 'ta', telugu: 'te', malayalam: 'ml', kannada: 'kn' };
+  const moodWord = mood.exec(query)?.[1].toLowerCase();
+  const languageName = language.exec(query)?.[1].toLowerCase();
+  const genres = simpleTalkDiscoveryGenres(query.replace(runtime, ' ').replace(mood, ' ').replace(language, ' '));
+  if (genres === null) return null;
+  const category = moodWord?.startsWith('mind') ? 'mind-bending' : moodWord && !moodWord.startsWith('hidden') ? 'feel-good' : undefined;
+  return { genres, category, hiddenGems: moodWord?.startsWith('hidden') === true, language: languageName ? languages[languageName] : undefined } as const;
+}
 const generationIdentity=(request:AskRequest)=>({
   ...researchCacheIdentity(request),
   ...(usesHydrogen(request)?{generationModel:'gemini-4-hydrogen'}:{}),
@@ -847,22 +862,34 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
     excludedTitles: string[],
     limit: number,
   ): Promise<RecommendationResult[]> {
+    const plan = catalogueDiscoveryPlan(query);
+    if (!plan) return [];
     try {
-      const deadline = Date.now() + 4500;
+      const deadline = Date.now() + 5_000;
       const filters = researchFilters(type, planFilters(rawFilters), RecommendationFiltersSchema.parse({}), query);
-      const tmdb = new TmdbClient(this.env, 6, AbortSignal.timeout(4500));
+      if (plan.language && filters.originalLanguage && filters.originalLanguage !== plan.language) return [];
+      filters.originalLanguage ??= plan.language;
+      const tmdb = new TmdbClient(this.env, 32, AbortSignal.timeout(5_000));
       const genres = await this.genreMap(type, deadline);
+      if (!genres.size) return [];
       const genreIdByName = new Map([...genres.entries()].map(([id, name]) => [normalize(name), id]));
+      filters.includedGenres = [...new Set([...filters.includedGenres, ...plan.genres.map(genre =>
+        type === 'tv' && genre === 'Science Fiction' ? 'Sci-Fi & Fantasy' : genre)])];
       const includeIds = filters.includedGenres.map((g) => genreIdByName.get(normalize(g))).filter((v): v is number => !!v);
       const excludeIds = filters.excludedGenres.map((g) => genreIdByName.get(normalize(g))).filter((v): v is number => !!v);
       const today = new Date().toISOString().slice(0, 10);
+      const moodParams = plan.category ? discoveryParams(plan.category, type, 1, today, true) : {};
       const params: Record<string, string | number | boolean | undefined> = {
+        ...moodParams,
         page: 1,
         sort_by: filters.minimumTmdbRating && filters.minimumTmdbRating >= 7.5 ? "vote_average.desc" : "popularity.desc",
-        "vote_count.gte": 80,
-        "vote_average.gte": filters.minimumTmdbRating ?? 6.4,
+        "vote_count.gte": plan.hiddenGems ? 40 : 80,
+        "vote_count.lte": plan.hiddenGems ? 800 : undefined,
+        "vote_average.gte": filters.minimumTmdbRating ?? (plan.hiddenGems ? 7 : 6.4),
         ...(includeIds.length ? { with_genres: includeIds.join(",") } : {}),
-        ...(excludeIds.length ? { without_genres: excludeIds.join(",") } : {}),
+        ...(excludeIds.length ? { without_genres: [moodParams.without_genres, ...excludeIds].filter(Boolean).join(",") } : {}),
+        "with_runtime.gte": filters.minimumRuntimeMinutes,
+        "with_runtime.lte": filters.maximumRuntimeMinutes,
         ...(filters.originalLanguage ? { with_original_language: filters.originalLanguage } : {}),
         ...(filters.originCountries.length ? { with_origin_country: filters.originCountries.join("|") } : {}),
         ...(type === "tv"
@@ -875,19 +902,33 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
               "primary_release_date.lte": filters.maximumYear ? `${filters.maximumYear}-12-31` : today,
             }),
       };
-      const page = await tmdb.discover(type, params).catch(() => tmdb.trending(type, 1));
+      const pages = await Promise.allSettled([tmdb.discover(type, params), tmdb.discover(type, {...params, page: 2})]);
       const titleKey = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
       const blockedIds = new Set(excludedIds);
       const blockedTitles = new Set(excludedTitles.map(titleKey));
       const seen = new Set<number>();
-      return page.results
-        .flatMap((item) => {
-          if (!item.poster_path || blockedIds.has(item.id) || seen.has(item.id)) return [];
-          const c = toCandidate(item, type, genres);
-          if (!c || blockedTitles.has(titleKey(c.title))) return [];
-          if (!passesHardFilters(c, filters)) return [];
-          seen.add(item.id);
-          return [{
+      const candidates = pages.flatMap(page => page.status === 'fulfilled' ? page.value.results : []).flatMap(item => {
+        if (item.adult || !item.poster_path || blockedIds.has(item.id) || seen.has(item.id)) return [];
+        if (plan.category && !validDiscoveryItem(item, type, plan.category, today)) return [];
+        if (plan.hiddenGems && ((item.vote_count ?? 0) < 40 || (item.vote_count ?? 0) > 800 || (item.vote_average ?? 0) < 7)) return [];
+        const c = toCandidate(item, type, genres);
+        if (!c?.releaseDate || blockedTitles.has(titleKey(c.title))) return [];
+        seen.add(item.id);
+        return [c];
+      });
+      const needsDetails = Boolean(filters.minimumRuntimeMinutes || filters.maximumRuntimeMinutes || filters.seriesStatus ||
+        filters.productionCompanyIds.length || type === 'movie' && filters.originCountries.length);
+      const results: RecommendationResult[] = [];
+      for (let at = 0; at < candidates.length && results.length < limit; at += 6) {
+        if (Date.now() >= deadline || needsDetails && tmdb.callsRemaining <= 0) break;
+        const batch = await Promise.all(candidates.slice(at, at + 6).map(async c => {
+          if (needsDetails) {
+            const detail = await tmdb.researchDetails(type, c.tmdbId).catch(() => null);
+            if (!detail) return null;
+            mergeDetails(c, detail);
+          }
+          if (!passesHardFilters(c, filters)) return null;
+          return {
             tmdbId: c.tmdbId,
             mediaType: type,
             title: c.title,
@@ -895,6 +936,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
             posterPath: c.posterPath,
             backdropPath: c.backdropPath,
             releaseDate: c.releaseDate,
+            runtimeMinutes: c.runtimeMinutes,
+            status: c.status,
             genres: c.genres,
             originalLanguage: c.originalLanguage,
             originCountries: c.originCountries,
@@ -902,11 +945,13 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
             tmdbVoteCount: c.tmdbVoteCount,
             matchLevel: "Relevant" as const,
             finalScore: 0,
-            matchReasons: [c.genres.slice(0, 2).join(" · ") || "Verified catalogue pick"],
+            matchReasons: [],
             retrievalSources: [`https://www.themoviedb.org/${type}/${c.tmdbId}`],
-          }];
-        })
-        .slice(0, Math.max(1, Math.min(24, limit)));
+          };
+        }));
+        results.push(...batch.filter(row => row !== null));
+      }
+      return results.slice(0, Math.max(1, Math.min(24, limit)));
     } catch {
       return [];
     }
@@ -960,7 +1005,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       if(hasMore)this.put('page:'+sessionId+':'+nextOffset,{seen:all},30*60000);
       const nextCursor=hasMore?await createCursor(this.env.CURSOR_SIGNING_SECRET,{v:1,sessionId,requestId:request.requestId,fingerprint,offset:nextOffset}):null;
       const page={...result,results,totalResults:all.length,hasMore,nextCursor};
-      this.put(pageKey,page,30*60000);return page;
+      if (results.length) this.put(pageKey,page,30*60000);
+      return page;
     });
   }
   async recommend(owner:string,raw:unknown):Promise<ResearchResult>{return this.recommendationPage(owner,raw);}
@@ -1059,6 +1105,24 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const anchorPromise=Promise.all(anchors.map(a=>this.env.ASK_RESEARCH.getByName(`anchor:${a.mediaType}:${a.tmdbId}`).anchorContext(a.mediaType,a.tmdbId).catch(()=>({...a,year:'',creators:[] as string[],originalTitle:a.title}))));
       const query=[request.previousQuery,request.query,request.refinementQuery].filter(Boolean).join('\n');
       const effectiveFilters=researchFilters(request.mediaType,request.filters,RecommendationFiltersSchema.parse({}),query);
+      const excluded=new Set([...request.library.filter(v=>v.type===request.mediaType&&(v.kind==='dislike'||request.mode!=='similar'&&v.kind!=='saved')).map(v=>v.id),...anchors.filter(a=>a.mediaType===request.mediaType).map(a=>a.tmdbId)]);
+      const cataloguePlan = catalogueDiscoveryPlan(query);
+      const catalogue = request.mode === 'describe' && !anchors.length && !request.candidateHints?.length && cataloguePlan &&
+        (cataloguePlan.category || cataloguePlan.hiddenGems || cataloguePlan.language || cataloguePlan.genres.length || effectiveFilters.maximumRuntimeMinutes)
+        ? this.tmdbFallback(request.mediaType, query, effectiveFilters, [...excluded], effectiveFilters.excludedTitles, request.pageSize)
+        : undefined;
+      if (catalogue) {
+        const results = await boundedInference(catalogue, signal, 3600).catch(() => []);
+        if (results.length) {
+          const elapsedMs = Date.now() - started;
+          const value: ResearchResult = { results, cached: false, metrics: {
+            ...usage, pipeline: 'tmdb-catalogue', elapsedMs, firstResultsMs: elapsedMs, geminiCalls: 0,
+            verified: results.length, accepted: results.length,
+          } };
+          this.put(key, value, 300_000);
+          return value;
+        }
+      }
       const relatedPromise=request.mode==='similar'?Promise.all(anchors.map(async a=>{
         try{return await this.env.ASK_RESEARCH.getByName(`anchor:${a.mediaType}:${a.tmdbId}`).relatedPicks(a.mediaType,a.tmdbId);}catch{return [] as RelatedPick[];}
       })).then(rows=>rows.flat().sort((a,b)=>Number(!!b.sharedCreator)-Number(!!a.sharedCreator)).slice(0,16)):Promise.resolve([] as RelatedPick[]);
@@ -1083,7 +1147,6 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const fastResolve=usesHydrogen(request)&&!needsDetails;
       // Similar is a comparison catalogue: watching/liking a strong match does
       // not make it dissimilar. Explicit dislikes and filters still exclude it.
-      const excluded=new Set([...request.library.filter(v=>v.type===request.mediaType&&(v.kind==='dislike'||request.mode!=='similar'&&v.kind!=='saved')).map(v=>v.id),...anchors.filter(a=>a.mediaType===request.mediaType).map(a=>a.tmdbId)]);
       const matched=new Map<number,RecommendationResult>();
       const published:RecommendationResult[]=[];
       const reasons=new Map<number,string>();
@@ -1160,16 +1223,20 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       }
       catch(error){
         remaining(signal);
-        // A search-page mention is not a curated match. Only the actual
-        // catalogue's creative relationships survive a curator outage.
-        if(!related.length)throw error;
+        const relationships = hydrogen ? await boundedInference(relatedPromise, signal, 800).catch(() => []) : related;
+        if (!relationships.length) {
+          const results = await catalogue;
+          if (!results?.length) throw error;
+          const elapsedMs = Date.now() - started;
+          return { results, cached: false, metrics: { ...usage, pipeline: 'tmdb-catalogue', elapsedMs, verified: results.length, accepted: results.length } };
+        }
         picks=[];
         usage.pipeline='tavily-tmdb';
-        picks.forEach(enqueue);
-        console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:related.length}));
+        if (hydrogen) relationships.forEach((pick, index) => enqueue(pick, index));
+        console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:relationships.length}));
       }
       usage.generated=picks.length;
-      flush();await Promise.all(lanes);
+      flush();await Promise.allSettled(lanes);
       remaining(signal);
       const results=snapshot();
       usage.elapsedMs=Date.now()-started;usage.firstResultsMs??=usage.elapsedMs;usage.verified=results.length;usage.accepted=results.length;

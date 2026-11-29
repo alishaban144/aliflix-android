@@ -9,6 +9,7 @@ import { TalkContextSchema, TalkContext, KnowledgeSchema, KnowledgeRequest, expl
 import { issueLiveToken, TALK_MODEL, TALK_VOICE, boundedJson } from './talkProviders';
 import { talkRecommendationPolicy, cachedTalkDiscovery, canRetainTalkResearch, talkRecommendationQuery, talkRecommendationCount, talkChatRecommendationCount, talkSeriesStatus, refineTalkCollection, simpleTalkDiscoveryGenres } from './talkIntent';
 import { TalkChat, TalkChatsRequestSchema, talkChatAccountOwner } from './talkChats';
+import { TmdbClient, tmdbCredentials } from './tmdb';
 import { ScenePacketSchema, observePlayerScene } from './talkSceneEvidence';
 import {StoryRequestSchema,retrieveStorySources,understandPlayerStory,playerStoryResearch,preparePlayerStoryEvidence,type StoryRequest,type StorySources} from './talkStory';
 const MINUTE=60000,DAY=86400000;
@@ -241,15 +242,12 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   const existing=this.read<unknown>(cacheKey);if(existing)return existing;
   if(++state.calls>48)throw Error('TOOL_LIMIT');this.put('live:'+session,state,state.expires);
   const signal=AbortSignal.timeout(3500);
+  const tmdb=new TmdbClient(this.env,12,signal);
   // Catalogue cards need not carry IMDb IDs. Resolve only external identity,
   // never catalogue titles/overviews, and only when personal context is asked for.
   if(!state.context.imdbId&&state.context.id&&state.context.type) {
    try {
-    const url=new URL(`https://api.themoviedb.org/3/${state.context.type}/${state.context.id}/external_ids`);
-    const headers:Record<string,string>={accept:'application/json'};
-    if(this.env.TMDB_READ_ACCESS_TOKEN)headers.Authorization='Bearer '+this.env.TMDB_READ_ACCESS_TOKEN;
-    else if(this.env.TMDB_API_KEY)url.searchParams.set('api_key',this.env.TMDB_API_KEY);
-    const external=await boundedJson(await fetch(url,{headers,signal}),8192) as {imdb_id?:unknown};
+    const external=await tmdb.externalIds(state.context.type,state.context.id);
     if(typeof external.imdb_id==='string'&&/^tt\d{1,12}$/.test(external.imdb_id)) {
      const current=this.read<Session>('live:'+session);if(!current)throw Error('SESSION_EXPIRED');
      current.context.imdbId=external.imdb_id;state.context=current.context;this.put('live:'+session,current,current.expires);
@@ -269,11 +267,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
      const key=`identity:${item.type}:${item.id}`;
      imdbId=this.read<string>(key);
      if(!imdbId)try {
-      const url=new URL(`https://api.themoviedb.org/3/${item.type}/${item.id}/external_ids`);
-      const headers:Record<string,string>={accept:'application/json'};
-      if(this.env.TMDB_READ_ACCESS_TOKEN)headers.Authorization='Bearer '+this.env.TMDB_READ_ACCESS_TOKEN;
-      else if(this.env.TMDB_API_KEY)url.searchParams.set('api_key',this.env.TMDB_API_KEY);
-      const external=await boundedJson(await fetch(url,{headers,signal}),8192) as {imdb_id?:unknown};
+      const external=await tmdb.externalIds(item.type,item.id);
       if(typeof external.imdb_id==='string'&&/^tt\d{1,12}$/.test(external.imdb_id)) {
        imdbId=external.imdb_id;
        if(!this.read<Session>('live:'+session))throw Error('SESSION_EXPIRED');
@@ -342,9 +336,9 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   const narrowed=chat&&inherited?refineTalkCollection(state.recommendationCollection||[],question||q.query)?.filter(value=>!(q.excludeTitles||[]).includes(value.title)).slice(0,q.count):null;
   const excludedTitles=[...new Set([...(state.context.recentSuggestions||[]),...(q.excludeTitles||[]),
    ...(inherited&&!narrowed?.length?(state.selection||[]).filter(v=>v.mediaType===q.mediaType).map(v=>v.title):[])])];
-  let anchors=chat&&inherited?state.recommendationAnchors:undefined;
-  if(!narrowed?.length&&chat&&q.canonicalAnchors?.length)anchors=q.canonicalAnchors;
-  else if(!narrowed?.length&&chat&&q.similarTo?.length){
+  let anchors=inherited?state.recommendationAnchors:undefined;
+  if(!narrowed?.length&&q.canonicalAnchors?.length)anchors=q.canonicalAnchors;
+  else if(!narrowed?.length&&q.similarTo?.length){
    const pages=await Promise.all(q.similarTo.map(name=>{
     const edition=/^(.+?)\s*\(((?:18|19|20)\d{2})\)$/.exec(name);
     return this.titles(session,{titles:[edition?edition[1].trim():name],year:edition?Number(edition[2]):undefined});
@@ -466,7 +460,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
     .flatMap(e=>e.text.match(/\b(?:1\d{3}|2\d{3})\b/g)||[]))].slice(0,32),
    rule:'For episode events, paraphrase only the attached source. Do not introduce other years, meetings or journeys from remembered series knowledge. A year mentioned here is not by itself evidence of a scene.'
   }:undefined;
-  const card=this.env.TMDB_READ_ACCESS_TOKEN||this.env.TMDB_API_KEY?await this.env.ASK_RESEARCH.getByName('talk-title:'+q.kind+':'+(q.tmdbId||q.title)).identity(q.kind,q.title,q.year||0,q.tmdbId,Date.now()+2500).catch(()=>null):null;
+  const card=tmdbCredentials(this.env).length?await this.env.ASK_RESEARCH.getByName('talk-title:'+q.kind+':'+(q.tmdbId||q.title)).identity(q.kind,q.title,q.year||0,q.tmdbId,Date.now()+2500).catch(()=>null):null;
   const titles=card?[{tmdbId:card.tmdbId,mediaType:card.mediaType,title:card.title,originalTitle:card.originalTitle,year:card.releaseDate?.slice(0,4),posterPath:card.posterPath}]:established?[established]:[];
   if(cached)return {titles,model:TALK_MODEL,voice:state.context.voice||TALK_VOICE,episodeScope:episodeScope(cached),evidence:cached,cached:true,instruction:grounding,boundary:allowPlot?'requested title/episode only':'No unviewed plot details; answer reliable general knowledge naturally',unavailable:!cached.length};
   if(++state.calls>24)throw Error('TOOL_LIMIT');

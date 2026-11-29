@@ -74,7 +74,7 @@ export function passesHardFilters(candidate: Candidate, filters: RecommendationF
   if (filters.maximumYear && year! > filters.maximumYear) return false;
   if (filters.originalLanguage && candidate.originalLanguage !== filters.originalLanguage) return false;
   if (filters.originCountries.length && !filters.originCountries.some(country => candidate.originCountries.includes(country))) return false;
-  if ((filters.minimumRuntimeMinutes !== undefined || filters.maximumRuntimeMinutes !== undefined) && candidate.runtimeMinutes === undefined) return false;
+  if ((filters.minimumRuntimeMinutes !== undefined || filters.maximumRuntimeMinutes !== undefined) && !(Number.isFinite(candidate.runtimeMinutes) && candidate.runtimeMinutes! > 0)) return false;
   if (filters.minimumRuntimeMinutes && candidate.runtimeMinutes! < filters.minimumRuntimeMinutes) return false;
   if (filters.maximumRuntimeMinutes && candidate.runtimeMinutes! > filters.maximumRuntimeMinutes) return false;
   const genres = new Set(candidate.genres.map(normalize));

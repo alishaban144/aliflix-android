@@ -1,5 +1,6 @@
 /** Publication gate. Empty collections may request the bounded server bootstrap. */
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 function verifyCollection(collection,type,now){
  const items=collection.results||[];
@@ -37,6 +38,18 @@ async function main(){
  async function json(path,options={}){const r=await fetch(base+path,{...options,signal:AbortSignal.timeout(15000)});assert(r.ok,`${path}: HTTP ${r.status}`);return r.json();}
  const identity=await json('/v1/party/identity',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
  assert.equal(typeof identity.token,'string');const headers={Authorization:'Bearer '+identity.token};let last='',reported=0;
+ const health=await json('/health');
+ assert(health.tmdbApiKeysConfigured>=3,`Three distinct TMDB API keys required; production reports ${health.tmdbApiKeysConfigured ?? 0}`);
+ const started=Date.now();
+ const smoke=await json('/v4/ask/recommendations',{
+  method:'POST',headers:{...headers,'content-type':'application/json'},
+  body:JSON.stringify({requestId:randomUUID(),mode:'describe',query:'Feel-good movies under 100 min',mediaType:'movie',pageSize:6}),
+ });
+ assert(smoke.results?.length>=3,'Short feel-good search returned fewer than three films');
+ assert(smoke.results.every(row=>row.mediaType==='movie'&&row.tmdbId>0&&row.posterPath&&row.runtimeMinutes>0&&row.runtimeMinutes<100),
+  'Short feel-good search returned a title without a verified runtime under 100 minutes');
+ console.log(JSON.stringify({tmdbApiKeysConfigured:health.tmdbApiKeysConfigured,shortFilmCount:smoke.results.length,
+  shortFilmLatencyMs:Date.now()-started,pipeline:smoke.metrics?.pipeline}));
  const collections=await awaitAskReadiness({maxWaitMs:Number(process.env.ALIFLIX_ASK_WAIT_MS||0),read:()=>Promise.all(['movie','tv'].map(type=>json('/v4/ask/daily?type='+type,{headers}))),progress:values=>{
   const state=JSON.stringify(values.map((c,i)=>({type:i?'tv':'movie',count:c.results?.length||0,state:c.state,retryAt:c.retryAt})));
   if(state!==last||Date.now()-reported>=300000){console.log(state);last=state;reported=Date.now();}

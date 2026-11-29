@@ -76,26 +76,30 @@ export function confidenceScore(item: TmdbListItem, category: DiscoverCategory):
 export async function discoverCategory(env: RecommendationEnv, category: DiscoverCategory, filter: 'all' | MediaType, page: number, today = new Date().toISOString().slice(0, 10)) {
   const tmdb = new TmdbClient(env, 24);
   const types: MediaType[] = filter === 'all' ? ['movie', 'tv'] : [filter];
-  const batches = await Promise.all(types.map(async type => {
-    const genres = await tmdb.genres(type);
+  const batches = await Promise.allSettled(types.map(async type => {
     const fetchPage = (): Promise<TmdbPage> => category === 'trending' ? tmdb.trending(type, page)
       : category === 'new' && type === 'tv' ? tmdb.onTheAirTv(page)
       : tmdb.discover(type, discoveryParams(category, type, page, today));
+    const genreRequest = tmdb.genres(type).catch(() => ({ genres: [] }));
     const first = await fetchPage();
     let rows = first.results.filter(item => validDiscoveryItem(item, type, category, today));
     let totalPages = first.total_pages;
     if (MOODS[category] && rows.length < 8) {
-      const relaxed = await tmdb.discover(type, discoveryParams(category, type, page, today, true));
-      rows = [...rows, ...relaxed.results.filter(item => validDiscoveryItem(item, type, category, today))];
-      totalPages = Math.max(totalPages, relaxed.total_pages);
+      const relaxed = await tmdb.discover(type, discoveryParams(category, type, page, today, true)).catch(() => undefined);
+      if (relaxed) {
+        rows = [...rows, ...relaxed.results.filter(item => validDiscoveryItem(item, type, category, today))];
+        totalPages = Math.max(totalPages, relaxed.total_pages);
+      }
     }
-    const map = new Map(genres.genres.map(genre => [genre.id, genre.name]));
+    const map = new Map((await genreRequest).genres.map(genre => [genre.id, genre.name]));
     return { rows: rows.map(item => ({ item, type, media: summary(item, type, map) })), totalPages };
   }));
+  const available = batches.flatMap(batch => batch.status === 'fulfilled' ? [batch.value] : []);
+  if (!available.length && batches[0]?.status === 'rejected') throw batches[0].reason;
   const seen = new Set<string>();
-  const results = batches.flatMap(batch => batch.rows).sort((a, b) => confidenceScore(b.item, category) - confidenceScore(a.item, category) || a.item.id - b.item.id)
+  const results = available.flatMap(batch => batch.rows).sort((a, b) => confidenceScore(b.item, category) - confidenceScore(a.item, category) || a.item.id - b.item.id)
     .filter(row => { const key = `${row.type}:${row.item.id}`; if (seen.has(key)) return false; seen.add(key); return true; }).map(row => row.media);
-  return { category, mediaType: filter, page, hasMore: page < Math.min(500, Math.max(...batches.map(b => b.totalPages))), results };
+  return { category, mediaType: filter, page, hasMore: page < Math.min(500, Math.max(...available.map(b => b.totalPages))), results };
 }
 
 export async function catalogueSearch(env: RecommendationEnv, query: string, filter: 'all' | MediaType, page: number) {
@@ -117,7 +121,10 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
     rows.sort((a, b) => titleSimilarity(query, b.title || b.name || '') - titleSimilarity(query, a.title || a.name || ''));
   }
   const types: MediaType[] = filter === 'all' ? ['movie', 'tv'] : [filter];
-  const maps = new Map(await Promise.all(types.map(async type => [type, new Map((await tmdb.genres(type)).genres.map(g => [g.id, g.name]))] as const)));
+  const maps = new Map(await Promise.all(types.map(async type => {
+    const { genres } = await tmdb.genres(type).catch(() => ({ genres: [] }));
+    return [type, new Map(genres.map(g => [g.id, g.name]))] as const;
+  })));
   return {
     page, hasMore: page < Math.min(500, response.total_pages),
     results: rows.filter(item => !item.adult && (filter !== 'all' || item.media_type === 'movie' || item.media_type === 'tv'))

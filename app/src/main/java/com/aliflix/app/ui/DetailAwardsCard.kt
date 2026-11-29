@@ -1,10 +1,8 @@
 package com.aliflix.app.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material3.Icon
@@ -26,7 +23,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -35,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.aliflix.app.ui.common.AliflixCorners
 import com.aliflix.app.ui.common.AliflixSpacing
 import com.aliflix.app.ui.common.AliflixSurface
+import com.aliflix.app.ui.common.AliflixSurfaceLevel
 import com.aliflix.app.ui.theme.AliflixAccentSecondary
 import com.aliflix.app.ui.theme.AliflixContentPrimary
 import com.aliflix.app.ui.theme.AliflixContentSecondary
@@ -86,37 +83,29 @@ internal fun detailAwardsSummary(raw: String): DetailAwardsSummary {
 @OptIn(ExperimentalLayoutApi::class)
 internal fun DetailAwardsCard(awards: String, modifier: Modifier = Modifier, focusable: Boolean = false) {
     val details = remember(awards) { detailAwardsSummary(awards) }
-    val hasAcademyAward = details.academy != null
-    val accent = if (hasAcademyAward) AcademyGold else AliflixAccentSecondary
+    val accent = if (details.academy != null) AcademyGold else AliflixAccentSecondary
     var focused by remember { mutableStateOf(false) }
     AliflixSurface(
+        shape = AliflixCorners.Card,
+        level = AliflixSurfaceLevel.Content,
         modifier = modifier.fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
             .focusable(enabled = focusable)
             .border(
                 if (focused) 2.dp else 1.dp,
-                accent.copy(alpha = if (focused) 1f else 0.20f),
+                accent.copy(alpha = if (focused) 1f else 0.18f),
                 AliflixCorners.Card,
             ),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Brush.horizontalGradient(listOf(accent.copy(alpha = 0.10f), Color.Transparent)))
-                .padding(AliflixSpacing.Content),
-            horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium),
-            verticalAlignment = Alignment.Top,
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(AliflixSpacing.Content),
+            verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Small),
         ) {
-            Box(
-                modifier = Modifier.size(36.dp).background(accent.copy(alpha = 0.13f), CircleShape),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Small),
             ) {
-                Icon(Icons.Rounded.EmojiEvents, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Tiny),
-            ) {
+                Icon(Icons.Rounded.EmojiEvents, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
                 Text(
                     "Awards",
                     modifier = Modifier.semantics { heading() },
@@ -124,27 +113,21 @@ internal fun DetailAwardsCard(awards: String, modifier: Modifier = Modifier, foc
                     color = AliflixContentPrimary,
                     fontWeight = FontWeight.SemiBold,
                 )
-                details.academy?.let {
-                    Text(it, style = MaterialTheme.typography.titleMedium, color = accent, fontWeight = FontWeight.Bold)
+            }
+            details.academy?.let {
+                Text(it, style = MaterialTheme.typography.titleLarge, color = accent, fontWeight = FontWeight.SemiBold)
+            }
+            details.summary?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = AliflixContentSecondary)
+            }
+            details.counts?.let { counts ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Large),
+                    verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Small),
+                ) {
+                    AwardMetric(counts.wins, "Wins", counts.qualifier)
+                    AwardMetric(counts.nominations, "Nominations", counts.qualifier)
                 }
-                details.summary?.let {
-                    Text(
-                        it,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (hasAcademyAward) AliflixContentSecondary else AliflixContentPrimary,
-                    )
-                }
-                details.counts?.let { counts ->
-                    FlowRow(
-                        modifier = Modifier.padding(vertical = AliflixSpacing.Tiny),
-                        horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Large),
-                        verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Small),
-                    ) {
-                        AwardMetric(counts.wins, "Wins", counts.qualifier)
-                        AwardMetric(counts.nominations, "Nominations", counts.qualifier)
-                    }
-                }
-                Text("OMDb", style = MaterialTheme.typography.labelSmall, color = AliflixContentSecondary)
             }
         }
     }

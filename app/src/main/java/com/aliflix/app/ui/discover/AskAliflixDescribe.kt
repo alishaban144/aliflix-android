@@ -4,10 +4,8 @@ import androidx.compose.ui.graphics.Color
 import com.aliflix.app.ui.common.*
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -24,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,25 +53,12 @@ fun AskAliflixDescribe(
                 .weight(1f)
                 .padding(horizontal = AliflixSpacing.Content, vertical = 18.dp),
         ) {
-            Text(
-                text = "What are you in the mood for?",
-                color = AliflixContentPrimary,
-                fontSize = 24.sp,
-                lineHeight = 29.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.4).sp,
-            )
-            Spacer(Modifier.height(16.dp))
             OutlinedTextField(
                 value = text,
                 onValueChange = { onTextChanged(it.take(500)) },
                 placeholder = {
                     Text(
-                        text = if (mediaType == MediaType.MOVIE) {
-                            "A visually stunning sci-fi movie after 2015, thoughtful rather than scary…"
-                        } else {
-                            "A Korean crime series after 2020 about serial killers…"
-                        },
+                        text = if (mediaType == MediaType.MOVIE) "Describe a movie" else "Describe a series",
                         color = AliflixContentTertiary,
                         fontSize = 14.sp,
                         lineHeight = 21.sp,

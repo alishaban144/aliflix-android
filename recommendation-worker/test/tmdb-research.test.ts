@@ -12,6 +12,24 @@ it('does not retry or start another TMDB call after a rate limit', async () => {
  await expect(client.genres('tv')).rejects.toMatchObject({ code: 'TMDB_RATE_LIMITED' });
  expect(fetch).toHaveBeenCalledTimes(1);
 });
+it('tries every distinct configured key after throttling and auth failure within a small budget', async () => {
+ const rotation = vi.spyOn(Math, 'random').mockReturnValue(0);
+ const keys: string[] = [];
+ const upstream = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+  const key = new URL(String(input)).searchParams.get('api_key')!;
+  keys.push(key);
+  if (key === 'first') return new Response('{}', { status: 429, headers: { 'retry-after': '60' } });
+  if (key === 'second') return new Response('{}', { status: 401 });
+  return Response.json({ genres: [] });
+ });
+ const bindings = {...env, CURSOR_SIGNING_SECRET: 'test-only', TMDB_API_KEY: 'first', TMDB_API_KEY_2: 'second', TMDB_API_KEY_3: 'third', TMDB_API_KEYS: 'second,third'};
+ await expect(new TmdbClient(bindings, 2).genres('movie')).resolves.toEqual({genres: []});
+ expect(keys).toEqual(['first', 'second', 'third']);
+ rotation.mockReturnValue(0.99);
+ await new TmdbClient(bindings).genres('tv');
+ expect(upstream).toHaveBeenCalledTimes(4);
+ expect(keys.at(-1)).toBe('third');
+});
 it('research fetches only structured details and TV identifiers, leaving full title pages unchanged',async()=>{
  const urls:string[]=[];
  vi.spyOn(globalThis,'fetch').mockImplementation(async url=>{urls.push(String(url));return Response.json({id:70523,name:'Dark',first_air_date:'2017-12-01',genres:[],external_ids:{imdb_id:'tt5753856'}});});

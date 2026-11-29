@@ -25,7 +25,7 @@ class Talk196MotionDeviceTest {
  }
  @Test fun discoverUsesTheMirroredLiveShaderAndKeepsTheOrbClear(){
   compose.mainClock.autoAdvance=false
-  compose.setContent{AliflixMobileTheme{Box(Modifier.fillMaxSize().background(Color(0xFF09080E))){DiscoverAskCard{}}}}
+  compose.setContent{AliflixMobileTheme{Box(Modifier.fillMaxSize().background(Color(0xFF09080E))){DiscoverAskCard()}}}
   compose.mainClock.advanceTimeBy(200)
   val header=compose.onNodeWithTag("discover-smoke-live",useUnmergedTree=true).assertExists()
   val first=header.captureToImage().asAndroidBitmap();save("talk196-discover-early.png",compose.onRoot().captureToImage().asAndroidBitmap())

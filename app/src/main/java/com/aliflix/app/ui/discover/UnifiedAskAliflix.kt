@@ -176,7 +176,7 @@ internal fun UnifiedAskAliflix(
                     BasicTextField(value=editor.describeText,onValueChange={onEditor(editor.copy(describeText=it))},
                         textStyle=TextStyle(color=AliflixContentPrimary,fontSize=17.sp,lineHeight=24.sp),
                         cursorBrush=SolidColor(AliflixAccentSecondary),maxLines=5,modifier=Modifier.weight(1f).heightIn(min=48.dp).padding(vertical=12.dp).testTag("ask-composer"),
-                        decorationBox={inner->Box{if(editor.describeText.isEmpty())Text(if(resultState!=null)"Refine" else "What are you in the mood for?",color=AliflixContentSecondary,fontSize=16.sp);inner()}})
+                        decorationBox={inner->Box{if(editor.describeText.isEmpty())Text(if(resultState!=null)"Refine" else "Describe what to watch",color=AliflixContentSecondary,fontSize=16.sp);inner()}})
                     AliflixIconButton(onClick={if(!busy)submit()},modifier=Modifier.size(48.dp).testTag("ask-send")){
                         Icon(Icons.AutoMirrored.Rounded.ArrowForward,"Find titles",tint=if(busy)AliflixContentTertiary else AliflixAccentSecondary)
                     }

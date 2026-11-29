@@ -225,17 +225,10 @@ internal fun DiscoverCatalogueContent(
                     Modifier.fillMaxWidth().clickable { onCategory("trending") }.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Explore", style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            "Trending movies & series right now",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AliflixContentTertiary,
-                        )
-                    }
+                    Text(
+                        "Explore", style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f),
+                    )
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Explore", tint = AliflixAccentSecondary)
                 }
             }

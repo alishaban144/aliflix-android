@@ -78,13 +78,32 @@ export interface TmdbPerson {
 
 export type TmdbTrendingItem = TmdbListItem & { media_type?: MediaType | 'person' };
 
+interface TmdbCredential { kind: 'key' | 'token'; value: string }
+
+export function tmdbCredentials(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'TMDB_READ_ACCESS_TOKEN'>): TmdbCredential[] {
+  const keys = Object.entries(env)
+    .filter(([name, value]) => /^TMDB_API_KEY(?:S|\d+|_[A-Z0-9]+(?:_[A-Z0-9]+)*)?$/.test(name) && typeof value === 'string')
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([, value]) => (value as string).split(/[\s,]+/).filter(Boolean));
+  const credentials: TmdbCredential[] = [...new Set(keys)].map(value => ({ kind: 'key', value }));
+  const token = env.TMDB_READ_ACCESS_TOKEN?.trim();
+  if (token) credentials.push({ kind: 'token', value: token });
+  return credentials;
+}
+
 export class TmdbClient {
   private used = 0;
-  private rateLimited = false;
+  private readonly credentials: TmdbCredential[];
+  private readonly blockedUntil = new Map<TmdbCredential, number>();
   // Filters use the conservative default. Generated Describe/Similar requests
   // explicitly raise this to 40 while capping their AI calls so even the
   // provider-retry path stays below Cloudflare Free's 50-subrequest ceiling.
-  constructor(private readonly env: RecommendationEnv, private readonly budget = 38, private readonly deadline?: AbortSignal) {}
+  constructor(env: RecommendationEnv, private readonly budget = 38, private readonly deadline?: AbortSignal) {
+    const credentials = tmdbCredentials(env);
+    const keyCount = credentials.filter(credential => credential.kind === 'key').length;
+    const start = Math.floor(Math.random() * keyCount);
+    this.credentials = [...credentials.slice(start, keyCount), ...credentials.slice(0, start), ...credentials.slice(keyCount)];
+  }
   get callsUsed(): number { return this.used; }
   get callsRemaining(): number { return this.budget - this.used; }
   collection(id:number):Promise<{parts:TmdbListItem[]}> {return this.request(`/collection/${id}`,{language:'en-US'},3600);}
@@ -106,47 +125,60 @@ export class TmdbClient {
   }
 
   private async request<T>(path: string, params: Record<string, string | number | boolean | undefined> = {}, cacheTtl?: number): Promise<T> {
-    if (!this.env.TMDB_API_KEY?.trim() && !this.env.TMDB_READ_ACCESS_TOKEN?.trim()) {
+    if (!this.credentials.length) {
       throw new ServiceError('TMDB_AUTH_FAILED', 'TMDB is not configured', 503, true);
     }
     const url = new URL(`${BASE_URL}${path}`);
     for (const [key, value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key, String(value));
     url.searchParams.sort();
-    const headers: HeadersInit = { accept: 'application/json' };
-    applyTmdbAuthentication(this.env, url, headers);
-
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const attempted = new Set<TmdbCredential>();
+    let lastFailure: ServiceError | undefined;
+    for (let attempt = 0; attempt < Math.max(3, this.credentials.length); attempt++) {
       this.deadline?.throwIfAborted();
-      if (this.rateLimited) throw new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
-      if (++this.used > this.budget) throw new ServiceError('TMDB_UNAVAILABLE', 'TMDB request budget exhausted', 503, true);
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8_000);
-      const signal = this.deadline ? AbortSignal.any([this.deadline, controller.signal]) : controller.signal;
+      if (this.callsRemaining <= 0 && (attempt === 0 || this.used >= this.budget + this.credentials.length - 1)) break;
+      const usable = this.credentials.filter(candidate => (this.blockedUntil.get(candidate) ?? 0) <= Date.now());
+      const credential = usable.find(candidate => !attempted.has(candidate)) ?? usable[0];
+      if (!credential) break;
+      attempted.add(credential);
+      const target = new URL(url);
+      const headers: Record<string, string> = { accept: 'application/json' };
+      authenticate(credential, target, headers);
+      this.used++;
+      const timeout = AbortSignal.timeout(2_800);
+      const signal = this.deadline ? AbortSignal.any([this.deadline, timeout]) : timeout;
       try {
-        const response = await fetch(url, { headers, signal,
-          ...(cacheTtl ? { cf: { cacheTtl, cacheEverything: true } } : {}) });
+        const response = await fetch(target, { headers, signal,
+          ...(cacheTtl ? { cf: { cacheTtlByStatus: { '200-299': cacheTtl, '300-599': -1 }, cacheEverything: true } } : {}) });
         if (response.ok) return await response.json() as T;
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => undefined);
         if (response.status === 401 || response.status === 403) {
-          throw new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected the configured credential', 503, false);
+          this.blockedUntil.set(credential, Infinity);
+          lastFailure = new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected a configured credential', 503, false);
+          continue;
         }
         if (response.status === 404) throw new ServiceError('TMDB_NOT_FOUND', 'TMDB resource was not found', 404, false);
         if (response.status !== 429 && response.status < 500) {
           throw new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status})`, 502, false);
         }
         if (response.status === 429) {
-          this.rateLimited = true;
-          throw new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
+          const header = response.headers.get('retry-after');
+          const now = Date.now();
+          const retryAt = header && /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header ?? '');
+          this.blockedUntil.set(credential, Math.max(now + 1_000, retryAt || now + 30_000));
+          lastFailure = new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
+          continue;
         }
-        if (attempt === 2) throw new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status}) for ${path}`, 503, true);
+        lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status}) for ${path}`, 503, true);
       } catch (error) {
         this.deadline?.throwIfAborted();
         if (error instanceof ServiceError) throw error;
-        if (attempt === 2) throw new ServiceError('TMDB_UNAVAILABLE', `TMDB request timed out or failed for ${path}`, 503, true);
-      } finally { clearTimeout(timeout); }
-      await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+        lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request timed out or failed for ${path}`, 503, true);
+      }
     }
-    throw new ServiceError('TMDB_UNAVAILABLE', 'TMDB request failed', 503, true);
+    if (lastFailure) throw lastFailure;
+    if ([...this.blockedUntil.values()].some(until => until > Date.now() && Number.isFinite(until)))
+      throw new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
+    throw new ServiceError('TMDB_UNAVAILABLE', 'TMDB credentials or request budget unavailable', 503, true);
   }
 
   searchMulti(query: string, page = 1): Promise<TmdbPage<TmdbTrendingItem & { profile_path?: string; adult?: boolean }>> {
@@ -224,11 +256,11 @@ export class TmdbClient {
 }
 
 export function applyTmdbAuthentication(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'TMDB_READ_ACCESS_TOKEN'>, url: URL, headers: HeadersInit): void {
-  const explicitReadToken = env.TMDB_READ_ACCESS_TOKEN?.trim();
-  const configuredApiKey = env.TMDB_API_KEY?.trim();
-  if (configuredApiKey) {
-    url.searchParams.set('api_key', configuredApiKey);
-  } else if (explicitReadToken) {
-    (headers as Record<string, string>).authorization = `Bearer ${explicitReadToken}`;
-  }
+  const credential = tmdbCredentials(env)[0];
+  if (credential) authenticate(credential, url, headers as Record<string, string>);
+}
+
+function authenticate(credential: TmdbCredential, url: URL, headers: Record<string, string>) {
+  if (credential.kind === 'key') url.searchParams.set('api_key', credential.value);
+  else headers.authorization = `Bearer ${credential.value}`;
 }

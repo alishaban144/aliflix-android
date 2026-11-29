@@ -72,7 +72,6 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -539,62 +538,25 @@ private fun HomeHeader(
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = AliflixSpacing.Content, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.End,
     ) {
-        Row(
+        AliflixIconButton(
+            onClick = onSearch,
             modifier = Modifier
-                .aliflixSurface(AliflixSurfaceLevel.Chrome, CircleShape)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .size(46.dp)
+                .clip(CircleShape)
+                .aliflixSurface(AliflixSurfaceLevel.Chrome, CircleShape),
         ) {
-            AliflixLogoMark(Modifier.width(22.dp).height(18.dp))
-            Text(
-                text = "ALIFLIX",
-                color = AliflixContentPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 1.8.sp,
+            Icon(
+                Icons.Outlined.Search,
+                contentDescription = "Search",
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(22.dp),
             )
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AliflixIconButton(
-                onClick = { com.aliflix.app.ui.discover.openAskConversation(context) },
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .aliflixSurface(AliflixSurfaceLevel.Selected, CircleShape),
-            ) {
-                Icon(
-                    Icons.Rounded.AutoAwesome,
-                    contentDescription = "Ask Aliflix",
-                    tint = AliflixAccentSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            AliflixIconButton(
-                onClick = onSearch,
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .aliflixSurface(AliflixSurfaceLevel.Chrome, CircleShape),
-            ) {
-                Icon(
-                    Icons.Outlined.Search,
-                    contentDescription = "Search",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
         }
     }
 }
@@ -709,8 +671,8 @@ private fun HeroBanner(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text(
-                text = item.overview.ifBlank { "Open details to discover more about this title." },
+            if (item.overview.isNotBlank()) Text(
+                text = item.overview,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.84f),

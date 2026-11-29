@@ -201,9 +201,11 @@ internal fun DiscoverScreen(
     }
     var recommendModeActive by rememberSaveable { mutableStateOf(false) }
     var filtersOpen by remember { mutableStateOf(false) }
+    var filterTypeDraft by remember { mutableStateOf(mediaFilter) }
     var appliedFilters by (catalogueStore?.appliedFilterState?:remember { mutableStateOf<com.aliflix.app.recommendation.CatalogDiscoverySpec?>(null) })
     var filterDraft by remember { mutableStateOf(com.aliflix.app.recommendation.CatalogDiscoverySpec(com.aliflix.app.recommendation.RecommendationMediaKind.MOVIE)) }
     fun editFilters(){
+        filterTypeDraft = mediaFilter
         filterDraft=(appliedFilters?:com.aliflix.app.recommendation.CatalogDiscoverySpec(com.aliflix.app.recommendation.RecommendationMediaKind.MOVIE)).copy(mediaKind=if(mediaFilter=="Series"||appliedFilters?.requiredStatus!=null)com.aliflix.app.recommendation.RecommendationMediaKind.SERIES else com.aliflix.app.recommendation.RecommendationMediaKind.MOVIE)
         filtersOpen=true
     }
@@ -214,15 +216,38 @@ internal fun DiscoverScreen(
         fun closeFilters(){filterSheetScope.launch{filterSheet.hide();filtersOpen=false}}
         ModalBottomSheet(onDismissRequest={filtersOpen=false},sheetState=filterSheet,sheetGesturesEnabled=false,dragHandle=null,containerColor=com.aliflix.app.ui.theme.AliflixBackgroundBase) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(.92f).navigationBarsPadding()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal=12.dp),horizontalArrangement=Arrangement.End) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = AliflixSpacing.Content),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Filters", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    if (appliedFilters != null || mediaFilter != "All") {
+                        TextButton(onClick = {
+                            appliedFilters = null
+                            onMediaFilterChange("All")
+                            closeFilters()
+                        }) { Text("Reset") }
+                    }
                     AliflixIconButton(onClick=::closeFilters){Icon(Icons.Rounded.Close,"Close filters")}
                 }
                 AskAliflixFilters(filterDraft,{filterDraft=it},{
+                    onMediaFilterChange(filterTypeDraft)
                     appliedFilters=filterDraft.takeIf{selectedFilterCount(it)>0||it.sortBy!=com.aliflix.app.recommendation.RecommendationSort.MOST_POPULAR}
                     closeFilters()
                 } ,loading=false,onSearchCompanies=onSearchCompanies,modifier=Modifier.weight(1f),submitLabel="Apply",headerContent={
-                if(mediaFilter=="Series"||filterDraft.requiredStatus!=null)Row(Modifier.padding(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    listOf("All" to null,"Running" to "Returning Series","Ended" to "Ended").forEach { (label,status) ->
+                Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("All" to "Any type", "Movies" to "Movies", "Series" to "Series").forEach { (type, label) ->
+                        FilterChip(selected = filterTypeDraft == type, onClick = {
+                            filterTypeDraft = type
+                            val kind = if (type == "Series") com.aliflix.app.recommendation.RecommendationMediaKind.SERIES else com.aliflix.app.recommendation.RecommendationMediaKind.MOVIE
+                            filterDraft = filterDraft.forCatalogueKind(kind).copy(
+                                requiredStatus = filterDraft.requiredStatus.takeIf { type == "Series" },
+                            )
+                        }, label = { Text(label) })
+                    }
+                }
+                if(filterTypeDraft=="Series")Row(Modifier.padding(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    listOf("Any status" to null,"Running" to "Returning Series","Ended" to "Ended").forEach { (label,status) ->
                         FilterChip(selected=filterDraft.requiredStatus==status,onClick={filterDraft=filterDraft.copy(requiredStatus=status)},label={Text(label)})
                     }
                 }
@@ -386,6 +411,8 @@ internal fun DiscoverScreen(
 
                         Row(Modifier.fillMaxWidth().padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Tiny), verticalAlignment = Alignment.CenterVertically) {
                             Text("Discover", color = AliflixContentPrimary, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            val count = (appliedFilters?.let { selectedFilterCount(it) } ?: 0) + if (mediaFilter == "All") 0 else 1
+                            DiscoverFiltersButton(count, appliedFilters != null || count > 0, ::editFilters)
                         }
 
                         Row(
@@ -474,9 +501,7 @@ internal fun DiscoverScreen(
                             }
                         }
 
-                        if (aiEnabled && fieldValue.text.isBlank()) DiscoverAskCard(touchTracker) { mode ->
-                            openAskConversation(context)
-                        }
+                        if (aiEnabled && fieldValue.text.isBlank()) DiscoverAskCard(touchTracker)
 
                         if (fieldValue.text.isBlank() && appliedFilters==null && recentSearches.isNotEmpty()) {
                             Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -490,53 +515,6 @@ internal fun DiscoverScreen(
                                 }
                             }
                         }
-                        CatalogueTypeSelector(
-                            selected = mediaFilter,
-                            onSelect = { selected ->
-                                if(selected=="Movies")appliedFilters?.takeIf{it.requiredStatus!=null}?.let { previous ->
-                                    appliedFilters=previous.copy(requiredStatus=null).takeIf{selectedFilterCount(it)>0||it.sortBy!=com.aliflix.app.recommendation.RecommendationSort.MOST_POPULAR}
-                                }
-                                onMediaFilterChange(selected)
-                            },
-                            onFilters = ::editFilters,
-                            filterCount = appliedFilters?.let{selectedFilterCount(it)}?:0,
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = if (appliedFilters != null) 6.dp else 12.dp)
-                        )
-                        appliedFilters?.let { activeSpec ->
-                            val count = selectedFilterCount(activeSpec)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = buildString {
-                                        if (count > 0) append("$count ${if (count == 1) "filter" else "filters"} active")
-                                        else append("Custom sort active")
-                                    },
-                                    color = AliflixAccentSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(AliflixError.copy(alpha = 0.14f))
-                                        .border(0.75.dp, AliflixError.copy(alpha = 0.35f), CircleShape)
-                                        .clickable { appliedFilters = null }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Close, null, tint = AliflixError, modifier = Modifier.size(13.dp))
-                                    Text("Clear filters", color = AliflixError, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-
                     } }
                     if(catalogueStore!=null&&appliedFilters!=null)DiscoverFilteredCatalogue(
                         catalogueStore.filters,appliedFilters!!,mediaFilter,fieldValue.text.trim(),onOpen,catalogueHeader,Modifier.fillMaxSize(),onSortChanged={sort->appliedFilters=appliedFilters?.copy(sortBy=sort)}
@@ -554,55 +532,18 @@ internal fun DiscoverScreen(
     }
 }
 @Composable
-private fun CatalogueTypeSelector(
-    selected: String,
-    onSelect: (String) -> Unit,
-    onFilters:(()->Unit)?=null,
-    filterCount:Int=0,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Small),
+private fun DiscoverFiltersButton(count: Int, active: Boolean, onClick: () -> Unit) {
+    AliflixChip(
+        selected = active,
+        contentPadding = PaddingValues(horizontal = 13.dp),
+        modifier = Modifier.height(48.dp).clickable(onClick = onClick).semantics {
+            role = Role.Button
+            stateDescription = if (active) "Filters applied" else "No filters applied"
+        }.testTag("discover-filters"),
     ) {
-        listOf("All", "Movies", "Series").forEach { option ->
-            val active = option == selected
-            val textColor by androidx.compose.animation.animateColorAsState(
-                targetValue = if (active) AliflixContentPrimary else AliflixContentSecondary,
-                animationSpec = AliflixMotion.selection(),
-                label = "catalogueText"
-            )
-            val interactionSource = remember { MutableInteractionSource() }
-            AliflixChip(
-                selected = active,
-                contentPadding = PaddingValues(horizontal = if(onFilters==null)15.dp else 8.dp),
-                modifier = Modifier
-                    .then(if(onFilters!=null)Modifier.weight(1f)else Modifier).height(48.dp)
-
-                    .aliflixPressScale(interactionSource)
-                    .selectable(
-                        selected = active,
-                        role = Role.Tab,
-                        interactionSource = interactionSource,
-                        indication = androidx.compose.foundation.LocalIndication.current,
-                        onClick = { onSelect(option) }
-                    )
-                    .testTag("discover-filter-${option.lowercase()}"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = option,
-                    color = textColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-        if(onFilters!=null)AliflixChip(selected=filterCount>0,contentPadding=PaddingValues(horizontal=7.dp),modifier=Modifier.weight(1.25f).height(48.dp).clickable(onClick=onFilters).semantics{role=Role.Button;stateDescription=if(filterCount>0)"$filterCount active filters" else "No filters selected"}.testTag("discover-filters")) {
-            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                Icon(Icons.Rounded.Tune,null,Modifier.size(16.dp),tint=AliflixAccentSecondary)
-                Text("Filters",fontSize=12.sp,maxLines=1,color=AliflixContentPrimary)
-            }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp), tint = AliflixAccentSecondary)
+            Text(if (count > 0) "Filters ($count)" else "Filters", color = AliflixContentPrimary, style = MaterialTheme.typography.labelLarge)
         }
     }
 }

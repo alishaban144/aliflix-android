@@ -83,6 +83,7 @@ describe('Cloudflare Worker', () => {
       geminiConfigured: true,
       groqConfigured: true,
       tmdbConfigured: true,
+      tmdbApiKeysConfigured: 1,
       subdlConfigured: true,
       wyzieConfigured: false,
     });

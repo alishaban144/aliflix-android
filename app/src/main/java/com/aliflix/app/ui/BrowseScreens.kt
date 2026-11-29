@@ -398,11 +398,6 @@ internal fun GenreExploreScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
-                            Text(
-                                text = "Showing ${visibleItems.size} of ${items.size}",
-                                color = AliflixContentTertiary,
-                                fontSize = 11.sp,
-                            )
                         }
                         AliflixChip(
                             selected = sortMode != "Default",

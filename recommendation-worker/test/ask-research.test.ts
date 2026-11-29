@@ -679,3 +679,42 @@ it('shares pinned-model research across Android aliases without merging taste or
  expect(JSON.stringify(researchCacheIdentity(input))).not.toBe(JSON.stringify(researchCacheIdentity({...mobile,library:[{id:1,type:'movie',kind:'favorite'}]})));
  expect(JSON.stringify(researchCacheIdentity(input))).not.toBe(JSON.stringify(researchCacheIdentity({...mobile,filters:{...mobile.filters,originalLanguage:'de'}})));
 });
+// The runtime-constrained route must work even with all generation providers down.
+it('returns verified feel-good films under 100 minutes directly from TMDB', async () => {
+ const service = (env as unknown as RecommendationEnv).ASK_RESEARCH.getByName('feel-good-runtime-' + crypto.randomUUID());
+ const calls: string[] = [];
+ await runInDurableObject(service, async (instance) => {
+  const bindings = (instance as any).env;
+  const original = bindings.TMDB_API_KEY;
+  bindings.TMDB_API_KEY = 'runtime-test-key';
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+   const url = new URL(String(input));
+   calls.push(url.pathname);
+   const genres = [{ id: 35, name: 'Comedy' }];
+   if (url.pathname.endsWith('/list')) return Response.json({ genres });
+   const titles = [96, 100, 0, 92].map((runtime, index) => ({
+    id: index + 1, title: 'Film ' + (index + 1), genre_ids: [35], genres, runtime,
+    release_date: '2019-01-01', vote_count: 120, vote_average: 7.2, poster_path: '/p.jpg', backdrop_path: '/b.jpg',
+   }));
+   if (url.pathname.endsWith('/discover/movie')) {
+    expect(url.searchParams.get('with_runtime.lte')).toBe('99');
+    expect(url.searchParams.get('with_keywords')).toBeTruthy();
+    return Response.json({ results: titles.map(({ runtime, ...item }) => item) });
+   }
+   return Response.json(titles[Number(url.pathname.split('/').at(-1)) - 1]);
+  });
+  try {
+   const result = await (instance as AskResearch).recommend('fixture', {
+    requestId: crypto.randomUUID(), mode: 'describe', mediaType: 'movie', query: 'Feel-good movies under 100 min',
+    aiModel: 'gemini-4-hydrogen', pageSize: 6,
+   });
+   expect(result.results.map(row => row.runtimeMinutes)).toEqual([96, 92]);
+   expect(result.metrics.pipeline).toBe('tmdb-catalogue');
+   expect(calls).toContain('/3/movie/2');
+   expect(calls.every(path => path.startsWith('/3/'))).toBe(true);
+  } finally {
+   fetch.mockRestore();
+   bindings.TMDB_API_KEY = original;
+  }
+ });
+});

@@ -35,6 +35,10 @@ describe('Gemini-only live identity and security',()=>{
   });
   const stub=env.TALK_SESSIONS.getByName('viewing-external-identity');
   await runInDurableObject(stub,async(instance,state)=>{
+   const bindings = (instance as any).env;
+   const previousKey = bindings.TMDB_API_KEY;
+   bindings.TMDB_API_KEY = 'viewing-test-only';
+   try {
    const session=crypto.randomUUID(),expires=Date.now()+60000;
    state.storage.sql.exec('INSERT INTO memory VALUES(?,?,?)','live:'+session,JSON.stringify({context:TalkContextSchema.parse({id:70523,type:'tv',position:120,recentProgress:[]}),expires,calls:0,searches:0,grants:[]}),expires);
    duringLookup=()=>{
@@ -47,6 +51,7 @@ describe('Gemini-only live identity and security',()=>{
    expect((result as any).context.imdbId).toBe('tt5753856');expect((result as any).titles[0].title).toBe('Dark');
    expect((result as any).context.position).toBe(120);expect((result as any).current).toMatchObject({title:'Dark',position:120});
    const count=spy.mock.calls.length;await(instance as unknown as TalkSession).viewing(session);expect(spy).toHaveBeenCalledTimes(count);
+   } finally { bindings.TMDB_API_KEY = previousKey; }
   });
  });
  it('does not restore erased context when an in-flight lookup completes',async()=>{
@@ -148,6 +153,10 @@ describe('Gemini-only live identity and security',()=>{
    return Response.json({name:'Dark',url:'https://www.tvmaze.com/shows/17861/dark',externals:{imdb:'tt5753856'}});
   });
   await runInDurableObject(env.TALK_SESSIONS.getByName('paged-favorite'),async(instance,state)=>{
+   const bindings = (instance as any).env;
+   const previousKey = bindings.TMDB_API_KEY;
+   bindings.TMDB_API_KEY = 'viewing-test-only';
+   try {
    const session=crypto.randomUUID(),expires=Date.now()+60000;
    state.storage.sql.exec('INSERT INTO memory VALUES(?,?,?)','live:'+session,JSON.stringify({context:TalkContextSchema.parse({companionVersion:2,recentProgress:[]}),expires,calls:0,searches:0,grants:[]}),expires);
    const talk=instance as unknown as TalkSession;
@@ -160,6 +169,7 @@ describe('Gemini-only live identity and security',()=>{
    await talk.viewing(session,items,{...page,offset:8});
    expect(spy.mock.calls.filter(c=>String(c[0]).includes('external_ids'))).toHaveLength(1);
    await talk.close(session);expect(state.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM memory WHERE key LIKE 'viewing:%'").one().n).toBe(0);
+   } finally { bindings.TMDB_API_KEY = previousKey; }
   });
  });
  it('returns independently identified current viewing alongside a different favorite page',async()=>{

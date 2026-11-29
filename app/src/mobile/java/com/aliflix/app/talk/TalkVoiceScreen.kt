@@ -137,14 +137,6 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
     val idle=state.phase in listOf("Ready","Resume","Reconnect","Microphone permission","Audio unavailable","Try again later","Opened elsewhere")
     val haptics=LocalHapticFeedback.current
     fun send(){if(draft.text.isNotBlank()){haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.sendText(draft.text);draft=TextFieldValue()}}
-    val starterPrompts=remember {
-        listOf(
-            "Mind-bending sci-fi films",
-            "Hidden gem thrillers",
-            "Ended mystery series like Dark",
-            "Feel-good movies under 100 min",
-        )
-    }
     BoxWithConstraints(Modifier.fillMaxSize().background(AliflixBackgroundBase).imePadding().observeDiscoverTouches(tracker).onGloballyPositioned{screenOrigin=it.boundsInRoot().topLeft;screenSize=it.size}.testTag("talk-screen")) {
         val compactComposer=chatLayout&&maxHeight<320.dp
         Box(Modifier.fillMaxSize().background(Brush.radialGradient(
@@ -153,7 +145,6 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).padding(horizontal=20.dp)) {
             Row(Modifier.fillMaxWidth().padding(vertical=if(compactComposer)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    if(!compactComposer)Text("ALIFLIX",color=AliflixAccentSecondary,fontSize=9.sp,letterSpacing=3.sp,fontWeight=FontWeight.Bold)
                     Text("Talk",color=AliflixContentPrimary,fontSize=if(compactComposer)20.sp else 25.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                     if(!compactComposer&&playerMoment!=null)Text(playerMoment,color=AliflixContentSecondary,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(top=4.dp))
                 }
@@ -193,31 +184,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     }
                 }
                 if(state.lines.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
-                    Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(16.dp),modifier=Modifier.padding(horizontal=4.dp)) {
-                        if(!docked)Box(anchor(Modifier.size(116.dp)))
-                        if(!compactComposer&&!keyboardOpen) {
-                            Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                                Text("What are you in the mood for?",color=AliflixContentPrimary,fontSize=19.sp,fontWeight=FontWeight.SemiBold)
-                                Text("Powered by Hydrogen · Instant catalogue picks",color=AliflixContentTertiary,fontSize=12.sp)
-                            }
-                            Column(verticalArrangement=Arrangement.spacedBy(8.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                                starterPrompts.chunked(2).forEach { pair ->
-                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                                        pair.forEach { prompt ->
-                                            Surface(
-                                                onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.sendText(prompt)},
-                                                shape=RoundedCornerShape(18.dp),
-                                                color=AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated).copy(alpha=.88f),
-                                                border=BorderStroke(1.dp,Color.White.copy(alpha=.10f)),
-                                            ) {
-                                                Text(prompt,color=AliflixContentPrimary,fontSize=12.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(horizontal=13.dp,vertical=9.dp))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    if(!docked)Box(anchor(Modifier.size(116.dp)))
                 } else Box(Modifier.weight(1f).fillMaxWidth()) {
                   LazyColumn(Modifier.fillMaxSize().testTag("talk-messages"),state=list,verticalArrangement=Arrangement.spacedBy(18.dp),contentPadding=PaddingValues(top=16.dp,bottom=24.dp)) {
                     items(state.lines.size,key={it}) { index ->
@@ -253,14 +220,8 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                             }
                         }
                     }
-                    if(talkShowsResponseProgress(state.sending,state.answerComplete))item(key="response-status") { Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.semantics { liveRegion=LiveRegionMode.Polite }.testTag("talk-response-status")) {
-                        TalkThinking(motion);Spacer(Modifier.width(10.dp))
-                        val progressLabel=when {
-                            state.connectionDetail.isNotBlank() -> state.connectionDetail
-                            state.phase=="Connecting" || state.phase=="Reconnecting" -> "${state.phase}…"
-                            else -> "Curating picks…"
-                        }
-                        Text(progressLabel,color=AliflixContentSecondary,fontSize=12.sp)
+                    if(talkShowsResponseProgress(state.sending,state.answerComplete))item(key="response-status") { Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.semantics { liveRegion=LiveRegionMode.Polite; contentDescription="Loading response" }.testTag("talk-response-status")) {
+                        TalkThinking(motion)
                     } }
                   }
 
@@ -276,7 +237,13 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                         Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                             Icon(Icons.Rounded.WifiOff,null,tint=AliflixAccentSecondary,modifier=Modifier.size(18.dp))
                             Text(
-                                state.connectionDetail.ifBlank { if(state.phase=="Try again later")"AI capacity is busy right now." else "Connection interrupted. Tap Retry to continue." },
+                                state.connectionDetail.ifBlank {
+                                    when (state.phase) {
+                                        "Reply unavailable" -> "Couldn’t load recommendations"
+                                        "Try again later" -> "Try again later"
+                                        else -> "Connection interrupted"
+                                    }
+                                },
                                 color=AliflixContentPrimary,fontSize=13.sp,lineHeight=18.sp,modifier=Modifier.weight(1f),
                             )
                             TextButton(onClick={
@@ -299,20 +266,20 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
             } else {
                 Box(anchor(Modifier.fillMaxWidth().weight(.56f)),contentAlignment=Alignment.Center) {}
                 Spacer(Modifier.fillMaxWidth().weight(.28f))
-                val voiceStatus=state.connectionDetail.ifBlank { state.phase }
-                if(voiceStatus.isNotBlank()&&voiceStatus!="Ready") {
-                    Surface(
-                        color=AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated).copy(alpha=.72f),
-                        shape=RoundedCornerShape(999.dp),
-                        border=BorderStroke(1.dp,Color.White.copy(alpha=.08f)),
-                        modifier=Modifier.align(Alignment.CenterHorizontally).padding(bottom=10.dp),
-                    ) {
-                        Text(voiceStatus,color=AliflixContentSecondary,fontSize=12.sp,fontWeight=FontWeight.Medium,modifier=Modifier.padding(horizontal=14.dp,vertical=6.dp))
-                    }
+                if(state.phase in setOf("Reconnect", "Try again later", "Microphone permission", "Audio unavailable", "Opened elsewhere", "Reply unavailable")) {
+                    Text(
+                        state.connectionDetail.ifBlank { if (state.phase == "Reply unavailable") "Couldn’t load recommendations" else state.phase },
+                        color = AliflixContentSecondary,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
+                    )
                 }
                 TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
                 Row(Modifier.fillMaxWidth().padding(bottom=20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterHorizontally)) {
-                    if(idle)AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onStart()},modifier=Modifier.size(52.dp)) { Icon(Icons.Rounded.Refresh,"Retry connection",tint=AliflixAccentSecondary) }
+                    if(state.phase=="Reply unavailable")AliflixIconButton(onClick=session::retryLastMessage,modifier=Modifier.size(52.dp)) {
+                        Icon(Icons.Rounded.Refresh,"Retry recommendations",tint=AliflixAccentSecondary)
+                    }
+                    else if(idle)AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onStart()},modifier=Modifier.size(52.dp)) { Icon(Icons.Rounded.Refresh,"Retry connection",tint=AliflixAccentSecondary) }
                     else AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.toggleMute()},modifier=Modifier.size(52.dp).testTag("talk-mute-toggle")) {
                         Icon(if(state.muted)Icons.Rounded.MicOff else Icons.Rounded.Mic,if(state.muted)"Unmute microphone" else "Mute microphone",tint=if(state.muted)AliflixAccentSecondary else AliflixContentPrimary)
                     }
@@ -379,7 +346,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     TextButton(onClick={session.selectVoice(voice);voices=false},modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) { Text(voice,Modifier.weight(1f),color=AliflixContentPrimary);if(state.voice==voice)Icon(Icons.Rounded.Check,"Selected",tint=AliflixAccentSecondary) }
                 } else {
                     Row(Modifier.fillMaxWidth().heightIn(min=60.dp),verticalAlignment=Alignment.CenterVertically) { Text("Keep history",Modifier.weight(1f),color=AliflixContentPrimary);AliflixLiquidToggle(state.keepHistory,session::setHistory) }
-                    Text("Chats sync with your account when history is on. Recent chats are kept for 90 days; long conversations retain recent messages. Voice capture stops when you leave Talk.",color=AliflixContentTertiary,fontSize=12.sp,lineHeight=19.sp)
+                    Text("Saved chats sync for 90 days.",color=AliflixContentTertiary,fontSize=12.sp)
                     TextButton(onClick={deleteHistory=true},modifier=Modifier.heightIn(min=48.dp)) { Icon(Icons.Rounded.DeleteOutline,null);Spacer(Modifier.width(8.dp));Text("Delete history") }
                 }
             }

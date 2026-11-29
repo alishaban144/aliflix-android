@@ -8,8 +8,16 @@ internal fun talkCanonicalRecommendationArgs(args:JSONObject,question:String,car
     val result=JSONObject(args.toString()).apply{remove("canonicalAnchors")}
     val requested=args.optJSONArray("similarTo")
     val positive=question.replace(Regex("(?i)(?:do not|don't|not|avoid|exclude|without)\\s+[^,.!?;]*")," ")
-    val names=if(requested!=null)(0 until minOf(3,requested.length())).map{requested.optString(it)} else
-        if(Regex("(?i)\\b(?:similar|like|blend)\\b").containsMatchIn(positive))cards.references(positive).map{it.title+" ("+it.year+")"}else emptyList()
+    val names=if(requested!=null)(0 until minOf(3,requested.length())).map{requested.optString(it)} else {
+        val referenced = if (Regex("(?i)\\b(?:similar|like|blend)\\b").containsMatchIn(positive))
+            cards.references(positive).map { it.title + " (" + it.year + ")" }
+        else emptyList()
+        referenced.ifEmpty {
+            val named = Regex("""(?i:\b(?:similar to|like))\s+(?:"([^"]{1,100})"|([\p{Lu}\p{N}][\p{L}\p{N} .:'’&-]{0,80}(?:\s*\((?:18|19|20)\d{2}\))?))\s*[.!?]*$""")
+                .find(positive)?.groups?.let { it[1]?.value ?: it[2]?.value }?.trim()?.trimEnd('.')
+            listOfNotNull(named?.takeUnless { it.lowercase() in setOf("that", "this", "these", "those", "it", "the above") })
+        }
+    }
     if(names.isEmpty())return result
     val established=names.map { name ->
         val base=name.replace(Regex("\\s*\\((?:18|19|20)\\d{2}\\)$"),"")

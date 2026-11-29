@@ -58,7 +58,7 @@ internal fun MobileSettingsDialog(
     if (clearConfirmation) AlertDialog(
         onDismissRequest = { clearConfirmation = false },
         title = { Text("Clear viewing history?") },
-        text = { Text("Remove watched titles and reset history-based recommendations. Your saved list stays available.") },
+        text = { Text("This also resets recommendations based on watch history.") },
         confirmButton = { TextButton(onClick = { clearConfirmation = false; onClearRecent() }) { Text("Clear history", color = AliflixError) } },
         dismissButton = { TextButton(onClick = { clearConfirmation = false }) { Text("Cancel") } },
         containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated), titleContentColor = AliflixContentPrimary,
@@ -70,7 +70,6 @@ internal fun MobileSettingsDialog(
             Column(Modifier.windowInsetsPadding(AliflixInsets.Safe).widthIn(max = 580.dp).fillMaxSize().padding(horizontal = AliflixSpacing.Panel)) {
                 Row(Modifier.fillMaxWidth().padding(top = AliflixSpacing.Small, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("ALIFLIX", color = AliflixAccentSecondary, fontSize = 10.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
                         Text("Settings", fontSize = 27.sp, fontWeight = FontWeight.Bold)
                     }
                     AliflixIconButton(onClick = onDismiss, modifier = Modifier.aliflixSurface(AliflixSurfaceLevel.Content, CircleShape)) {
@@ -86,9 +85,9 @@ internal fun MobileSettingsDialog(
                                 Icon(Icons.Rounded.Person, null, tint = AliflixAccentSecondary)
                             }
                             Column(Modifier.weight(1f)) {
-                                Text(accountState.displayName ?: "Your Aliflix account", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                Text(if (accountState.isSignedIn) accountState.email ?: "Manage account" else "Sign in to keep your watchlist in sync",
-                                    fontSize = 11.sp, color = AliflixContentSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(accountState.displayName ?: if (accountState.isSignedIn) "Account" else "Sign in", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                accountState.email?.takeIf { accountState.isSignedIn }?.let { email -> Text(email,
+                                    fontSize = 11.sp, color = AliflixContentSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                             }
                             Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary, modifier = Modifier.size(18.dp))
                         }
@@ -141,22 +140,14 @@ internal fun MobileSettingsDialog(
                     val talkPrefs = remember(context) { context.getSharedPreferences("aliflix-talk", android.content.Context.MODE_PRIVATE) }
                     var selectedVoice by remember { mutableStateOf(talkPrefs.getString("voice", "Aoede") ?: "Aoede") }
                     var voiceMenu by remember { mutableStateOf(false) }
-                    val voiceOptions = remember {
-                        listOf(
-                            "Aoede" to "Aoede · Warm & expressive",
-                            "Kore" to "Kore · Crisp & articulate",
-                            "Puck" to "Puck · Upbeat & playful",
-                            "Charon" to "Charon · Deep & calm",
-                        )
-                    }
                     SettingsGroup("DISCOVER") {
-                        SettingsToggle(Icons.Rounded.AutoAwesome, "Ask Aliflix", "Personal recommendations in Discover", aiRecommendationsEnabled, "settings-ask-aliflix-switch", onSetAiRecommendationsEnabled)
+                        SettingsToggle(Icons.Rounded.AutoAwesome, "Ask Aliflix", "", aiRecommendationsEnabled, "settings-ask-aliflix-switch", onSetAiRecommendationsEnabled)
                         SettingsDivider()
                         Box {
                             SettingsRow(
                                 Icons.Rounded.RecordVoiceOver,
                                 "Talk voice",
-                                voiceOptions.firstOrNull { it.first == selectedVoice }?.second ?: selectedVoice,
+                                selectedVoice,
                                 onClick = { voiceMenu = true },
                             ) {
                                 Icon(Icons.Rounded.ExpandMore, "Choose Talk voice", tint = AliflixAccentSecondary)
@@ -164,8 +155,8 @@ internal fun MobileSettingsDialog(
                             SettingsMenu(
                                 expanded = voiceMenu,
                                 dismiss = { voiceMenu = false },
-                                items = voiceOptions.map { it.first },
-                                label = { code -> voiceOptions.firstOrNull { it.first == code }?.second ?: code },
+                                items = listOf("Aoede", "Kore", "Puck", "Charon"),
+                                label = { it },
                                 selected = selectedVoice,
                             ) { chosen ->
                                 selectedVoice = chosen
@@ -201,12 +192,12 @@ internal fun MobileSettingsDialog(
                             Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary)
                         }
                         SettingsDivider()
-                        SettingsRow(Icons.Rounded.DeleteSweep, "Clear watch history", "Reset watched titles and recommendations", onClick = { clearConfirmation = true }) {
+                        SettingsRow(Icons.Rounded.DeleteSweep, "Clear watch history", "", onClick = { clearConfirmation = true }) {
                             Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary)
                         }
                     }
                     AliflixSurface(shape = AliflixCorners.Card, level = AliflixSurfaceLevel.Content) {
-                        SettingsRow(Icons.Rounded.AlternateEmail, "Get in touch", "Questions, ideas or feedback", onClick = { contactCard = true }) {
+                        SettingsRow(Icons.Rounded.AlternateEmail, "Get in touch", "", onClick = { contactCard = true }) {
                             Icon(Icons.Rounded.ChevronRight, null, tint = AliflixAccentSecondary)
                         }
                     }
@@ -218,8 +209,6 @@ internal fun MobileSettingsDialog(
                             verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             Icon(Icons.Rounded.MarkEmailRead, null, Modifier.size(38.dp), tint = AliflixAccentSecondary)
                             Text("Get in touch", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                            Text("Have questions about Aliflix, want to suggest a feature, report a bug, or share feedback? We're here to help.",
-                                style = MaterialTheme.typography.bodyMedium, color = AliflixContentSecondary)
                             FilledTonalButton(onClick = {
                                 val intent = android.content.Intent(android.content.Intent.ACTION_SENDTO,
                                     android.net.Uri.parse("mailto:Aliflixapp@proton.me?subject=Aliflix%20feedback"))

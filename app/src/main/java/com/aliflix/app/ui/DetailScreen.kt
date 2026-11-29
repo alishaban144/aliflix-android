@@ -73,7 +73,6 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -84,7 +83,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.aliflix.app.ui.discover.ShimmerBox
-import com.aliflix.app.ui.discover.openAskConversation
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -423,23 +421,6 @@ internal fun DetailScreen(
                         .padding(AliflixSpacing.Content),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    AliflixIconButton(
-                        onClick = {
-                            detailHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            openAskConversation(detailContext, anchor = item)
-                        },
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
-                            .aliflixSurface(AliflixSurfaceLevel.Selected, CircleShape),
-                    ) {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            contentDescription = "Ask Aliflix for similar titles",
-                            tint = AliflixAccentSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
                     AliflixIconButton(
                         onClick = {
                             detailHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)

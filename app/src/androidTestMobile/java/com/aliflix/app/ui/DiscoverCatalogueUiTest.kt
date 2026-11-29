@@ -57,7 +57,10 @@ class DiscoverCatalogueUiTest {
         compose.runOnIdle { assertEquals("Tom", submitted) }
         compose.onNodeWithText("Tom Hanks").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(person, openedPerson) }
-        compose.onNodeWithText("Movies", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("Movies").assertDoesNotExist()
+        compose.onNodeWithTag("discover-filters").performClick()
+        compose.onNodeWithText("Movies").performClick()
+        compose.onNodeWithText("Apply").performClick()
         compose.onNodeWithText("Tom Hanks").assertDoesNotExist()
         compose.onNodeWithText("Inception").assertIsDisplayed()
         compose.onNodeWithTag("discover-catalogue-submit").assertDoesNotExist()
