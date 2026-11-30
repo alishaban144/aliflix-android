@@ -65,8 +65,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -160,8 +158,6 @@ internal fun HomeScreen(
     previousFilter: HomeFilter = HomeFilter.FOR_YOU,
     onSelectFilter: (HomeFilter) -> Unit,
     modifier: Modifier = Modifier,
-    myListKeys: Set<String> = emptySet(),
-    onToggleMyList: ((Media) -> Unit)? = null,
 ) {
     val movieListState = rememberLazyListState()
     val tvListState = rememberLazyListState()
@@ -205,7 +201,6 @@ internal fun HomeScreen(
                         listState = filterListState, selectedFilter = visibleFilter, previousFilter = previousFilter,
                         onSelectFilter = onSelectFilter, modifier = Modifier.fillMaxSize(), controlsOutside = true,
                         pinnedHeaderBottom = { headerBottom }, showFilters = visibleFilter == selectedFilter,
-                        myListKeys = myListKeys, onToggleMyList = onToggleMyList,
                     )
                 }
             }
@@ -240,8 +235,6 @@ internal fun HomeFeed(
     controlsOutside: Boolean = false,
     pinnedHeaderBottom: () -> Float = { 0f },
     showFilters: Boolean = true,
-    myListKeys: Set<String> = emptySet(),
-    onToggleMyList: ((Media) -> Unit)? = null,
 ) {
     if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
         Column(modifier.fillMaxSize().aliflixScreenBackground()) {
@@ -396,10 +389,8 @@ internal fun HomeFeed(
                                 (if (automaticHeroTransition) 1f else -1f),
                         activeShot = pagerState.currentPage == page && listState.firstVisibleItemIndex == 0,
                         personalMatch = PersonalizationEngine.match(featured, likes),
-                        inMyList = featured.key in myListKeys,
                         onPlay = { onPlay(featured) },
                         onInfo = { onOpen(featured) },
-                        onToggleMyList = onToggleMyList?.let { toggle -> { toggle(featured) } },
                         modifier = Modifier
                             .zIndex(if (pagerState.currentPage == page) 1f else 0f)
                             .then(if (pagerState.currentPage != page) Modifier.clearAndSetSemantics {} else Modifier)
@@ -576,8 +567,6 @@ private fun HeroBanner(
     modifier: Modifier = Modifier,
     motionOffset: Float = 0f,
     activeShot: Boolean = false,
-    inMyList: Boolean = false,
-    onToggleMyList: (() -> Unit)? = null,
 ) {
     val fontScale = LocalDensity.current.fontScale
     val heroHeight = homeHeroHeight(fontScale)
@@ -724,26 +713,6 @@ private fun HeroBanner(
                     )
                     Spacer(Modifier.width(7.dp))
                     Text("More Info", fontWeight = FontWeight.Bold)
-                }
-                if (onToggleMyList != null) {
-                    AliflixSurface(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleMyList()
-                        },
-                        modifier = Modifier.size(50.dp),
-                        shape = AliflixCorners.Card,
-                        level = if (inMyList) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Chrome,
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (inMyList) Icons.Filled.Check else Icons.Filled.Add,
-                                contentDescription = if (inMyList) "Saved in My List" else "Add to My List",
-                                tint = if (inMyList) AliflixAccentSecondary else AliflixContentPrimary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    }
                 }
             }
         }

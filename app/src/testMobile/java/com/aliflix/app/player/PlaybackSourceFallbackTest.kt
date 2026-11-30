@@ -162,6 +162,8 @@ class PlaybackSourceFallbackTest {
         val selection=PlaybackSelection(Media(180,MediaType.MOVIE,"Minority Report"),source=PlaybackSource(MobilePlaybackProvider.FILMO))
         val candidates=initialPlaybackRace(playbackSourceFallbacks(selection,PlaybackPreferences()))
         assertEquals(selection,candidates.first())
+        assertEquals(listOf(PlaybackProviderId.CINEJOY, MobilePlaybackProvider.SEVEN_MOVIES, PlaybackProviderId.MOVIEPIRE),
+            candidates.drop(1).take(3).map { it.source.identity })
         assertTrue(candidates.size>1)
         var cleaned=false
         val winner=withTimeout(10_000) {
@@ -174,8 +176,8 @@ class PlaybackSourceFallbackTest {
         assertTrue(cleaned)
     }
 
-    @Test fun filmOCanFinishHostValidationBeforeTheFallbackStarts() = runTest {
-        val movie = Media(157336, MediaType.MOVIE, "Interstellar")
+    @Test fun eligibleGermanFilmOCanWinWhileTheBackupResolves() = runTest {
+        val movie = Media(424694, MediaType.MOVIE, "The Captain", originalLanguage = "de")
         val selection = PlaybackSelection(movie, source = PlaybackSource(MobilePlaybackProvider.FILMO))
         val started = mutableListOf<PlaybackProvider>()
         val winner = racePlaybackSources(playbackSourceFallbacks(selection, PlaybackPreferences())) { candidate ->
@@ -186,5 +188,22 @@ class PlaybackSourceFallbackTest {
         }
         assertEquals(MobilePlaybackProvider.FILMO, winner)
         assertEquals(MobilePlaybackProvider.FILMO, started.first())
+        assertTrue(started.size > 1)
+    }
+
+    @Test fun germanOnlyFilmoCannotWinTheAutomaticCoralineRoute() = runTest {
+        val coraline = Media(14836, MediaType.MOVIE, "Coraline", year = "2009", originalLanguage = "en")
+        val selection = PlaybackSelection(coraline, source = PlaybackSource(MobilePlaybackProvider.FILMO))
+        val german = NativePlaybackRequest("https://example.test/german.mp4", "video/mp4",
+            "https://example.test/", "Aliflix", "", coraline.title, 0, false, sourceAudioLanguage = "de")
+        assertFalse(acceptsAutomaticMovieAudio(selection, german))
+        assertTrue(acceptsAutomaticMovieAudio(selection, german.copy(sourceAudioLanguage = "en-US")))
+        val winner = withTimeout(1_000) {
+            racePlaybackSources(playbackSourceFallbacks(selection, PlaybackPreferences())) { candidate ->
+                check(acceptsAutomaticMovieAudio(candidate, german))
+                candidate.source.identity
+            }
+        }
+        assertNotEquals(MobilePlaybackProvider.FILMO, winner)
     }
 }

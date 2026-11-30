@@ -26,10 +26,15 @@ internal data class NativePlaybackRequest(
     val sourceAudioLanguage: String = "",
     val sourceAudioOptions: String = "",
     val sourceSubtitleOptions: String = "",
+    val startupAudioLanguage: String = "",
+    val companionAudioJson: String = "",
+    val companionAudioOffsetMs: Long = 0,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("sourceAudioLanguage", sourceAudioLanguage); put("sourceAudioOptions", sourceAudioOptions)
         put("sourceSubtitleOptions", sourceSubtitleOptions)
+        put("startupAudioLanguage", startupAudioLanguage); put("companionAudioJson", companionAudioJson)
+        put("companionAudioOffsetMs", companionAudioOffsetMs)
         put("streamUrlRules", streamUrlRules)
         put("preferredVideoWidth", preferredVideoWidth); put("preferredVideoHeight", preferredVideoHeight)
         put("offlineDownloadId", offlineDownloadId); put("offlineAutoSubtitles", offlineAutoSubtitles)
@@ -61,12 +66,14 @@ internal data class NativePlaybackRequest(
                 json.optInt("preferredVideoWidth"),
                 json.optInt("preferredVideoHeight"),
                 json.optString("sourceAudioLanguage"), json.optString("sourceAudioOptions"), json.optString("sourceSubtitleOptions"),
+                json.optString("startupAudioLanguage"), json.optString("companionAudioJson"),
+                json.optLong("companionAudioOffsetMs").coerceIn(0, 15_000),
             )
         }
     }
 }
 
-internal data class SourceAudioOption(val language: String, val label: String)
+internal data class SourceAudioOption(val language: String, val label: String, val id: String = language)
 internal fun NativePlaybackRequest.sourceAudioChoices(): List<SourceAudioOption> = runCatching {
     val options = org.json.JSONArray(sourceAudioOptions)
     (0 until options.length()).map { options.getJSONObject(it) }.map {
@@ -74,15 +81,16 @@ internal fun NativePlaybackRequest.sourceAudioChoices(): List<SourceAudioOption>
     }.distinctBy { it.language }.filter { offlineDownloadId.isBlank() || it.language == sourceAudioLanguage }
 }.getOrDefault(emptyList())
 
-internal fun NativePlaybackRequest.sourceCaptionTracks(): List<SubtitleTrack> = runCatching {
+internal fun NativePlaybackRequest.sourceCaptionTracks(provider: String = ""): List<SubtitleTrack> = runCatching {
     val captions = org.json.JSONArray(sourceSubtitleOptions)
     (0 until captions.length()).mapNotNull { index ->
         val caption = captions.getJSONObject(index)
         val code = canonicalSubtitleLanguageCode(caption.optString("language").ifBlank { caption.optString("label") })
         val language = com.aliflix.app.model.SubtitleLanguage.entries.firstOrNull { it.code == code } ?: return@mapNotNull null
-        val uri = URI(referer).resolve(caption.optString("file"))
+        val file = caption.optString("file").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val uri = runCatching { URI(referer).resolve(file) }.getOrNull() ?: return@mapNotNull null
         if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return@mapNotNull null
-        SubtitleTrack("serienstream:$index:${uri.host}", language.code, language.displayName, title,
+        SubtitleTrack("source:$index:${uri.host}:${uri.path}", language.code, language.displayName, provider.ifBlank { title },
             uri.path.substringAfterLast('/'), false, if (uri.path.endsWith(".srt")) "srt" else "vtt", null, uri.toString(), hashMatched = true)
     }
 }.getOrDefault(emptyList())

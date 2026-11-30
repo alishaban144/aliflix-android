@@ -39,6 +39,8 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -126,6 +128,7 @@ class NativePlaybackService : MediaSessionService() {
     private val httpFactory = DefaultHttpDataSource.Factory()
     private var relay: CastStreamRelay? = null
     private var request: NativePlaybackRequest? = null
+    private var companionAudio: NativePlaybackRequest? = null
     private var preferredQualityApplied = false
     private var preferredAudioLabelApplied = false
     private lateinit var cineJoyRecovery: CineJoyPlayerRecovery
@@ -429,9 +432,11 @@ class NativePlaybackService : MediaSessionService() {
         player.stop(); player.clearMediaItems()
         relay?.close(); relay = null
         request = next
+        companionAudio = next.companionAudio().takeIf { player.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_LOCAL }
         preferredQualityApplied = false
         preferredAudioLabelApplied = false
-        val preferredAudio = next.sourceAudioLanguage.takeIf { it.isNotBlank() }?.substringBefore('-')
+        val preferredAudio = (companionAudio?.sourceAudioLanguage ?: next.sourceAudioLanguage)
+            .ifBlank { next.startupAudioLanguage }.takeIf { it.isNotBlank() }?.substringBefore('-')
             ?: getSharedPreferences("native-audio-choice", MODE_PRIVATE).getString("language", null)
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
@@ -504,7 +509,24 @@ class NativePlaybackService : MediaSessionService() {
         startupVolume = startupVolume ?: localPlayer.volume
         localPlayer.volume = 0f
         videoClock.reset()
-        player.setMediaItem(localCaptionItem(checkNotNull(originalItem)), next.positionMs)
+        val localItem = localCaptionItem(checkNotNull(originalItem))
+        val companion = companionAudio
+        if (companion == null) player.setMediaItem(localItem, next.positionMs)
+        else {
+            val adaptive = (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW
+            val video = DefaultMediaSourceFactory(StartupStreamCache.mediaFactory(this, next, adaptive), ReferenceExtractorsFactory(embeddedSyncReference))
+                .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { next.referer == CineJoyNativeCatalog.REFERER })
+                .createMediaSource(localItem)
+            val audioItem = MediaItem.Builder().setUri(companion.url).setMimeType(companion.mimeType)
+            if (next.companionAudioOffsetMs > 0) audioItem.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(next.companionAudioOffsetMs).build())
+            val donor = DefaultMediaSourceFactory(StartupStreamCache.mediaFactory(this, companion))
+                .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { companion.referer == CineJoyNativeCatalog.REFERER })
+                .createMediaSource(audioItem.build())
+            localPlayer.setMediaSource(MergingMediaSource(true, false,
+                FilteringMediaSource(video, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
+                FilteringMediaSource(donor, C.TRACK_TYPE_AUDIO)), next.positionMs)
+        }
         PlaybackStartupTiming.mark("media3_prepare")
         player.prepare()
         player.playWhenReady = next.playing
@@ -531,7 +553,7 @@ class NativePlaybackService : MediaSessionService() {
     }
 
     private fun applySavedAudioChoice(tracks: androidx.media3.common.Tracks) {
-        if (preferredAudioLabelApplied) return
+        if (preferredAudioLabelApplied || companionAudio != null || request?.startupAudioLanguage?.isNotBlank() == true) return
         val savedLabel = selection?.let {
             getSharedPreferences("native-audio-choice", MODE_PRIVATE).getString("label:${it.source.identity.name}:${it.key}", null)
         }
@@ -938,7 +960,8 @@ class NativePlaybackService : MediaSessionService() {
                 .firstOrNull { it.isNotBlank() && it != "und" }.orEmpty()
             // VOE often exposes an unlabeled single soundtrack. The resolved
             // episode edition is authoritative before a show's original language.
-            resolvedDialogueLanguage(metadata, service.request?.sourceAudioLanguage.orEmpty())
+            resolvedDialogueLanguage(metadata, (service.companionAudio?.sourceAudioLanguage
+                ?: service.request?.sourceAudioLanguage).orEmpty())
         }.orEmpty()
 
         internal fun refreshAutomaticSubtitlePreferences() { activeService?.applyAutomaticSubtitlePreferences() }

@@ -170,7 +170,7 @@ internal class PlayerSeekThumbnails(private val context: Context, private val re
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-private class PreviewHlsPlaylists : HlsPlaylistParserFactory {
+internal class PreviewHlsPlaylists : HlsPlaylistParserFactory {
     private val default = DefaultHlsPlaylistParserFactory()
 
     override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> {

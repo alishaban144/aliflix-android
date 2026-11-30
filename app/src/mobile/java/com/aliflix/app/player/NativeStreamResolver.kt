@@ -47,6 +47,7 @@ internal class NativeStreamResolver(
     private var view: FrameLayout? = null
     private var closed = false
     private var miruro: MiruroNativeCatalog? = null
+    private var startupAudioLanguage = ""
     private var reportServers: (List<String>) -> Unit = {}
     private val children = mutableListOf<NativeStreamResolver>()
 
@@ -61,10 +62,13 @@ internal class NativeStreamResolver(
         parallelism: Int = 2,
         forceLowQuality: Boolean = false,
         audioLanguage: String? = null,
+        automaticMovieAudio: Boolean = false,
         allowVerification: Boolean = true,
         onServer: (String) -> Unit,
     ): NativePlaybackRequest {
         reportServers = onServers
+        startupAudioLanguage = if (automaticMovieAudio && selection.media.type == com.aliflix.app.model.MediaType.MOVIE)
+            filmoStartupLanguage(selection.media) else ""
         if (selection.source.identity.isIndianCatalogue) {
             val servers = try { IndianPlaybackCatalogue.resolveServers(selection) } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -104,8 +108,10 @@ internal class NativeStreamResolver(
             return request
         }
         if (selection.source.identity in setOf(MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD)) {
+            val requestedAudio = if (automaticMovieAudio && selection.source.identity == MobilePlaybackProvider.FILMO)
+                filmoStartupLanguage(selection.media) else audioLanguage
             return try { LinkedSiteCatalog(activity).resolve(selection,positionMs,excluded,preferredServer,strictPreferredServer,
-                audioLanguage,onServers,onServer) { label, target ->
+                requestedAudio,onServers,onServer) { label, target ->
                 val child=NativeStreamResolver(activity,progress,host)
                 children.add(child)
                 try { child.resolveSingle(selection,positionMs,emptySet(),label,listOf(label to target),true) {} }
@@ -201,7 +207,10 @@ internal class NativeStreamResolver(
     }
 
     private suspend fun validateStream(selection: PlaybackSelection, request: NativePlaybackRequest) {
-        StartupStreamCache.awaitPlayable(activity, request, expectedDuration = indianNativeDurationRange(selection))
+        val original = normalizedAudioLanguage(selection.media.originalLanguage)
+        StartupStreamCache.awaitPlayable(activity, request, audioLanguage = startupAudioLanguage,
+            expectedDuration = indianNativeDurationRange(selection),
+            requireAudioLanguage = startupAudioLanguage == "en" && original == "en")
     }
 
     /** Keep Flixer's own live server queue running while native Media3 validates each selected URL. */

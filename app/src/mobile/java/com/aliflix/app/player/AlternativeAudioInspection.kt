@@ -7,20 +7,24 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.*
 
-/** Track inspection only: no video decoder, playback, audio focus or PCM upload. */
-internal suspend fun hasVerifiedAudioLanguage(context:Context,request:NativePlaybackRequest,language:String):Boolean = withContext(Dispatchers.Main.immediate) {
+internal data class AudioStreamInspection(val durationMs: Long, val languages: List<String>) {
+    fun verifiedLanguages(declared: String): List<String> =
+        if (languages == listOf("") && normalizedAudioLanguage(declared).isNotBlank()) listOf(normalizedAudioLanguage(declared))
+        else languages.filter(String::isNotBlank).distinct()
+}
+
+/** Prepare track metadata without a video decoder or audio focus. */
+internal suspend fun inspectAudioStream(context:Context,request:NativePlaybackRequest):AudioStreamInspection = withContext(Dispatchers.Main.immediate) {
     withTimeout(9000) {
         val player=ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(StartupStreamCache.mediaFactory(context,request))).build()
         try {
             player.trackSelectionParameters=player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO,true)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT,true).setPreferredAudioLanguage(language).build()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT,true).build()
+            player.volume = 0f
             player.setMediaItem(MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType).build());player.prepare()
-            while(player.currentTracks.groups.none{it.type==C.TRACK_TYPE_AUDIO}){player.playerError?.let{throw it};delay(30)}
-            if(com.aliflix.app.BuildConfig.DEBUG)android.util.Log.i("AliflixOriginalAudio", "Tracks: "+player.currentTracks.groups.filter{it.type==C.TRACK_TYPE_AUDIO}.flatMap{group->(0 until group.length).map{group.getTrackFormat(it).language}}.joinToString())
-            player.currentTracks.groups.filter{it.type==C.TRACK_TYPE_AUDIO}.any{group->(0 until group.length).any { index->
-                group.getTrackFormat(index).language?.substringBefore('-')?.equals(language,true)==true
-            }}
+            while(player.playbackState != androidx.media3.common.Player.STATE_READY){player.playerError?.let{throw it};delay(30)}
+            AudioStreamInspection(player.duration, supportedAudioLanguages(player.currentTracks))
         }finally{player.release()}
     }
 }

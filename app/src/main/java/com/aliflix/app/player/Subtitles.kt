@@ -26,6 +26,7 @@ data class SubtitleTrack(
     val fps: String?,
     val downloadToken: String,
     val hashMatched: Boolean = false,
+    val timingOffsetMs: Long = 0,
 )
 
 data class SubtitleCue(
@@ -179,8 +180,14 @@ class SubtitleRepository(
                 parseTimedTextSubtitleCues(decoded)
             }
             if (cues.isEmpty()) throw SubtitleException("This subtitle file has no readable cues")
-            if (track.id.startsWith("flixer:"))
+            val filtered = if (track.id.startsWith("flixer:"))
                 cues.filterNot { it.text.contains("hoofoot.ru", ignoreCase = true) } else cues
+            if (track.timingOffsetMs == 0L) filtered else {
+                val offset = track.timingOffsetMs / 1000.0
+                filtered.filter { it.endSeconds > offset }.map {
+                    it.copy(startSeconds = (it.startSeconds - offset).coerceAtLeast(0.0), endSeconds = it.endSeconds - offset)
+                }
+            }
         }
     }.onFailure { if (it is CancellationException) throw it }
 

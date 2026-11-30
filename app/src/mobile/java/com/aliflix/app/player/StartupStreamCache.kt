@@ -31,7 +31,7 @@ internal object StartupStreamCache {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
 
-    fun mediaFactory(context: Context, request: NativePlaybackRequest): androidx.media3.datasource.DataSource.Factory {
+    fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         val origin = java.net.URI(request.referer).let { "${it.scheme}://${it.rawAuthority}" }
         val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
             .setConnectTimeoutMs(4_000).setReadTimeoutMs(4_000)
@@ -50,12 +50,13 @@ internal object StartupStreamCache {
         val upstream = factory(context, DefaultDataSource.Factory(context, playlists))
         return androidx.media3.datasource.DataSource.Factory {
             val source = upstream.createDataSource()
-            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(source, request) else source
+            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(source, request, adaptiveVideo = adaptiveVideo) else source
         }
     }
 
     suspend fun awaitPlayable(context: Context, request: NativePlaybackRequest, audioLanguage: String = "",
-        bufferMs: Long = 250, requireVideoFrame: Boolean = false, expectedDuration: LongRange? = null) = withContext(Dispatchers.Main.immediate) { withTimeout(12_000) {
+        bufferMs: Long = 250, requireVideoFrame: Boolean = false, expectedDuration: LongRange? = null,
+        requireAudioLanguage: Boolean = false) = withContext(Dispatchers.Main.immediate) { withTimeout(12_000) {
         val media = mediaFactory(context, request)
         val player = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request.referer == CineJoyNativeCatalog.REFERER }))
@@ -93,6 +94,10 @@ internal object StartupStreamCache {
             val groups=player.currentTracks.groups
             check(groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }) { "No playable video" }
             check(groups.none { it.type == C.TRACK_TYPE_AUDIO } || groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }) { "No playable audio" }
+            if (requireAudioLanguage) {
+                val labels = supportedAudioLanguages(player.currentTracks)
+                check(audioLanguage in labels || labels == listOf("")) { "Requested soundtrack unavailable" }
+            }
             while (requireVideoFrame && !renderedFrame) {
                 player.playerError?.let { throw it }
                 delay(50)

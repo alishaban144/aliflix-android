@@ -16,6 +16,57 @@ import java.util.concurrent.CopyOnWriteArrayList
 /** Hardware decoder proof: each independently encoded AAC track has a different measured frequency. */
 class NativeAudioSelectionDeviceTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun companionAudioDecodesFromItsOwnServerAndKeepsPrimaryVideo() {
+        grantNativeFixtureNetworkPermission()
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val context = instrument.targetContext
+        context.stopService(Intent(context, NativePlaybackService::class.java))
+        val bytes = instrument.context.assets.open("audio-language-fixture.mp4").use { it.readBytes() }
+        val frames = CopyOnWriteArrayList<ShortArray>()
+        NativeBackgroundPlaybackTest.FixtureServer(bytes).use { primary ->
+            NativeBackgroundPlaybackTest.FixtureServer(bytes).use { donor ->
+                val selection = PlaybackSelection(Media(2147482914, MediaType.MOVIE, "Cross-source validation"),
+                    source = PlaybackSource(PlaybackProviderId.RAMOFLIX))
+                val video = NativePlaybackRequest(primary.url, "video/mp4", "https://video.fixture.test/", "Aliflix", "",
+                    selection.media.title, 0, true, selectionJson = selection.nativeJson(), startupAudioLanguage = "en")
+                val german = video.copy(url = donor.url, referer = "https://audio.fixture.test/", sourceAudioLanguage = "de",
+                    selectionJson = selection.copy(source = PlaybackSource(MobilePlaybackProvider.FILMO)).nativeJson())
+                val file = File(context.cacheDir, "native-request-${java.util.UUID.randomUUID()}.json").apply {
+                    writeText(video.copy(companionAudioJson = german.toJson()).toJson())
+                }
+                try {
+                    ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
+                        .putExtra("requestFile", file.name), nativePhoneLaunchOptions()).use { scenario ->
+                        await("Companion ready") { var ready = false; scenario.onActivity { ready = it.playbackController?.isPlaying == true }; ready }
+                        NativePlaybackService.debugObserveSpeech { _, pcm -> frames.add(pcm) }
+                        await("Companion German PCM") { frequency(frames.takeLast(25)) in 820.0..940.0 }
+                        scenario.onActivity {
+                            assertEquals(primary.url, NativePlaybackService.renderedStreamUrl)
+                            assertEquals(donor.url, NativePlaybackService.activeRequest?.companionAudio()?.url)
+                            assertEquals("de", NativePlaybackService.selectedAudioLanguage())
+                            assertNull(it.playbackController?.playerError)
+                        }
+                        compose.onNodeWithContentDescription("More").performClick()
+                        compose.onNodeWithText("Audio & subtitles").performClick()
+                        frames.clear()
+                        compose.onNodeWithText("Audio from Ramoflix").performClick()
+                        await("Primary English PCM") { frequency(frames.takeLast(25)) in 400.0..480.0 }
+                        scenario.onActivity {
+                            assertEquals(primary.url, NativePlaybackService.renderedStreamUrl)
+                            assertEquals("en", NativePlaybackService.selectedAudioLanguage())
+                            assertNull(NativePlaybackService.activeRequest?.companionAudio())
+                        }
+                    }
+                } finally {
+                    NativePlaybackService.debugObserveSpeech(null)
+                    context.stopService(Intent(context, NativePlaybackService::class.java))
+                    file.delete()
+                }
+            }
+        }
+    }
+
     @Test fun languageRowChangesActuallyDecodedAudioAndRapidChoicesKeepTheLastTrack() {
         grantNativeFixtureNetworkPermission()
         val instrument = InstrumentationRegistry.getInstrumentation()

@@ -194,6 +194,7 @@ internal data class NativePlayerUi(
     val playbackSelection: PlaybackSelection? = null,
     val sourceAudioOptions: List<SourceAudioOption> = emptyList(),
     val sourceAudioLanguage: String = "",
+    val companionAudioId: String? = null,
     val pendingSourceAudioLanguage: String? = null,
     val verificationRequired: Boolean = false,
 )
@@ -1035,16 +1036,24 @@ internal fun NativePlayerScreen(
                         Text("AUDIO", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         if (state.sourceAudioOptions.isNotEmpty()) {
                             val nativeGroups=player?.currentTracks?.groups.orEmpty().filter{it.type==C.TRACK_TYPE_AUDIO}
-                            val nativeLanguages=nativeGroups.flatMap{g->(0 until g.length).mapNotNull{g.getTrackFormat(it).language?.substringBefore('-')}}
-                            state.sourceAudioOptions.filter{nativeGroups.sumOf{it.length}<=1||it.language !in nativeLanguages}.forEach { audio ->
+                            val nativeLanguages = nativeGroups.flatMap { group ->
+                                (0 until group.length).map { normalizedAudioLanguage(group.getTrackFormat(it).language) }
+                            }
+                            val haveSourceEditions = state.sourceAudioOptions.any { it.id == it.language }
+                            state.sourceAudioOptions.filter { audio ->
+                                audio.id != audio.language || (state.companionAudioId == null &&
+                                    (nativeLanguages.size <= 1 || audio.language !in nativeLanguages))
+                            }.forEach { audio ->
                                 SheetOption(audio.label,
                                     if (audio.language.equals(state.playbackSelection?.media?.originalLanguage, true)) "Original" else "",
-                                    selected = audio.language == state.sourceAudioLanguage && state.pendingSourceAudioLanguage == null,
-                                    pending = audio.language == state.pendingSourceAudioLanguage) {
-                                    onSourceAudioSelected(audio.language)
+                                    selected = (state.companionAudioId ?: state.sourceAudioLanguage) == audio.id && state.pendingSourceAudioLanguage == null,
+                                    pending = audio.id == state.pendingSourceAudioLanguage) {
+                                    onSourceAudioSelected(audio.id)
                                 }
                             }
-                            if(nativeGroups.sumOf{it.length}>1) TrackOptions(player,C.TRACK_TYPE_AUDIO,trackRevision,pendingAudio=audioSelection.pending,confirmedAudio=audioSelection.selected.takeUnless{state.external},onTrackSelected=onAudioSelected){_,_->}
+                            if (state.companionAudioId == null && (!haveSourceEditions || nativeLanguages.size > 1))
+                                TrackOptions(player, C.TRACK_TYPE_AUDIO, trackRevision, pendingAudio = audioSelection.pending,
+                                    confirmedAudio = audioSelection.selected.takeUnless { state.external }, onTrackSelected = onAudioSelected) { _, _ -> }
                         } else TrackOptions(player, C.TRACK_TYPE_AUDIO, trackRevision, pendingAudio = audioSelection.pending, confirmedAudio = audioSelection.selected.takeUnless { state.external }, onTrackSelected = onAudioSelected) { _, _ -> }
                         Spacer(Modifier.height(4.dp))
                         }

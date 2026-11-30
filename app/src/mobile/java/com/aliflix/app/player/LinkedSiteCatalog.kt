@@ -160,7 +160,9 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
                 request
                 }
                 if(com.aliflix.app.BuildConfig.DEBUG)android.util.Log.d("AliflixSite","${selection.source.identity.name}: host resolved; validating native media")
-                StartupStreamCache.awaitPlayable(activity,request.copy(sourceAudioLanguage=link.language.substringBefore('-')))
+                val language = link.language.substringBefore('-')
+                StartupStreamCache.awaitPlayable(activity, request, audioLanguage = language,
+                    requireAudioLanguage = selection.source.identity == MobilePlaybackProvider.FILMO)
                 val resolved=request.copy(sourceAudioLanguage=link.language,sourceAudioOptions=JSONArray().apply {
                     links.distinctBy { it.language }.forEach { put(JSONObject().put("language",it.language).put("label",it.audioLabel)) }
                 }.toString())

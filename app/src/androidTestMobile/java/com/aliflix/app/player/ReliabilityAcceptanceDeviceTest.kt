@@ -15,6 +15,73 @@ import kotlinx.coroutines.*
 
 /** Opt-in physical playback proof for the reported identities, including short-form content. */
 class ReliabilityAcceptanceDeviceTest {
+    @Test fun germanLanguageFilmKeepsFilmoFirst() {
+        Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("coralineLive") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val service = Intent(context, NativePlaybackService::class.java)
+        context.stopService(service)
+        val selection = PlaybackSelection(Media(104, MediaType.MOVIE, "Run Lola Run", year = "1998", imdbId = "tt0130827",
+            originalLanguage = "de", runtime = "80 min"), source = PlaybackSource(MobilePlaybackProvider.FILMO))
+        try {
+            ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
+                .putExtra("selection", selection.nativeJson()), nativePhoneLaunchOptions()).use { scenario ->
+                assertTrue("Run Lola Run timed out", scenario.awaitState(55) { it.playbackUiState.ready && it.playbackController?.isPlaying == true })
+                scenario.onActivity {
+                    val request = checkNotNull(NativePlaybackService.activeRequest)
+                    assertEquals(MobilePlaybackProvider.FILMO, nativeSelection(request.selectionJson).source.identity)
+                    assertEquals("de", NativePlaybackService.selectedAudioLanguage())
+                }
+            }
+        } finally { context.stopService(service) }
+    }
+
+    @Test fun coralineUsesGeneralVideoWithFilmoGermanAudio() {
+        Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("coralineLive") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val service = Intent(context, NativePlaybackService::class.java)
+        context.stopService(service)
+        val selection = PlaybackSelection(Media(14836, MediaType.MOVIE, "Coraline", year = "2009", imdbId = "tt0327597",
+            originalLanguage = "en", runtime = "100 min"), source = PlaybackSource(MobilePlaybackProvider.FILMO))
+        try {
+            ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
+                .putExtra("selection", selection.nativeJson()), nativePhoneLaunchOptions()).use { scenario ->
+                val started = SystemClock.elapsedRealtime()
+                assertTrue("Coraline timed out", scenario.awaitState(55) { it.playbackUiState.ready && it.playbackController?.isPlaying == true })
+                scenario.onActivity {
+                    val request = checkNotNull(NativePlaybackService.activeRequest)
+                    assertNotEquals(MobilePlaybackProvider.FILMO, nativeSelection(request.selectionJson).source.identity)
+                    assertNotEquals("de", NativePlaybackService.selectedAudioLanguage())
+                    android.util.Log.i("AliflixTracks", "Coraline first frame ${SystemClock.elapsedRealtime() - started}ms, " +
+                        "${nativeSelection(request.selectionJson).source.identity.name}, audio=${NativePlaybackService.selectedAudioLanguage()}")
+                }
+                val german = "${COMPANION_AUDIO_PREFIX}FILMO:de"
+                assertTrue("No compatible German Filmo track", scenario.awaitState(95) { screen ->
+                    screen.playbackUiState.sourceAudioOptions.any { it.id == german }
+                })
+                scenario.onActivity { it.selectSourceAudio(german) }
+                assertTrue("Filmo audio did not start against general-provider video", scenario.awaitState(25) { screen ->
+                    val request = NativePlaybackService.activeRequest ?: return@awaitState false
+                    val audio = request.companionAudio() ?: return@awaitState false
+                    screen.playbackUiState.pendingSourceAudioLanguage == null && screen.playbackController?.isPlaying == true &&
+                        NativePlaybackService.selectedAudioLanguage() == "de" && NativePlaybackService.renderedStreamUrl == request.url &&
+                        nativeSelection(audio.selectionJson).source.identity == MobilePlaybackProvider.FILMO &&
+                        nativeSelection(request.selectionJson).source.identity != MobilePlaybackProvider.FILMO
+                })
+            }
+        } finally { context.stopService(service) }
+    }
+
+    private fun ActivityScenario<NativePlayerActivity>.awaitState(seconds: Long, condition: (NativePlayerActivity) -> Boolean): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + seconds * 1_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            var matched = false
+            onActivity { matched = condition(it) }
+            if (matched) return true
+            Thread.sleep(200)
+        }
+        return false
+    }
+
     @Test fun auditEveryProviderWithoutAutomaticSubstitution() {
         Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("providerAudit")=="true")
         val context=InstrumentationRegistry.getInstrumentation().targetContext
@@ -28,6 +95,7 @@ class ReliabilityAcceptanceDeviceTest {
             scenario.onActivity { activity=it;host=android.widget.FrameLayout(it);it.setContentView(host) }
             for(provider in providers) {
                 val media=when {
+                    provider.isIndianCatalogue -> Media(858133, MediaType.MOVIE, "Kantara", year="2022", imdbId="tt15327088", originalLanguage="kn", runtime="148 min")
                     provider.isAnimeNative -> if(alternate) Media(37854,MediaType.TV,"One Piece",year="1999",originalLanguage="ja",genres=listOf("Animation")) else Media(73223,MediaType.TV,"Black Clover",year="2017",originalLanguage="ja",genres=listOf("Animation"))
                     provider==MobilePlaybackProvider.SERIENSTREAM -> Media(70523,MediaType.TV,"Dark",year="2017",imdbId="tt5753856",originalLanguage="de")
                     alternate -> Media(157336,MediaType.MOVIE,"Interstellar",year="2014",imdbId="tt0816692",originalLanguage="en")
@@ -48,7 +116,8 @@ class ReliabilityAcceptanceDeviceTest {
                 File(context.getExternalFilesDir(null),"providers-177.json").writeText(receipt.toString(2))
             }
         }
-        assertEquals(if(requested==null)12 else 1,receipt.length())
+        assertTrue("Unknown audited provider: $requested", providers.isNotEmpty())
+        assertEquals(providers.size,receipt.length())
     }
     @Test fun requestedTitlesPlayAndSeek() {
         Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveReliability")=="true")

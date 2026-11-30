@@ -1262,8 +1262,6 @@ fun AliflixApp(
                             if (it != HomeFilter.NEW) previousHomeFilterName = it.name
                             homeFilterName = it.name
                         },
-                        myListKeys = myList.mapTo(linkedSetOf(), Media::key),
-                        onToggleMyList = viewModel::toggleMyList,
                         modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
                     )
 

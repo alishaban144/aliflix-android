@@ -2,8 +2,19 @@ package com.aliflix.app.player
 
 import com.aliflix.app.model.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.launch
+
+internal fun filmoStartupLanguage(media: Media): String =
+    if (canonicalSubtitleLanguageCode(media.originalLanguage) == "DE") "de" else "en"
+
+internal fun acceptsAutomaticMovieAudio(selection: PlaybackSelection, request: NativePlaybackRequest): Boolean =
+    selection.source.identity != MobilePlaybackProvider.FILMO ||
+        canonicalSubtitleLanguageCode(request.sourceAudioLanguage).equals(filmoStartupLanguage(selection.media), true)
+
+internal fun NativePlaybackRequest.withMovieStartupAudio(selection: PlaybackSelection): NativePlaybackRequest =
+    if (selection.media.type == MediaType.MOVIE) copy(startupAudioLanguage = filmoStartupLanguage(selection.media)) else this
 
 /** Keep content/progress identity while trying every available provider automatically. */
 internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: PlaybackPreferences): List<PlaybackSelection> {
@@ -26,6 +37,15 @@ internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<Play
             when (val provider = it.source.identity) {
                 MobilePlaybackProvider.FLIXER, PlaybackProviderId.MOVIEPIRE -> 1
                 else -> if (provider.isIndianCatalogue) 0 else 2
+            }
+        }
+        candidates.firstOrNull()?.source?.identity == MobilePlaybackProvider.FILMO -> candidates.sortedBy {
+            when (it.source.identity) {
+                MobilePlaybackProvider.FILMO -> 0
+                PlaybackProviderId.CINEJOY -> 1
+                MobilePlaybackProvider.SEVEN_MOVIES -> 2
+                PlaybackProviderId.MOVIEPIRE -> 3
+                else -> 4
             }
         }
         else -> candidates
@@ -77,26 +97,31 @@ internal fun verifyNativeDuration(durationMs: Long, expected: LongRange?) {
 }
 
 /** Give the chosen catalogue a brief head start, with bounded concurrent alternatives. */
-internal suspend fun <T : Any> racePlaybackSources(candidates: List<PlaybackSelection>, attempt: suspend (PlaybackSelection) -> T): T {
+internal suspend fun <T : Any> racePlaybackSources(candidates: List<PlaybackSelection>, attempt: suspend (PlaybackSelection) -> T): T = coroutineScope {
     val indianCatalogue = candidates.firstOrNull()?.source?.identity?.isIndianCatalogue == true
-    val filmOAttempt = candidates.firstOrNull()
+    val filmoFirst = candidates.firstOrNull()
         ?.takeIf { it.source.identity == MobilePlaybackProvider.FILMO }
-        ?.let { CompletableDeferred<Unit>() }
-    return firstSuccessful(candidates.mapIndexed { index, candidate -> suspend {
+    val filmoPriority = filmoFirst?.let { CompletableDeferred<Unit>() }
+    val priorityDeadline = filmoFirst?.let {
+        launch {
+            delay(if (filmoStartupLanguage(it.media) == "de") 4_500 else 2_500)
+            filmoPriority?.complete(Unit)
+        }
+    }
+    try { firstSuccessful(candidates.mapIndexed { index, candidate -> suspend {
         if (index == 0) {
-            // FilmO must open an external host and validate its media before it can win.
             try {
                 attempt(candidate)
-            } finally {
-                filmOAttempt?.complete(Unit)
+            } catch (error: Exception) {
+                filmoPriority?.complete(Unit)
+                throw error
             }
         } else {
             if (indianCatalogue && (candidate.source.identity.isIndianCatalogue ||
                     candidate.source.identity == MobilePlaybackProvider.FLIXER ||
                     candidate.source.identity == PlaybackProviderId.MOVIEPIRE)) delay(250)
-            else if (filmOAttempt == null) delay(900)
-            else withTimeoutOrNull(8_000) { filmOAttempt.await() }
-            attempt(candidate)
+            else if (filmoPriority == null) delay(900)
+            attempt(candidate).also { filmoPriority?.await() }
         }
-    } }, parallelism = 4)
+    } }, parallelism = 4) } finally { priorityDeadline?.cancel() }
 }

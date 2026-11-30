@@ -93,9 +93,9 @@ internal fun claimDetailPreload(selection: PlaybackSelection) {
                             try {
                                 var server = candidate.source.identity.displayName
                                 val request = withTimeout(resolveBudgetMillis(candidate.source.identity)) {
-                                    adapter.resolve(candidate, position, emptySet(), parallelism = 2, allowVerification = false) { server = it }
+                                    adapter.resolve(candidate, position, emptySet(), parallelism = 1,
+                                        automaticMovieAudio = true, allowVerification = false) { server = it }
                                 }
-                                StartupStreamCache.awaitPlayable(activity, request.copy(playing = false))
                                 DetailPreloadStore.Entry(candidate, server, request)
                             } finally { adapter.close() }
                         }
