@@ -1113,6 +1113,20 @@ internal fun NativePlayerScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "BETA",
+                                        color = AliflixAccentSecondary,
+                                        fontSize = 8.sp,
+                                        lineHeight = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.5.sp,
+                                        maxLines = 1,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(AliflixAccentSecondary.copy(alpha = .12f))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    )
                                     if (synced && !state.audioSyncDetail.isNullOrBlank()) {
                                         Spacer(Modifier.width(8.dp))
                                         Text(

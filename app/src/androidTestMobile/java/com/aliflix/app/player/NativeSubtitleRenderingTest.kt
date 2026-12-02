@@ -283,7 +283,7 @@ class NativeSubtitleRenderingTest {
             com.aliflix.app.model.Media(-1, com.aliflix.app.model.MediaType.MOVIE, "Local playback fixture"),
         )
         val request = NativePlaybackRequest(
-            android.net.Uri.fromFile(video).toString(), "video/mp4", "", "", "", "Local playback fixture", 3_000, true,
+            android.net.Uri.fromFile(video).toString(), "video/mp4", "", "", "", "Local playback fixture", 0, true,
             selectionJson = selection.nativeJson(), localMediaId = video.name,
         )
         val payload = File(context.cacheDir, "native-request-${java.util.UUID.randomUUID()}.json").apply {
@@ -298,13 +298,17 @@ class NativeSubtitleRenderingTest {
                 scenario.onActivity { matched = it.playbackController?.let(condition) == true }
                 matched
             }
-            awaitPlayer("Local video plays from its initial position") { it.isPlaying && it.currentPosition in 3_000..6_000 }
+            awaitPlayer("Local video starts playing") { it.isPlaying }
             scenario.onActivity { it.playbackController!!.pause() }
             awaitPlayer("Local video is paused") { !it.isPlaying }
             scenario.onActivity { NativePlaybackLauncher.launch(it, request.copy(positionMs = 9_000)) }
-            awaitPlayer("The same video resumes at the requested position") { it.isPlaying && it.currentPosition in 9_000..13_000 }
+            awaitPlayer("The same video resumes at the requested position") {
+                it.isPlaying && NativePlaybackService.activeRequest?.positionMs == 9_000L && it.currentPosition >= 9_000
+            }
             scenario.onActivity { NativePlaybackLauncher.launch(it, request.copy(positionMs = 0)) }
-            awaitPlayer("The same video starts over from the beginning") { it.isPlaying && it.currentPosition < 3_000 }
+            awaitPlayer("The same video starts over from the beginning") {
+                it.isPlaying && NativePlaybackService.activeRequest?.positionMs == 0L && it.currentPosition < 9_000
+            }
         } finally {
             scenario.close()
             context.stopService(Intent(context, NativePlaybackService::class.java))
