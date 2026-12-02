@@ -143,6 +143,7 @@ class NativePlaybackService : MediaSessionService() {
     private val embeddedSyncReference = EmbeddedSyncReference()
     private var playedUntil = 0.0
     private var lastAudioFingerprint = ""
+    private var lastAudioFormat: androidx.media3.common.Format? = null
     private val subtitleFiles = mutableListOf<java.io.File>()
     private var selection: PlaybackSelection? = null
     private var presentation: Presentation? = null
@@ -287,9 +288,14 @@ class NativePlaybackService : MediaSessionService() {
         player.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                 val fingerprint = selectedAudioFingerprint()
-                if (fingerprint.isNotBlank() && fingerprint != lastAudioFingerprint) {
+                val currentAudioFormat = selectedAudioFormat()
+                if (fingerprint.isNotBlank() && !sameAudioTrackIdentity(lastAudioFingerprint, fingerprint, lastAudioFormat, currentAudioFormat)) {
                     speechCapture.reset(); playedUntil = player.currentPosition / 1000.0
                     lastAudioFingerprint = fingerprint
+                    lastAudioFormat = currentAudioFormat
+                } else if (fingerprint.isNotBlank()) {
+                    lastAudioFingerprint = fingerprint
+                    if (currentAudioFormat != null) lastAudioFormat = currentAudioFormat
                 }
                 if (!preferredQualityApplied && (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality == PreferredVideoQuality.LOW && lowestVideoTrack(tracks) != null) {
                     preferredQualityApplied = true
@@ -425,6 +431,7 @@ class NativePlaybackService : MediaSessionService() {
         speechCapture.reset()
         embeddedSyncReference.reset(); playedUntil = 0.0
         lastAudioFingerprint = ""
+        lastAudioFormat = null
         saveProgress(true)
         sceneEndMessage?.cancel()
         sceneEndMessage = null
@@ -923,6 +930,21 @@ class NativePlaybackService : MediaSessionService() {
         }
 
         internal fun speechEvidence(): List<SpeechWindow> = activeService?.let { it.speechCapture.windows(it.playedUntil) }.orEmpty()
+        internal fun softSpeechEvidence(): List<SpeechWindow> = activeService?.let { it.speechCapture.softSpeechWindows(it.playedUntil) }.orEmpty()
+        internal fun selectedAudioFormat(): androidx.media3.common.Format? {
+            val service = activeService ?: return null
+            return service.localPlayer.currentTracks.groups
+                .asSequence()
+                .filter { it.type == C.TRACK_TYPE_AUDIO }
+                .flatMap { group -> (0 until group.length).asSequence().filter { group.isTrackSelected(it) }.map { group.getTrackFormat(it) } }
+                .firstOrNull()
+                ?: service.localPlayer.audioFormat
+        }
+        internal fun activeCompanionAudio(): NativePlaybackRequest? = activeService?.companionAudio
+        internal fun mediaDurationSeconds(): Double = activeService?.localPlayer?.duration
+            ?.takeIf { it > 0L && it != C.TIME_UNSET }
+            ?.div(1000.0)
+            ?: Double.NaN
         internal val sceneFrameReleaseNs: Long get() = activeService?.videoClock?.releaseTimeNs ?: 0L
         internal val canRecordProgress: Boolean get() = activeService?.let {
             it.pendingResumeMs == null && (renderedStreamUrl == activeStreamUrl ||

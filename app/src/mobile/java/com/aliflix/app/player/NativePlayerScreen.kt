@@ -68,8 +68,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.BrightnessHigh
@@ -184,10 +185,14 @@ internal data class NativePlayerUi(
     val subtitleCatalogueLoading: Boolean = false,
     val subtitleError: String? = null,
     val audioSyncState: String? = null,
+    val audioSyncDetail: String? = null,
+    val audioSyncProgress: Float? = null,
     val audioSyncRemainingSeconds: Int? = null,
     val audioSyncAvailable: Boolean = false,
     val audioSyncApplied: Boolean = false,
     val audioSyncMessage: String? = null,
+    val uploadedSubtitles: List<SubtitleTrack> = emptyList(),
+    val isLocalMedia: Boolean = false,
     val message: String? = null,
     val segments: List<IntroSegment> = emptyList(),
     val playbackSelection: PlaybackSelection? = null,
@@ -251,6 +256,10 @@ internal fun NativePlayerScreen(
     onSubtitleSearch: () -> Unit = {},
     onOpenSubtitleCatalogue: () -> Unit = {},
     onSubtitle: (SubtitleTrack) -> Unit = {},
+    onUploadSubtitle: (() -> Unit)? = null,
+    onRemoveUploadedSubtitle: ((SubtitleTrack) -> Unit)? = null,
+    onEmbeddedSubtitleSelected: ((androidx.media3.common.TrackGroup, Int) -> Unit)? = null,
+    onSubtitleSheetVisibilityChanged: (Boolean) -> Unit = {},
     onAudioSelected: (androidx.media3.common.TrackGroup, Int) -> Unit = { _, _ -> },
     onSourceAudioSelected: (String) -> Unit = {},
     onSubtitleDisable: () -> Unit = {},
@@ -286,8 +295,10 @@ internal fun NativePlayerScreen(
     var shareScene by remember(state.playbackSelection?.key, NativePlaybackService.activeRequestId) { mutableStateOf(false) }
     var partyTopBarHeight by remember { mutableIntStateOf(56) }
     var sheet by remember { mutableStateOf<String?>(null) }
+    val subtitleSheetOpen = sheet in listOf("Audio & subtitles", "Languages & subtitles", "Subtitles")
+    LaunchedEffect(subtitleSheetOpen) { onSubtitleSheetVisibilityChanged(subtitleSheetOpen) }
     LaunchedEffect(sheet, state.ready, state.playbackSelection?.key) {
-        if (state.ready && sheet in listOf("Audio & subtitles", "Languages & subtitles", "Subtitles")) {
+        if (state.ready && subtitleSheetOpen) {
             onOpenSubtitleCatalogue()
         }
     }
@@ -593,7 +604,7 @@ internal fun NativePlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedButton(
+                        if (!state.isLocalMedia) OutlinedButton(
                             onClick = { moreVisible = true },
                             border = null,
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -857,16 +868,16 @@ internal fun NativePlayerScreen(
         }
 
         if (previewOffset && !state.external) {
-            SubtitleOffsetControls(
-                settings.subtitleDelayTenths,
-                onSubtitleDelayStep,
+            AliflixSubtitleOffsetCard(
+                tenths = settings.subtitleDelayTenths,
+                onStep = onSubtitleDelayStep,
                 onReset = { onSubtitleDelayChange(0) },
                 onTogglePreview = { previewOffset = false },
                 preview = true,
                 modifier = Modifier.align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(top = if (controls) 80.dp else 12.dp, start = 12.dp, end = 12.dp)
-                    .widthIn(max = 300.dp),
+                    .widthIn(max = 340.dp),
             )
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(16.dp))
@@ -908,12 +919,12 @@ internal fun NativePlayerScreen(
         }
         MobilePlayerMoreSheet(
             synchronizedPlayback = partyState.active,
-            onWatchTogether = onWatchTogether.takeIf { sceneRange == null },
+            onWatchTogether = onWatchTogether.takeIf { sceneRange == null && !state.isLocalMedia },
             onShareScene = {
                 moreVisible = false
                 shareScene = true
-            }.takeIf { duration in 1..86_400_000L && player?.isCurrentMediaItemSeekable == true && !preparing && state.error == null },
-            germanEdition = germanEdition,
+            }.takeIf { !state.isLocalMedia && duration in 1..86_400_000L && player?.isCurrentMediaItemSeekable == true && !preparing && state.error == null },
+            germanEdition = germanEdition.takeUnless { state.isLocalMedia },
             onGermanEdition = onGermanEdition,
             visible = moreVisible,
             audioBoost = settings.boostAudio,
@@ -924,8 +935,9 @@ internal fun NativePlayerScreen(
             providers = providerOptions,
             providerDiscovery = state.providerDiscovery,
             checkingAlternativeProvider = state.checkingAlternativeProvider,
+            showStreamingSource = !state.isLocalMedia,
             onTryAlternativeProvider = onTryAlternativeProvider.takeIf {
-                !state.external && state.ready && !preparing &&
+                !state.isLocalMedia && !state.external && state.ready && !preparing &&
                     NativePlaybackService.activeRequest?.offlineDownloadId.isNullOrBlank() && providerOptions.size > 1
             },
             onSelectProvider = { provider -> onSelectProviderServer(provider, "Auto") },
@@ -972,7 +984,7 @@ internal fun NativePlayerScreen(
                 }
                 interaction++
                 Unit
-            }).takeIf { sceneRange == null || state.external },
+            }).takeIf { !state.isLocalMedia && (sceneRange == null || state.external) },
         )
         if (shareScene && duration in 1..86_400_000L && !preparing && state.error == null) {
             ShareSceneSheet(playbackSelection, duration, position, thumbnails) {
@@ -1060,39 +1072,94 @@ internal fun NativePlayerScreen(
                         if (sheet == "Audio & subtitles") {
                         // Subtitle Sync / Delay
                         Text("SUBTITLE SYNC", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        val syncing = state.audioSyncState in setOf("Syncing…")
-                        val retry = state.audioSyncState != null && !syncing && state.audioSyncState != "Synced"
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(
-                            onClick = onSyncWithAudio,
-                            enabled = state.audioSyncAvailable || syncing,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = AliflixAccentPrimary.copy(alpha = .18f), contentColor = AliflixAccentSecondary),
-                        ) {
-                            if (syncing) com.aliflix.app.ui.common.AliflixSyncBars(Modifier.size(22.dp, 28.dp))
-                            else Icon(if (retry) Icons.Filled.Refresh else Icons.Rounded.GraphicEq, null, Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Text(if (retry) "Retry" else state.audioSyncState ?: "Sync with Audio", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.width(6.dp))
-                            Text("BETA", color = AliflixAccentSecondary, fontSize = 8.sp, lineHeight = 10.sp,
-                                fontWeight = FontWeight.Bold, letterSpacing = .5.sp, maxLines = 1,
-                                modifier = Modifier.clip(RoundedCornerShape(5.dp))
-                                    .background(AliflixAccentSecondary.copy(alpha = .12f))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp))
+                        val syncing = state.audioSyncState == "Syncing…"
+                        val synced = state.audioSyncState == "Synced" && state.audioSyncApplied
+                        val failed = state.audioSyncState != null && !syncing && !synced
+                        val failedLabel = if (state.audioSyncState == "No dialogue") "No dialogue" else "Retry"
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onSyncWithAudio,
+                                    enabled = state.audioSyncAvailable || syncing,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = if (synced) AliflixAccentPrimaryContainer.copy(alpha = .55f)
+                                        else AliflixAccentPrimary.copy(alpha = .18f),
+                                        contentColor = AliflixAccentSecondary,
+                                    ),
+                                ) {
+                                    when {
+                                        syncing -> com.aliflix.app.ui.common.AliflixSyncBars(Modifier.size(22.dp, 26.dp))
+                                        synced -> Icon(Icons.Filled.Check, null, Modifier.size(18.dp))
+                                        failed -> Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
+                                        else -> Icon(Icons.Rounded.GraphicEq, null, Modifier.size(20.dp))
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = when {
+                                            syncing -> "Syncing…"
+                                            synced -> "Synced"
+                                            failed -> failedLabel
+                                            else -> "Sync with Audio"
+                                        },
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (synced && !state.audioSyncDetail.isNullOrBlank()) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = state.audioSyncDetail,
+                                            color = AliflixAccentSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(AliflixAccentPrimary.copy(alpha = .24f))
+                                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                    if (syncing) {
+                                        Spacer(Modifier.weight(1f))
+                                        Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                                if (state.audioSyncApplied) {
+                                    TextButton(onClick = onResetSubtitleSync) {
+                                        Text("Reset", color = AliflixAccentSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
                             if (syncing) {
-                                Spacer(Modifier.weight(1f))
-                                Text("Cancel", fontSize = 11.sp)
+                                val progress = state.audioSyncProgress
+                                if (progress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                                        color = AliflixAccentSecondary,
+                                        trackColor = Color.White.copy(alpha = .10f),
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                                        color = AliflixAccentSecondary,
+                                        trackColor = Color.White.copy(alpha = .10f),
+                                    )
+                                }
                             }
                         }
-                        if (state.audioSyncApplied) TextButton(onClick = onResetSubtitleSync) {
-                            Text("Reset", color = AliflixAccentSecondary, fontSize = 11.sp)
-                        }
-                        }
-                        SubtitleOffsetControls(
-                            settings.subtitleDelayTenths,
-                            onSubtitleDelayStep,
+                        AliflixSubtitleOffsetCard(
+                            tenths = settings.subtitleDelayTenths,
+                            onStep = onSubtitleDelayStep,
                             onReset = { onSubtitleDelayChange(0) },
                             onTogglePreview = {
                                 sheet = null
@@ -1101,53 +1168,26 @@ internal fun NativePlayerScreen(
                             }.takeIf { state.ready && !state.external },
                             modifier = Modifier.fillMaxWidth(),
                         )
-
-                        // Subtitle Size Selection
-                        Text("SUBTITLE SIZE", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, modifier = Modifier.padding(top = 8.dp))
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(13f to "Small", 16f to "Normal", 19f to "Medium", 23f to "Large").forEach { (size, label) ->
-                                FilterChip(
-                                    selected = kotlin.math.abs(settings.subtitleFontSizeSp - size) < 1.5f,
-                                    onClick = { onSubtitleFontSizeChange(size) },
-                                    label = { Text(label, fontSize = 12.sp) },
-                                    border = null,
-                                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.filterChipColors()
-                                )
-                            }
                         }
 
-                        // Subtitle Background Opacity
-                        Text("BACKGROUND OPACITY", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, modifier = Modifier.padding(top = 8.dp))
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(0f to "0%", 0.25f to "25%", 0.5f to "50%", 0.75f to "75%", 1f to "100%").forEach { (op, label) ->
-                                FilterChip(
-                                    selected = kotlin.math.abs(settings.subtitleBackgroundOpacity - op) < 0.1f,
-                                    onClick = { onSubtitleOpacityChange(op) },
-                                    label = { Text(label, fontSize = 12.sp) },
-                                    border = null,
-                                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.filterChipColors()
-                                )
-                            }
-                        }
+                        // Subtitle Size & Live Preview (exposed in both direct [CC] and More → Audio & subtitles)
+                        AliflixSubtitleSizeControl(
+                            fontSizeSp = settings.subtitleFontSizeSp,
+                            backgroundOpacity = settings.subtitleBackgroundOpacity,
+                            onFontSizeChange = onSubtitleFontSizeChange,
+                            showPreview = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        )
 
-                        // Subtitle Preview
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.Black.copy(alpha = settings.subtitleBackgroundOpacity),
-                            border = BorderStroke(com.aliflix.app.ui.common.AliflixBorder.Width, com.aliflix.app.ui.common.AliflixBorder.Subtle),
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                        ) {
-                            Text(
-                                "Aliflix Subtitle Preview",
-                                color = Color.White,
-                                fontSize = settings.subtitleFontSizeSp.sp,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        if (sheet == "Audio & subtitles") {
+                            AliflixSubtitleOpacityControl(
+                                opacity = settings.subtitleBackgroundOpacity,
+                                onOpacityChange = onSubtitleOpacityChange,
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                             )
+                            Spacer(Modifier.height(4.dp))
                         }
 
-                        Spacer(Modifier.height(4.dp))
-                        }
                         Text("SUBTITLES", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         SheetOption(
                             "Off",
@@ -1156,11 +1196,62 @@ internal fun NativePlayerScreen(
                             player?.let { it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build() }
                             onSubtitleDisable()
                         }
-                        TrackOptions(player, C.TRACK_TYPE_TEXT, trackRevision) { _, _ -> }
+                        TrackOptions(player, C.TRACK_TYPE_TEXT, trackRevision, onTrackSelected = onEmbeddedSubtitleSelected) { _, _ -> }
 
+                        if (state.uploadedSubtitles.isNotEmpty()) {
+                            Text("UPLOADED", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, modifier = Modifier.padding(top = 6.dp))
+                            state.uploadedSubtitles.forEach { track ->
+                                val selected = state.activeSubtitleTrack?.id == track.id
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(if (selected) AliflixAccentPrimaryContainer.copy(alpha = .55f) else Color.White.copy(alpha = .035f))
+                                        .clickable {
+                                            player?.let { it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build() }
+                                            onSubtitle(track)
+                                        }
+                                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            track.releaseName.ifBlank { track.languageName },
+                                            color = if (selected) AliflixAccentSecondary else Color.White,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (track.languageName.isNotBlank() && !track.languageName.equals(track.releaseName, ignoreCase = true)) {
+                                            Text(track.languageName, color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    if (selected) {
+                                        Icon(Icons.Default.Check, "Selected", tint = AliflixAccentSecondary, modifier = Modifier.size(20.dp))
+                                    }
+                                    onRemoveUploadedSubtitle?.let { remove ->
+                                        IconButton(onClick = { remove(track) }, modifier = Modifier.size(48.dp)) {
+                                            Icon(Icons.Rounded.DeleteOutline, "Remove subtitle", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val canSearchOnline = !state.isLocalMedia || (state.playbackSelection?.media?.id ?: 0) > 0
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("More Subtitles", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            TextButton(onClick = onSubtitleSearch) { Text("Search", color = AliflixAccentSecondary) }
+                            onUploadSubtitle?.let { upload ->
+                                TextButton(onClick = upload) {
+                                    Icon(Icons.Rounded.UploadFile, null, modifier = Modifier.size(16.dp), tint = AliflixAccentSecondary)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Upload", color = AliflixAccentSecondary)
+                                }
+                            }
+                            if (canSearchOnline) {
+                                TextButton(onClick = onSubtitleSearch) { Text("Search", color = AliflixAccentSecondary) }
+                            }
                         }
                         val loadingTracks = state.subtitleLoading || state.subtitleCatalogueLoading
                         if (loadingTracks) LinearProgressIndicator(Modifier.fillMaxWidth(), color = AliflixAccentPrimary)
@@ -1203,94 +1294,6 @@ internal fun NativePlayerScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SubtitleOffsetControls(
-    tenths: Int,
-    onStep: (Int) -> Unit,
-    onReset: () -> Unit,
-    onTogglePreview: (() -> Unit)?,
-    modifier: Modifier = Modifier,
-    preview: Boolean = false,
-) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = if (preview) PlayerInk.copy(alpha = .9f) else Color.White.copy(alpha = .05f),
-        contentColor = Color.White,
-    ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Time Offset", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                onTogglePreview?.let {
-                    IconButton(onClick = it, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            if (preview) Icons.Default.Close else Icons.Rounded.PictureInPictureAlt,
-                            if (preview) "Close time offset preview" else "Adjust time offset over video",
-                            tint = AliflixAccentSecondary,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    (if (tenths > 0) "+%.1fs" else "%.1fs").format(Locale.ROOT, tenths / 10.0),
-                    color = if (tenths == 0) Color.White.copy(alpha = .6f) else AliflixAccentSecondary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                )
-            }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RepeatingOffsetButton("−0.1", "Show subtitles 0.1 seconds earlier") { onStep(-1) }
-                TextButton(onClick = onReset, enabled = tenths != 0) { Text("Reset") }
-                RepeatingOffsetButton("+0.1", "Show subtitles 0.1 seconds later") { onStep(1) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RepeatingOffsetButton(label: String, description: String, onStep: () -> Unit) {
-    val interactions = remember { MutableInteractionSource() }
-    val pressed by interactions.collectIsPressedAsState()
-    val step by rememberUpdatedState(onStep)
-    var repeating by remember { mutableStateOf(false) }
-    LaunchedEffect(pressed, repeating) {
-        if (!pressed) {
-            repeating = false
-        } else if (repeating) {
-            var heldMs = 0L
-            while (true) {
-                val interval = when {
-                    heldMs >= 4_000 -> 55L
-                    heldMs >= 2_000 -> 90L
-                    else -> 165L
-                }
-                delay(interval)
-                heldMs += interval
-                step()
-            }
-        }
-    }
-    Box(
-        Modifier.size(48.dp).clip(CircleShape).background(Color.White.copy(alpha = .1f))
-            .combinedClickable(
-                interactionSource = interactions,
-                indication = LocalIndication.current,
-                role = androidx.compose.ui.semantics.Role.Button,
-                onClick = { step() },
-                onLongClickLabel = "Repeat adjustment",
-                onLongClick = { step(); if (pressed) repeating = true },
-            ).semantics { contentDescription = description },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, fontWeight = FontWeight.Bold, fontSize = 11.sp)
     }
 }
 

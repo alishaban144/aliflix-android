@@ -87,6 +87,7 @@ internal fun MobilePlayerMoreSheet(
     onShareScene: (() -> Unit)? = null,
     onTryAlternativeProvider: (() -> Unit)? = null,
     checkingAlternativeProvider: Boolean = false,
+    showStreamingSource: Boolean = true,
 ) {
     // Removing the sheet resets navigation and scroll positions on its next opening.
     if (!visible) return
@@ -192,22 +193,24 @@ internal fun MobilePlayerMoreSheet(
                                 }
                             }
                         }
-                        Spacer(Modifier.height(8.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            MoreOptionRow(Icons.Rounded.Dns, "Streaming source",
-                                activeProvider.displayName,
-                                onClick = { page = MorePage.SOURCES }, modifier = Modifier.weight(1f))
-                            onTryAlternativeProvider?.let { tryProvider ->
-                                IconButton(
-                                    onClick = { onDismiss(); tryProvider() },
-                                    enabled = !checkingAlternativeProvider,
-                                    modifier = Modifier.padding(start = 4.dp).size(48.dp),
-                                ) {
-                                    if (checkingAlternativeProvider) {
-                                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                                    } else {
-                                        Icon(Icons.Rounded.SwapHoriz, "Find a playable alternate provider",
-                                            tint = AliflixAccentSecondary, modifier = Modifier.size(22.dp))
+                        if (showStreamingSource) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                MoreOptionRow(Icons.Rounded.Dns, "Streaming source",
+                                    activeProvider.displayName,
+                                    onClick = { page = MorePage.SOURCES }, modifier = Modifier.weight(1f))
+                                onTryAlternativeProvider?.let { tryProvider ->
+                                    IconButton(
+                                        onClick = { onDismiss(); tryProvider() },
+                                        enabled = !checkingAlternativeProvider,
+                                        modifier = Modifier.padding(start = 4.dp).size(48.dp),
+                                    ) {
+                                        if (checkingAlternativeProvider) {
+                                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(Icons.Rounded.SwapHoriz, "Find a playable alternate provider",
+                                                tint = AliflixAccentSecondary, modifier = Modifier.size(22.dp))
+                                        }
                                     }
                                 }
                             }

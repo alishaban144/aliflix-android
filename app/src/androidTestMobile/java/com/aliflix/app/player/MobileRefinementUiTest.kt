@@ -58,6 +58,11 @@ class MobileRefinementUiTest {
         earlier.performTouchInput { down(center) }
         compose.waitUntil(timeoutMillis = 4_000) { tenths <= afterRelease - 3 }
         earlier.performTouchInput { up() }
+        val beforeCoarse = tenths
+        compose.onNodeWithContentDescription("Show subtitles 0.5 seconds later").performClick()
+        compose.runOnIdle { assertEquals(beforeCoarse + 5, tenths) }
+        compose.onNodeWithContentDescription("Show subtitles 0.5 seconds earlier").performClick()
+        compose.runOnIdle { assertEquals(beforeCoarse, tenths) }
         compose.onNodeWithText("Reset").performClick()
         compose.runOnIdle { assertEquals(0, tenths) }
         compose.onNodeWithContentDescription("Close time offset preview").performClick()
@@ -81,14 +86,15 @@ class MobileRefinementUiTest {
             }
         } }
         compose.onNodeWithContentDescription("Subtitles").performClick()
-        compose.onNodeWithText("More Subtitles").assertIsDisplayed()
-        for (text in listOf("AUDIO","SUBTITLE SYNC","Sync with Audio","Time Offset","SUBTITLE SIZE","BACKGROUND OPACITY"))
+        compose.onNodeWithText("SUBTITLE SIZE").assertIsDisplayed()
+        compose.onNodeWithText("More Subtitles").performScrollTo().assertIsDisplayed()
+        for (text in listOf("AUDIO","SUBTITLE SYNC","Sync with Audio","Time Offset","BACKGROUND OPACITY"))
             compose.onNodeWithText(text).assertDoesNotExist()
-        compose.onNodeWithText("Search").performClick()
+        compose.onNodeWithText("Search").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1,searches); assertTrue(loading); loading = false; tracks = listOf(track("b","Release B")) }
-        compose.onNodeWithText("Release B").performClick()
+        compose.onNodeWithText("Release B").performScrollTo().performClick()
         compose.runOnIdle { assertEquals("b",active?.id) }
-        compose.onNodeWithText("Off").performClick()
+        compose.onNodeWithText("Off").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1,disabled); assertNull(active) }
         capture("subtitle-only-picker.png")
         compose.onNodeWithContentDescription("Close player options").performClick()
