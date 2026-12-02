@@ -22,10 +22,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.Button
@@ -51,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,6 +58,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.input.key.key
+import com.aliflix.app.AliflixApplication
 import com.aliflix.app.model.PlaybackSelection
 import com.aliflix.app.model.SubtitleLanguage
 import com.aliflix.app.model.Episode
@@ -110,8 +110,18 @@ fun WebPlayerScreen(
     var subtitleTrackLoading by remember(selection.key) { mutableStateOf(false) }
     var subtitleTrackError by remember(selection.key) { mutableStateOf<String?>(null) }
     var activeSubtitleCues by remember(selection.key) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
-    var subtitleDelayTenths by remember(selection.key) { mutableStateOf(0) }
-    var subtitleFontPercent by remember(selection.key) { mutableStateOf(100) }
+    val context = LocalContext.current
+    val playerSettingsStore = remember(context) {
+        (context.applicationContext as? AliflixApplication)?.playerSettingsStore
+    }
+    val persistedSettings by (playerSettingsStore?.settings
+        ?: remember { kotlinx.coroutines.flow.MutableStateFlow(PlayerSettings()) }).collectAsState()
+    var localSubtitleDelayTenths by remember(selection.key) { mutableStateOf(persistedSettings.subtitleDelayTenths.coerceIn(-100, 100)) }
+    var localSubtitleFontSizeSp by remember(selection.key) { mutableStateOf(persistedSettings.subtitleFontSizeSp) }
+    val subtitleDelayTenths = (playerSettingsStore?.let { persistedSettings.subtitleDelayTenths } ?: localSubtitleDelayTenths).coerceIn(-100, 100)
+    val subtitleFontSizeSp = playerSettingsStore?.let { persistedSettings.subtitleFontSizeSp } ?: localSubtitleFontSizeSp
+    val subtitleFontPercent = subtitleSizePercent(subtitleFontSizeSp)
+    val subtitleBgOpacity = persistedSettings.subtitleBackgroundOpacity
     var autoSubtitleAttemptedLanguage by remember(selection.key) { mutableStateOf<String?>(null) }
     val subtitleRepository = remember { SubtitleRepository() }
     val subtitleScope = rememberCoroutineScope()
@@ -341,7 +351,8 @@ fun WebPlayerScreen(
                 trackLoading = subtitleTrackLoading,
                 trackError = subtitleTrackError,
                 delayTenths = subtitleDelayTenths,
-                fontPercent = subtitleFontPercent,
+                fontSizeSp = subtitleFontSizeSp,
+                backgroundOpacity = subtitleBgOpacity,
                 onDismiss = { subtitleDialogVisible = false },
                 onRetry = {
                     subtitleTracks = null
@@ -378,17 +389,21 @@ fun WebPlayerScreen(
                     }
                 },
                 onDelayChange = { tenths ->
-                    subtitleDelayTenths = tenths.coerceIn(-100, 100)
+                    val clamped = tenths.coerceIn(-100, 100)
+                    localSubtitleDelayTenths = clamped
+                    playerSettingsStore?.updateSubtitleDelayTenths(clamped)
                     controller.updateSubtitlePresentation(
-                        delaySeconds = subtitleDelayTenths / 10.0,
+                        delaySeconds = clamped / 10.0,
                         fontPercent = subtitleFontPercent,
                     )
                 },
-                onFontPercentChange = { percent ->
-                    subtitleFontPercent = percent.coerceIn(70, 180)
+                onFontSizeChange = { sizeSp ->
+                    val clamped = clampSubtitleFontSizeSp(sizeSp)
+                    localSubtitleFontSizeSp = clamped
+                    playerSettingsStore?.updateSubtitleFontSize(clamped)
                     controller.updateSubtitlePresentation(
                         delaySeconds = subtitleDelayTenths / 10.0,
-                        fontPercent = subtitleFontPercent,
+                        fontPercent = subtitleSizePercent(clamped),
                     )
                 },
             )
@@ -406,13 +421,14 @@ private fun SubtitleDialog(
     trackLoading: Boolean,
     trackError: String?,
     delayTenths: Int,
-    fontPercent: Int,
+    fontSizeSp: Float,
+    backgroundOpacity: Float,
     onDismiss: () -> Unit,
     onRetry: () -> Unit,
     onDisable: () -> Unit,
     onSelectTrack: (SubtitleTrack) -> Unit,
     onDelayChange: (Int) -> Unit,
-    onFontPercentChange: (Int) -> Unit,
+    onFontSizeChange: (Float) -> Unit,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -449,115 +465,94 @@ private fun SubtitleDialog(
                             tint = AliflixAccentSecondary,
                         )
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Subtitles",
-                            color = AliflixContentPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp,
-                        )
-                        Text(
-                            text = if (!searching && searchError == null && tracks.isNotEmpty()) {
-                                "${tracks.size} exact ${if (tracks.size == 1) "match" else "matches"}"
-                            } else {
-                                "Exact title and episode match"
-                            },
-                            color = AliflixContentSecondary,
-                            fontSize = 11.sp,
-                        )
-                    }
+                    Text(
+                        text = "Subtitles",
+                        color = AliflixContentPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 20.sp,
+                        modifier = Modifier.weight(1f),
+                    )
                     PlayerIconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close subtitles")
                     }
                 }
 
-                if (selectedTrack != null && !pickerOnly) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(AliflixSurfaceElevated)
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        SubtitleAdjustmentRow(
-                            title = "Timing",
-                            value = if (delayTenths == 0) {
-                                "Synced"
-                            } else {
-                                "%+.1fs".format(delayTenths / 10.0)
-                            },
-                            supportingText = "+ moves subtitles later",
-                            decreaseEnabled = delayTenths > -100,
-                            increaseEnabled = delayTenths < 100,
-                            onDecrease = { onDelayChange(delayTenths - 1) },
-                            onIncrease = { onDelayChange(delayTenths + 1) },
-                        )
-                        SubtitleAdjustmentRow(
-                            title = "Text size",
-                            value = "$fontPercent%",
-                            supportingText = "Adjust subtitle readability",
-                            decreaseEnabled = fontPercent > 70,
-                            increaseEnabled = fontPercent < 180,
-                            onDecrease = { onFontPercentChange(fontPercent - 10) },
-                            onIncrease = { onFontPercentChange(fontPercent + 10) },
-                        )
-                    }
-                }
-
-                when {
-                    searching -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 28.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                color = AliflixAccentSecondary,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(22.dp),
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (selectedTrack != null && !pickerOnly) {
+                        item(key = "offset") {
+                            AliflixSubtitleOffsetCard(
+                                tenths = delayTenths,
+                                onStep = { step -> onDelayChange(delayTenths + step) },
+                                onReset = { onDelayChange(0) },
+                                onTogglePreview = null,
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                            Spacer(Modifier.size(10.dp))
-                            Text("Finding exact subtitles…", color = AliflixContentSecondary)
                         }
                     }
-                    searchError != null -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(AliflixSurfaceElevated)
-                                .padding(16.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = searchError,
-                                color = AliflixContentSecondary,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Button(
-                                onClick = onRetry,
-                                colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
-                            ) {
-                                Text("Try again")
+
+                    item(key = "size") {
+                        AliflixSubtitleSizeControl(
+                            fontSizeSp = fontSizeSp,
+                            backgroundOpacity = backgroundOpacity,
+                            onFontSizeChange = onFontSizeChange,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    when {
+                        searching -> {
+                            item(key = "searching") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 24.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = AliflixAccentSecondary,
+                                        strokeWidth = 2.5.dp,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
                         }
-                    }
-                    else -> {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        searchError != null -> {
+                            item(key = "error") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(AliflixSurfaceElevated)
+                                        .padding(16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = searchError,
+                                        color = AliflixContentSecondary,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Button(
+                                        onClick = onRetry,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
+                                    ) {
+                                        Text("Try again")
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
                             item(key = "off") {
                                 SubtitleTrackRow(
                                     title = "Off",
-                                    supportingText = "Hide subtitles",
+                                    supportingText = "",
                                     languageCode = null,
                                     selected = selectedTrack == null,
                                     enabled = !trackLoading,
@@ -581,9 +576,9 @@ private fun SubtitleDialog(
                             if (tracks.isEmpty()) {
                                 item(key = "empty") {
                                     Text(
-                                        text = "No subtitles are available for this exact title yet.",
+                                        text = "No subtitles",
                                         color = AliflixContentSecondary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 18.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp),
                                     )
                                 }
                             }
@@ -661,13 +656,15 @@ private fun SubtitleTrackRow(
                 color = AliflixContentPrimary,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             )
-            Text(
-                text = supportingText,
-                color = AliflixContentSecondary,
-                fontSize = 10.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (supportingText.isNotBlank()) {
+                Text(
+                    text = supportingText,
+                    color = AliflixContentSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (selected) {
             Icon(
@@ -676,57 +673,6 @@ private fun SubtitleTrackRow(
                 tint = AliflixAccentSecondary,
                 modifier = Modifier.size(20.dp),
             )
-        }
-    }
-}
-
-@Composable
-private fun SubtitleAdjustmentRow(
-    title: String,
-    value: String,
-    supportingText: String,
-    decreaseEnabled: Boolean,
-    increaseEnabled: Boolean,
-    onDecrease: () -> Unit,
-    onIncrease: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = AliflixContentPrimary, fontWeight = FontWeight.SemiBold)
-            Text(supportingText, color = AliflixContentSecondary, fontSize = 10.sp)
-        }
-        FilledIconButton(
-            onClick = onDecrease,
-            enabled = decreaseEnabled,
-            modifier = Modifier.size(34.dp),
-            colors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = Color.Black.copy(alpha = 0.32f),
-                contentColor = AliflixContentPrimary,
-            ),
-        ) {
-            Icon(Icons.Rounded.Remove, contentDescription = "Decrease $title", modifier = Modifier.size(17.dp))
-        }
-        Text(
-            text = value,
-            color = AliflixAccentSecondary,
-            fontWeight = FontWeight.Bold,
-            fontSize = 12.sp,
-            modifier = Modifier.widthIn(min = 52.dp),
-        )
-        FilledIconButton(
-            onClick = onIncrease,
-            enabled = increaseEnabled,
-            modifier = Modifier.size(34.dp),
-            colors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = Color.Black.copy(alpha = 0.32f),
-                contentColor = AliflixContentPrimary,
-            ),
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = "Increase $title", modifier = Modifier.size(17.dp))
         }
     }
 }

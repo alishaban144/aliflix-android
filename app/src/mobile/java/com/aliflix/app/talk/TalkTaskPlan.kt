@@ -49,7 +49,7 @@ internal fun talkValidateSetting(command:JSONObject) {
     when(command.getString("setting")) {
         "play_next_episode","audio_boost","zoom","auto_subtitles","recommendations_enabled" -> require(command.opt("enabled") is Boolean)
         "playback_speed" -> require(command.talkSettingNumber(.5f..2f) in listOf(.5f,.75f,1f,1.25f,1.5f,2f))
-        "subtitle_size" -> command.talkSettingNumber(11f..30f)
+        "subtitle_size" -> command.talkSettingNumber(com.aliflix.app.player.PlayerSettings.MIN_SUBTITLE_FONT_SIZE_SP..com.aliflix.app.player.PlayerSettings.MAX_SUBTITLE_FONT_SIZE_SP)
         "subtitle_opacity" -> command.talkSettingNumber(0f..1f)
         "subtitle_delay_seconds" -> command.talkSettingNumber(-60f..60f)
         "subtitle_vertical_offset" -> command.talkSettingNumber(-200f..200f)

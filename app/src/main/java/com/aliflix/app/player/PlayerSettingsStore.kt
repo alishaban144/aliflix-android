@@ -22,7 +22,9 @@ data class PlayerSettings(
     val subtitleDelaySeconds: Double get() = subtitleDelayTenths / 10.0
 
     companion object {
-        const val DEFAULT_SUBTITLE_FONT_SIZE_SP = 16f
+        const val MIN_SUBTITLE_FONT_SIZE_SP = SUBTITLE_SIZE_MIN_SP
+        const val DEFAULT_SUBTITLE_FONT_SIZE_SP = SUBTITLE_SIZE_DEFAULT_SP
+        const val MAX_SUBTITLE_FONT_SIZE_SP = SUBTITLE_SIZE_MAX_SP
         const val DEFAULT_SUBTITLE_BACKGROUND_OPACITY = 0f
     }
 }
@@ -33,6 +35,10 @@ class PlayerSettingsStore(context: Context) {
         Context.MODE_PRIVATE,
     )
 
+    init {
+        migrateSubtitleFontSizeScaleIfNeeded()
+    }
+
     private val _settings = MutableStateFlow(readSettings())
     val settings: StateFlow<PlayerSettings> = _settings.asStateFlow()
 
@@ -42,9 +48,12 @@ class PlayerSettingsStore(context: Context) {
     init { preferences.registerOnSharedPreferenceChangeListener(preferenceListener) }
 
     fun updateSubtitleFontSize(sizeSp: Float) {
-        val clamped = sizeSp.coerceIn(11f, 30f)
+        val clamped = clampSubtitleFontSizeSp(sizeSp)
         update { it.copy(subtitleFontSizeSp = clamped) }
-        preferences.edit { putFloat(KEY_SUBTITLE_FONT_SIZE, clamped) }
+        preferences.edit {
+            putFloat(KEY_SUBTITLE_FONT_SIZE, clamped)
+            putInt(KEY_SUBTITLE_FONT_SIZE_SCALE_VERSION, SUBTITLE_FONT_SIZE_SCALE_VERSION)
+        }
     }
 
     fun updateSubtitleBackgroundOpacity(opacity: Float) {
@@ -95,11 +104,23 @@ class PlayerSettingsStore(context: Context) {
         _settings.value = transform(_settings.value)
     }
 
+    private fun migrateSubtitleFontSizeScaleIfNeeded() {
+        if (preferences.getInt(KEY_SUBTITLE_FONT_SIZE_SCALE_VERSION, 1) >= SUBTITLE_FONT_SIZE_SCALE_VERSION) return
+        preferences.edit {
+            if (preferences.contains(KEY_SUBTITLE_FONT_SIZE)) {
+                val legacy = preferences.getFloat(KEY_SUBTITLE_FONT_SIZE, PlayerSettings.DEFAULT_SUBTITLE_FONT_SIZE_SP)
+                putFloat(KEY_SUBTITLE_FONT_SIZE, migrateLegacySubtitleFontSizeSp(legacy))
+            }
+            putInt(KEY_SUBTITLE_FONT_SIZE_SCALE_VERSION, SUBTITLE_FONT_SIZE_SCALE_VERSION)
+        }
+    }
+
     private fun readSettings(): PlayerSettings = PlayerSettings(
         boostAudio = preferences.getBoolean("boost_audio", false),
         playNextEpisode = preferences.getBoolean("play_next_episode", true),
-        subtitleFontSizeSp = preferences.getFloat(KEY_SUBTITLE_FONT_SIZE, PlayerSettings.DEFAULT_SUBTITLE_FONT_SIZE_SP)
-            .coerceIn(11f, 30f),
+        subtitleFontSizeSp = clampSubtitleFontSizeSp(
+            preferences.getFloat(KEY_SUBTITLE_FONT_SIZE, PlayerSettings.DEFAULT_SUBTITLE_FONT_SIZE_SP),
+        ),
         subtitleBackgroundOpacity = preferences.getFloat(KEY_SUBTITLE_BG_OPACITY, PlayerSettings.DEFAULT_SUBTITLE_BACKGROUND_OPACITY)
             .coerceIn(0f, 1f),
         subtitleDelayTenths = preferences.getInt(KEY_SUBTITLE_DELAY_TENTHS, 0)
@@ -118,6 +139,8 @@ class PlayerSettingsStore(context: Context) {
     companion object {
         private const val PREFERENCES_NAME = "aliflix_player_settings"
         private const val KEY_SUBTITLE_FONT_SIZE = "subtitle_font_size_sp"
+        private const val KEY_SUBTITLE_FONT_SIZE_SCALE_VERSION = "subtitle_font_size_scale_v"
+        private const val SUBTITLE_FONT_SIZE_SCALE_VERSION = 2
         private const val KEY_SUBTITLE_BG_OPACITY = "subtitle_bg_opacity"
         private const val KEY_SUBTITLE_DELAY_TENTHS = "subtitle_delay_tenths"
         private const val KEY_SUBTITLE_VERTICAL_OFFSET = "subtitle_vertical_offset_dp"

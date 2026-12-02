@@ -1810,8 +1810,8 @@ class WebPlayerController(
         const val MAX_SUBTITLE_CUES = 6_000
         const val MAX_SUBTITLE_CUE_TEXT_LENGTH = 500
         const val SUBTITLE_DELAY_LIMIT_SECONDS = 10.0
-        const val MIN_SUBTITLE_FONT_PERCENT = 70
-        const val MAX_SUBTITLE_FONT_PERCENT = 180
+        const val MIN_SUBTITLE_FONT_PERCENT = SUBTITLE_SIZE_MIN_PERCENT
+        const val MAX_SUBTITLE_FONT_PERCENT = SUBTITLE_SIZE_MAX_PERCENT
     }
 }
 

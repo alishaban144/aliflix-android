@@ -348,7 +348,7 @@ internal fun mobileMoviepireProgressBridgeScript(): String =
         const delay = Number(data.delaySeconds);
         subtitleDelaySeconds = Number.isFinite(delay) ? Math.max(-10, Math.min(10, delay)) : 0;
         const font = Number(data.fontPercent);
-        subtitleFontPercent = Number.isFinite(font) ? Math.max(70, Math.min(180, font)) : 100;
+        subtitleFontPercent = Number.isFinite(font) ? Math.max(50, Math.min(200, font)) : 100;
         subtitleLanguage = String(data.language || "").slice(0, 8).toLowerCase();
         subtitleLabel = String(data.label || "Aliflix").slice(0, 80);
         applySubtitlesToAllVideos();

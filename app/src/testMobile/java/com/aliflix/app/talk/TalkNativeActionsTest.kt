@@ -61,8 +61,8 @@ class TalkNativeActionsTest {
  @Test fun settingsReportTheNativeStoresClampedValueAndRejectUnknownControls()=runBlocking {
   val actions=action();val app=(RuntimeEnvironment.getApplication() as AliflixApplication)
   val result=actions.execute(JSONObject().put("action","set_setting").put("setting","subtitle_size").put("numberValue",100)).value
-  assertEquals(30f,app.playerSettingsStore.settings.value.subtitleFontSizeSp)
-  assertEquals(30.0,result.getJSONObject("current").getDouble("subtitleSizeSp"),0.0)
+  assertEquals(com.aliflix.app.player.PlayerSettings.MAX_SUBTITLE_FONT_SIZE_SP,app.playerSettingsStore.settings.value.subtitleFontSizeSp)
+  assertEquals(com.aliflix.app.player.PlayerSettings.MAX_SUBTITLE_FONT_SIZE_SP.toDouble(),result.getJSONObject("current").getDouble("subtitleSizeSp"),0.0)
   assertTrue(runCatching{actions.execute(JSONObject().put("action","set_setting").put("setting","invented"))}.isFailure)
  }
  @Test fun undoUsesTheExactEstablishedEditionAndRestoresOnlyTheLastChange()=runBlocking {

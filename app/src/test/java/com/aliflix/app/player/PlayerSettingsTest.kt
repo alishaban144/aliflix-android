@@ -9,7 +9,9 @@ class PlayerSettingsTest {
     @Test
     fun defaultSettingsHaveExpectedValues() {
         val settings = PlayerSettings()
-        assertEquals(16f, settings.subtitleFontSizeSp, 0.01f)
+        assertEquals(24f, settings.subtitleFontSizeSp, 0.01f)
+        assertEquals(12f, PlayerSettings.MIN_SUBTITLE_FONT_SIZE_SP, 0.01f)
+        assertEquals(48f, PlayerSettings.MAX_SUBTITLE_FONT_SIZE_SP, 0.01f)
         assertEquals(0f, settings.subtitleBackgroundOpacity, 0.01f)
         assertEquals(0, settings.subtitleDelayTenths)
         assertEquals(0.0, settings.subtitleDelaySeconds, 0.001)

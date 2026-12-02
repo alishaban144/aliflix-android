@@ -136,6 +136,23 @@ internal fun MobileSettingsDialog(
                         }
                         SettingsDivider()
                         SettingsToggle(Icons.Rounded.Subtitles, "Auto display", "", autoDisplaySubtitles, "settings-auto-subtitles-switch", onSetAutoDisplaySubtitles)
+                        SettingsDivider()
+                        com.aliflix.app.player.AliflixSubtitleSizeControl(
+                            fontSizeSp = playerSettings.subtitleFontSizeSp,
+                            backgroundOpacity = playerSettings.subtitleBackgroundOpacity,
+                            onFontSizeChange = store::updateSubtitleFontSize,
+                            headerTitle = "Subtitle size",
+                            headerStyle = com.aliflix.app.player.SubtitleHeaderStyle.SETTINGS,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+                        )
+                        SettingsDivider()
+                        com.aliflix.app.player.AliflixSubtitleOpacityControl(
+                            opacity = playerSettings.subtitleBackgroundOpacity,
+                            onOpacityChange = store::updateSubtitleBackgroundOpacity,
+                            headerTitle = "Background",
+                            headerStyle = com.aliflix.app.player.SubtitleHeaderStyle.SETTINGS,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+                        )
                     }
                     val talkPrefs = remember(context) { context.getSharedPreferences("aliflix-talk", android.content.Context.MODE_PRIVATE) }
                     var selectedVoice by remember { mutableStateOf(talkPrefs.getString("voice", "Aoede") ?: "Aoede") }
