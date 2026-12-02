@@ -43,16 +43,16 @@ internal object OfflineSpeechAnalysis {
                     scanner.playerError?.let { throw it }; delay(50)
                 }
             }
-            val selected = scanner.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
+            val availableAudio = scanner.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
                 (0 until group.length).map { group to it }
-            }.firstOrNull { (group, i) ->
-                val f = group.getTrackFormat(i)
-                audioSyncFingerprint(f) == audio
-            } ?: run {
+            }
+            val selectedIdx = MultiWindowProbePlanner.selectMatchingAudioTrack(
+                candidates = availableAudio.mapIndexed { idx, (group, i) -> idx to group.getTrackFormat(i) },
+                expectedFingerprint = audio,
+            )
+            val selected = selectedIdx?.let { availableAudio[it] } ?: run {
                 android.util.Log.d("AliflixAudioSync", "offline_audio_identity_mismatch:requested=${audio.hashCode()}," +
-                    "available=${scanner.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
-                        (0 until group.length).map { audioSyncFingerprint(group.getTrackFormat(it)).hashCode() }
-                    }}")
+                    "available=${availableAudio.map { (group, i) -> audioSyncFingerprint(group.getTrackFormat(i)).hashCode() }}")
                 return@withContext null // Never analyse another language/rendition silently.
             }
             scanner.trackSelectionParameters = scanner.trackSelectionParameters.buildUpon()
@@ -88,13 +88,20 @@ internal object OfflineSpeechAnalysis {
     }
 
     internal class ScanAudioSink(delegate: AudioSink, private val capture: PlaybackSpeechBuffer,
-                                 private val untilSeconds: Double = Double.POSITIVE_INFINITY,
+                                 @Volatile var untilSeconds: Double = Double.POSITIVE_INFINITY,
                                  private val captureEnabled: () -> Boolean = { true },
                                  private val validatePcmContinuity:Boolean=false) : ForwardingAudioSink(delegate) {
         private var format = Format.Builder().build()
         private var offset = 0L
         private var clock = AudioSink.CURRENT_POSITION_NOT_SET
         private var ended = false
+        @Volatile var lastDecodedSeconds: Double = Double.NaN
+            private set
+        fun resetDecodedHorizon(nextUntilSeconds: Double) {
+            untilSeconds = nextUntilSeconds
+            lastDecodedSeconds = Double.NaN
+            ended = false
+        }
         override fun supportsFormat(format: Format) = format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
         override fun getFormatSupport(format: Format) = if (format.sampleMimeType == MimeTypes.AUDIO_RAW)
             super.getFormatSupport(format) else AudioSink.SINK_FORMAT_UNSUPPORTED
@@ -113,9 +120,11 @@ internal object OfflineSpeechAnalysis {
             if (!captureEnabled()) return false
             // Backpressure at the bounded scan horizon; never decode a whole film
             // while the main thread is waiting to collect this short clip.
-            if ((presentationTimeUs - offset) / 1_000_000.0 >= untilSeconds) return false
+            val mediaSec = (presentationTimeUs - offset) / 1_000_000.0
+            if (mediaSec >= untilSeconds) return false
             capture.awaitNeuralCapacity()
             capture.pcm(buffer, format, presentationTimeUs, offset)
+            lastDecodedSeconds = mediaSec
             // MediaCodecAudioRenderer's clock is in renderer time; only the
             // fingerprint timestamp adapter removes outputStreamOffsetUs.
             clock = presentationTimeUs

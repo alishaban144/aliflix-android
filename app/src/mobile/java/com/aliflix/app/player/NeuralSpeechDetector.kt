@@ -48,14 +48,14 @@ internal class SileroSpeechSession(model: ByteArray) : AutoCloseable {
     override fun close() = session.close()
 }
 
-/** Bounded transient PCM queue (40 KiB). Overflow leaves evidence unknown;
+/** Bounded transient PCM queue (320 KiB, ~20 s burst cushion). Overflow leaves evidence unknown;
  * it never blocks playback, substitutes silence, or reuses recurrent history.
  */
 internal class NeuralSpeechWorker(context: Context,
     private val accept: (Double, Float, Long, Long) -> Unit,
 ) : AutoCloseable {
     private data class Frame(val pcm: ShortArray, val start: Double, val generation: Long, val boundary: Long)
-    private val queue = ArrayBlockingQueue<Frame>(128)
+    private val queue = ArrayBlockingQueue<Frame>(1024)
     private val submitted = AtomicLong()
     private val processed = AtomicLong()
     @Volatile private var running = true
@@ -74,9 +74,9 @@ internal class NeuralSpeechWorker(context: Context,
         if (!running || !ready) return
         if (queue.offer(Frame(pcm.copyOf(), start, generation, boundary))) submitted.incrementAndGet() else dropped++
     }
-    // Only the independent cache decoder uses backpressure. Never call while
+    // Only the independent cache/probe decoder uses backpressure. Never call while
     // holding the capture monitor: the worker needs it to commit decisions.
-    fun awaitCapacity() { while (running && ready && queue.size > 64) Thread.sleep(2) }
+    fun awaitCapacity() { while (running && ready && queue.size > 512) Thread.sleep(2) }
     fun awaitReady() {
         val deadline = System.nanoTime() + 3_000_000_000L
         while (running && !ready && System.nanoTime() < deadline) Thread.sleep(5)
