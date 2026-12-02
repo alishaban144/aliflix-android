@@ -1233,14 +1233,6 @@ private fun DetailCinematicActionPanel(
                 }
             }
 
-            // Subtle divider
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.8.dp)
-                    .background(AliflixBorderSubtle.copy(alpha = 0.6f)),
-            )
-
             // Bottom row: Ratings strip
             DetailRatingsStrip(
                 item = item,
