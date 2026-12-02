@@ -72,6 +72,7 @@ class MobileRefinementUiTest {
     @Test fun subtitleShortcutOnlyShowsTracksAndSearchWhileMoreRetainsAdvancedSettings() {
         var loading by mutableStateOf(false)
         var tracks by mutableStateOf(listOf(track("a","Release A")))
+        var uploaded by mutableStateOf(emptyList<SubtitleTrack>())
         var active by mutableStateOf<SubtitleTrack?>(null)
         var searches = 0
         var disabled = 0
@@ -80,6 +81,7 @@ class MobileRefinementUiTest {
                 NativePlayerScreen(NativePlayerUi(title = "Subtitle picker",ready = true,
                     playbackSelection = PlaybackSelection(Media(1,MediaType.MOVIE,"Subtitle picker"),source = PlaybackSource(MobilePlaybackProvider.FLIXER)),
                     subtitleTracks = tracks,activeSubtitleTrack = active,subtitleLoading = loading,
+                    uploadedSubtitles = uploaded,
                     audioSyncAvailable = true),null,
                     onSubtitleSearch = { searches++; loading = true },
                     onSubtitle = { active = it }, onSubtitleDisable = { disabled++; active = null })
@@ -96,6 +98,9 @@ class MobileRefinementUiTest {
         compose.runOnIdle { assertEquals("b",active?.id) }
         compose.onNodeWithText("Off").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1,disabled); assertNull(active) }
+        compose.runOnIdle { tracks = emptyList(); uploaded = listOf(track("local", "Uploaded SRT")) }
+        compose.onNodeWithText("Uploaded SRT").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("No subtitles").assertDoesNotExist()
         capture("subtitle-only-picker.png")
         compose.onNodeWithContentDescription("Close player options").performClick()
         compose.onNodeWithContentDescription("More").performClick()

@@ -1256,7 +1256,7 @@ internal fun NativePlayerScreen(
                         val loadingTracks = state.subtitleLoading || state.subtitleCatalogueLoading
                         if (loadingTracks) LinearProgressIndicator(Modifier.fillMaxWidth(), color = AliflixAccentPrimary)
                         state.subtitleError?.let { Text(it, color = AliflixError, fontSize = 13.sp) }
-                        if (!loadingTracks && subtitleTracks.isEmpty()) {
+                        if (!loadingTracks && subtitleTracks.isEmpty() && state.uploadedSubtitles.isEmpty()) {
                             Text("No subtitles", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
                         }
                         var language by remember { mutableStateOf<String?>(null) }
