@@ -29,6 +29,7 @@ private class WebRtcPlaybackSpeechDetector : PlaybackSpeechDetector {
  */
 internal class PlaybackSpeechBuffer(
     private val retainDecodedNeuralHistory: Boolean = false,
+    private val enableSpectralFallback: Boolean = false,
     private val detectorFactory: () -> PlaybackSpeechDetector = { WebRtcPlaybackSpeechDetector() },
 ) : AutoCloseable {
     @Volatile internal var debugFrameObserver: ((Double, ShortArray) -> Unit)? = null
@@ -46,6 +47,8 @@ internal class PlaybackSpeechBuffer(
     private var dialogueAveraged = 0
     private val evidence = java.util.TreeMap<Int, ByteArray>()
     private val neuralEvidence = java.util.TreeMap<Int, ByteArray>()
+    private val spectralEvidence = java.util.TreeMap<Int, ByteArray>()
+    private var spectralFallback: SpectralSpeechDetector? = null
     private var neural: NeuralSpeechWorker? = null
     private var boundaryCount = 0L
     private var duplicateFrames = 0L
@@ -90,7 +93,8 @@ internal class PlaybackSpeechBuffer(
 
     @Synchronized fun reset() {
         playedPcm.clear()
-        evidence.clear(); neuralEvidence.clear(); boundaryCount++; duplicateFrames = 0; failure = null; captureNanos = 0
+        evidence.clear(); neuralEvidence.clear(); spectralEvidence.clear(); spectralFallback?.reset()
+        boundaryCount++; duplicateFrames = 0; failure = null; captureNanos = 0
         head = 0; count = 0; lastTime = Double.NEGATIVE_INFINITY
         decodedFrameCount = 0; clearPartialFrame(); closeDetector(); detectorFailed = false; unavailable = false; generation++
     }
@@ -99,7 +103,7 @@ internal class PlaybackSpeechBuffer(
         dialogueCount = 0; dialoguePhase = 0; dialogueSum = 0.0; dialogueAveraged = 0
     }
     private fun closeDetector() { runCatching { detector?.close() }; detector = null }
-    @Synchronized override fun close() { neural?.close(); neural = null; reset(); unavailable = true }
+    @Synchronized override fun close() { neural?.close(); neural = null; spectralFallback?.close(); spectralFallback = null; reset(); unavailable = true }
 
     @Synchronized fun enableNeural(context: Context) {
         if (neural == null) neural = NeuralSpeechWorker(context, ::acceptNeural)
@@ -121,12 +125,12 @@ internal class PlaybackSpeechBuffer(
     }
     fun awaitNeuralCapacity() = neural?.awaitCapacity()
     fun awaitNeuralReady() = neural?.awaitReady()
-    fun awaitNeuralIdle() = neural?.awaitIdle()
+    fun awaitNeuralIdle(timeoutMs: Long = 3000L) = neural?.awaitIdle(timeoutMs)
 
     /** Flush/seek changes decoder continuity, not the identity of the soundtrack. */
     @Synchronized fun discontinuity() {
         head = 0; count = 0; lastTime = Double.NEGATIVE_INFINITY
-        playedPcm.clear(); clearPartialFrame(); closeDetector(); boundaryCount++
+        playedPcm.clear(); clearPartialFrame(); closeDetector(); spectralFallback?.reset(); boundaryCount++
     }
 
     @Synchronized fun diagnostics(): String = "generation=$generation,frames=$decodedFrameCount,blocks=${evidence.size}," +
@@ -198,6 +202,82 @@ internal class PlaybackSpeechBuffer(
         return if (neuralRuns.sumOf { it.speech.size } >= 18 * SPEECH_HZ) neuralRuns else runs(snapshot.first, 1)
     }
 
+    /**
+     * Expose continuous soft speech probabilities [0.0..1.0] for SubtitleAudioSyncEngine.
+     * Bridges isolated 1-2 bin (<= 40 ms) queue holes linearly so transient decode bursts never
+     * fragment a 20-second window, while preserving real seek gaps as distinct runs.
+     */
+    fun softSpeechWindows(
+        positionSeconds: Double = Double.POSITIVE_INFINITY,
+        minRunSeconds: Double = 5.0,
+    ): List<SpeechWindow> {
+        val (webrtcSnap, neuralSnap, spectralSnap) = synchronized(this) {
+            Triple(
+                evidence.entries.map { it.key to it.value.copyOf() },
+                neuralEvidence.entries.map { it.key to it.value.copyOf() },
+                spectralEvidence.entries.map { it.key to it.value.copyOf() },
+            )
+        }
+        val minBins = (minRunSeconds * SPEECH_HZ).roundToInt().coerceAtLeast(SPEECH_HZ)
+        fun collectRuns(entries: List<Pair<Int, ByteArray>>, binaryScale: Boolean): List<SpeechWindow> {
+            val result = mutableListOf<SpeechWindow>()
+            val values = mutableListOf<Double>()
+            var startBin = -1
+            var prevKnownBin = -10
+            var prevKnownVal = 0.0
+            fun finish() {
+                if (values.size >= minBins) {
+                    result.add(SpeechWindow(startBin.toDouble() / SPEECH_HZ, values.toDoubleArray()))
+                }
+                values.clear()
+                startBin = -1
+                prevKnownBin = -10
+            }
+            for ((block, bytes) in entries) {
+                for (i in bytes.indices) {
+                    val bin = block * 1000 + i
+                    if ((bin + 1).toDouble() / SPEECH_HZ > positionSeconds) break
+                    val raw = bytes[i]
+                    if (raw < 0) continue
+                    val value = if (binaryScale) (if (raw >= 1) 1.0 else 0.0) else (raw / 100.0).coerceIn(0.0, 1.0)
+                    val gap = bin - prevKnownBin - 1
+                    when {
+                        startBin < 0 -> {
+                            startBin = bin
+                            values.add(value)
+                        }
+                        gap == 0 -> values.add(value)
+                        gap in 1..4 -> {
+                            // Bridge isolated 20-80 ms frame drop (1-2 Silero 32 ms chunks) linearly without inventing silence.
+                            for (step in 1..gap) {
+                                val t = step.toDouble() / (gap + 1.0)
+                                values.add(prevKnownVal * (1.0 - t) + value * t)
+                            }
+                            values.add(value)
+                        }
+                        else -> {
+                            finish()
+                            startBin = bin
+                            values.add(value)
+                        }
+                    }
+                    prevKnownBin = bin
+                    prevKnownVal = value
+                }
+            }
+            finish()
+            return result
+        }
+
+        val neuralRuns = collectRuns(neuralSnap, binaryScale = false)
+        val neuralTotal = neuralRuns.sumOf { it.speech.size }
+        if (neuralTotal >= 10 * SPEECH_HZ) return neuralRuns
+        val webrtcRuns = collectRuns(webrtcSnap, binaryScale = true)
+        if (webrtcRuns.sumOf { it.speech.size } > neuralTotal) return webrtcRuns
+        if (neuralTotal > 0) return neuralRuns
+        return collectRuns(spectralSnap, binaryScale = false)
+    }
+
     fun recentWindow(positionSeconds: Double): SpeechWindow? {
         if (!positionSeconds.isFinite() || positionSeconds < 0) return null
         val run = quickWindows(positionSeconds).lastOrNull() ?: return null
@@ -210,7 +290,7 @@ internal class PlaybackSpeechBuffer(
     }
 
     @Synchronized fun pcm(buffer: ByteBuffer, format: Format, pts: Long, offset: Long) {
-        if (unavailable && neural?.ready != true) return
+        if (unavailable && neural?.ready != true && !enableSpectralFallback) return
         if (pts == C.TIME_UNSET || format.sampleRate !in 8000..192000 || format.channelCount !in 1..8) {
             failure = "invalid_pcm_clock_or_format"; return
         }
@@ -230,18 +310,18 @@ internal class PlaybackSpeechBuffer(
         // continuity for sub-frame rounding; real gaps remain explicit boundaries.
         val batchStart = if (lastTime.isFinite() && abs(declaredStart - expectedStart) <= .003) expectedStart else declaredStart
         var sourceFrame = 0
+        val channelSamples = DoubleArray(format.channelCount)
         try {
             while (input.remaining() >= bytesPerFrame) {
                 val time = batchStart + sourceFrame++ / format.sampleRate.toDouble()
                 if (time <= lastTime) { duplicateFrames++; input.position(input.position() + bytesPerFrame); continue }
                 if (lastTime.isFinite() && abs(time - lastTime - 1.0 / format.sampleRate) > .005) {
                     // A seek/discontinuity is a boundary, never fabricated silent audio.
-                    playedPcm.clear(); clearPartialFrame(); closeDetector(); boundaryCount++
+                    playedPcm.clear(); clearPartialFrame(); closeDetector(); spectralFallback?.reset(); boundaryCount++
                 }
                 lastTime = time
-                var mono = 0.0
                 repeat(format.channelCount) { channel ->
-                    val value = when (format.pcmEncoding) {
+                    channelSamples[channel] = when (format.pcmEncoding) {
                         C.ENCODING_PCM_8BIT -> ((input.get().toInt() and 255) - 128) / 128.0
                         C.ENCODING_PCM_16BIT -> input.short / 32768.0
                         C.ENCODING_PCM_24BIT -> ((input.get().toInt() and 255) or
@@ -249,11 +329,8 @@ internal class PlaybackSpeechBuffer(
                         C.ENCODING_PCM_32BIT -> input.int / 2147483648.0
                         else -> input.float.toDouble().takeIf(Double::isFinite) ?: 0.0
                     }
-                    // Film surround mixes put dialogue in the centre; averaging LFE and
-                    // surrounds can bury it. Stereo/mono retain their usual downmix.
-                    if (format.channelCount <= 2 || channel == 2) mono += value
                 }
-                val x = mono / if (format.channelCount <= 2) format.channelCount else 1
+                val x = downmixSpeechMono(channelSamples, format.channelCount)
                 // Word decoding retains the original signal's 16 kHz bandwidth;
                 // the existing 8 kHz speech detectors and audible PCM are unchanged.
                 // Retain PCM independently of Android's optional recognizer.
@@ -307,6 +384,12 @@ internal class PlaybackSpeechBuffer(
                         if (bin in 0 until 21600 * SPEECH_HZ) {
                             val block = evidence.getOrPut(bin / 1000) { ByteArray(1000) { -1 } }
                             block[bin % 1000] = bits[head]
+                            if (enableSpectralFallback && (detectorFailed || neural?.ready != true)) {
+                                val spec = spectralFallback ?: SpectralSpeechDetector().also { spectralFallback = it }
+                                val prob = spec.speechProbability(frame)
+                                val sBlock = spectralEvidence.getOrPut(bin / 1000) { ByteArray(1000) { -1 } }
+                                sBlock[bin % 1000] = (prob * 100f).roundToInt().coerceIn(0, 100).toByte()
+                            }
                         }
                         head = (head + 1) % times.size; count = min(count + 1, times.size)
                         decodedFrameCount++
@@ -361,6 +444,21 @@ internal class PlaybackSpeechBuffer(
         return SpeechWindow(data.times[first], DoubleArray(end - first + 1) { data.bits[first + it].toDouble() })
     }
 
+}
+
+/**
+ * Dialogue-preserving surround downmix:
+ * - 1 ch: mono as-is
+ * - 2 ch: standard (FL + FR) / 2
+ * - 3-4 ch (2.1 / quad): front stereo (FL + FR) / 2 — avoids grabbing LFE or rear-left on channel 2!
+ * - >= 5 ch (5.1 / 7.1): center-dominant (0.60*FC + 0.20*FL + 0.20*FR) so center dialogue dominates
+ *   while stereo-panned dialogue or quiet-center mixes still survive cleanly.
+ */
+internal fun downmixSpeechMono(channels: DoubleArray, channelCount: Int): Double = when {
+    channelCount <= 0 || channels.isEmpty() -> 0.0
+    channelCount == 1 -> channels[0]
+    channelCount <= 4 -> (channels[0] + channels[1]) * 0.5
+    else -> 0.60 * channels[2] + 0.20 * channels[0] + 0.20 * channels[1]
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

@@ -46,9 +46,7 @@ internal object BufferedDialogueAnalysis {
                     OfflineSpeechAnalysis.ScanAudioSink(checkNotNull(super.buildAudioSink(context, false, false)), capture, end, selectedAudioReady::get,
                         validatePcmContinuity=true)
             }
-            val media = if (request.offlineDownloadId.isNotBlank())
-                DefaultDataSource.Factory(context, OfflineDownloads.get(context).offlineFactory())
-            else StartupStreamCache.mediaFactory(context, request)
+            val (media, mediaItem) = MultiWindowAudioProbe.buildMediaFactory(context, request)
             val scanner = ExoPlayer.Builder(context).setRenderersFactory(renderers)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(media))
                 .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(1_000, 4_000, 250, 500).build())
@@ -58,9 +56,7 @@ internal object BufferedDialogueAnalysis {
                     withContext(Dispatchers.IO) { capture.awaitNeuralReady() }
                     scanner.trackSelectionParameters = scanner.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                    val saved = if (request.offlineDownloadId.isNotBlank()) OfflineDownloads.get(context)
-                        .manager.downloadIndex.getDownload(request.offlineDownloadId)?.request?.toMediaItem() else null
-                    scanner.setMediaItem(saved ?: MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType).build(), (start * 1_000).toLong())
+                    scanner.setMediaItem(mediaItem, (start * 1_000).toLong())
                     scanner.prepare()
                     while (scanner.currentTracks.groups.none { it.type == C.TRACK_TYPE_AUDIO }) {
                         scanner.playerError?.let { throw it }; delay(25)
@@ -70,8 +66,11 @@ internal object BufferedDialogueAnalysis {
                     // Match the selected soundtrack even when there is only
                     // one rendition. Unknown identity cannot certify captions.
                     android.util.Log.i("AliflixAudioSync", "buffered_tracks:count=${available.size},exact=${available.count { (g, i) -> audioSyncFingerprint(g.getTrackFormat(i)) == audio }}")
-                    val selected = available.firstOrNull { (group, index) -> audioSyncFingerprint(group.getTrackFormat(index)) == audio }
-                        ?: return@withTimeout
+                    val selectedIdx = MultiWindowProbePlanner.selectMatchingAudioTrack(
+                        candidates = available.mapIndexed { idx, (g, i) -> idx to g.getTrackFormat(i) },
+                        expectedFingerprint = audio,
+                    ) ?: return@withTimeout
+                    val selected = available[selectedIdx]
                     scanner.trackSelectionParameters = scanner.trackSelectionParameters.buildUpon()
                         .setOverrideForType(TrackSelectionOverride(selected.first.mediaTrackGroup, selected.second)).build()
                     while (scanner.currentTracks.groups.none { group -> group.type == C.TRACK_TYPE_AUDIO &&

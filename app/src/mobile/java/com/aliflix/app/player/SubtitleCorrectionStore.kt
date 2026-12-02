@@ -21,6 +21,62 @@ internal fun audioSyncFingerprint(format: androidx.media3.common.Format, mergedE
     "$id|${f.language}|${f.codecs}|${f.sampleRate}|${f.channelCount}|${f.label}"
 }
 
+/**
+ * Determine whether two audio track fingerprints/formats refer to the same soundtrack,
+ * ignoring HLS ABR format enrichment (codecs, sampleRate, channelCount, or MergingMediaPeriod
+ * numeric track prefixes) that change during normal playback without switching language/track.
+ */
+internal fun sameAudioTrackIdentity(
+    previousFingerprint: String,
+    nextFingerprint: String,
+    previousFormat: androidx.media3.common.Format? = null,
+    nextFormat: androidx.media3.common.Format? = null,
+): Boolean {
+    if (previousFingerprint.isBlank() || nextFingerprint.isBlank()) return false
+    if (previousFingerprint == nextFingerprint) return true
+    if (previousFormat != null && nextFormat != null) {
+        if (nativeAudioDecoderMatches(previousFormat, nextFormat)) return true
+        // Distinct explicit languages or labels always mean a real track switch.
+        val prevLang = normalizedAudioLanguage(previousFormat.language)
+        val nextLang = normalizedAudioLanguage(nextFormat.language)
+        if (prevLang.isNotBlank() && nextLang.isNotBlank() && prevLang != nextLang) return false
+        val prevLabel = previousFormat.label.orEmpty().trim()
+        val nextLabel = nextFormat.label.orEmpty().trim()
+        if (prevLabel.isNotBlank() && nextLabel.isNotBlank() && !prevLabel.equals(nextLabel, ignoreCase = true)) return false
+    }
+    fun parse(fp: String): List<String>? = fp.split('|').takeIf { it.size == 6 }
+    val a = parse(previousFingerprint) ?: return false
+    val b = parse(nextFingerprint) ?: return false
+    fun stripPrefix(id: String) = id.replaceFirst(Regex("^\\d+:"), "")
+    val idA = stripPrefix(a[0]); val idB = stripPrefix(b[0])
+    val langA = normalizedAudioLanguage(a[1].takeUnless { it == "null" })
+    val langB = normalizedAudioLanguage(b[1].takeUnless { it == "null" })
+    val labelA = a[5].takeUnless { it == "null" }.orEmpty().trim()
+    val labelB = b[5].takeUnless { it == "null" }.orEmpty().trim()
+    if (langA.isNotBlank() && langB.isNotBlank()) {
+        if (langA != langB) return false
+        if (labelA.isNotBlank() && labelB.isNotBlank() && !labelA.equals(labelB, ignoreCase = true)) return false
+        return true
+    }
+    if (labelA.isNotBlank() && labelB.isNotBlank()) return labelA.equals(labelB, ignoreCase = true)
+    return idA.isNotBlank() && idA == idB
+}
+
+/** Stable audio track key for correction persistence: strips ABR-volatile sampleRate/codec enrichments. */
+internal fun stableAudioTrackKey(fingerprint: String): String {
+    val parts = fingerprint.split('|')
+    if (parts.size != 6) return fingerprint
+    val id = parts[0].replaceFirst(Regex("^\\d+:"), "")
+    val lang = normalizedAudioLanguage(parts[1].takeUnless { it == "null" })
+    val label = parts[5].takeUnless { it == "null" }.orEmpty().trim()
+    return when {
+        lang.isNotBlank() && label.isNotBlank() -> "$lang|$label"
+        lang.isNotBlank() -> lang
+        label.isNotBlank() -> label
+        else -> id.ifBlank { fingerprint }
+    }
+}
+
 /** Keep asset/rendition identifiers; discard authentication and URL expiry. */
 internal fun stableSyncUrl(url: String): String = runCatching {
     val uri = URI(url)
@@ -51,9 +107,16 @@ internal fun stableSyncRules(rules: String): String = runCatching {
 }.getOrDefault("")
 
 /** Only identity digests and timing transforms are account-synchronised. */
-internal fun subtitleCorrectionKey(request: NativePlaybackRequest, contentKey: String, cues: String, audioTrack: String): String {
+internal fun subtitleCorrectionKey(
+    request: NativePlaybackRequest,
+    contentKey: String,
+    cues: String,
+    audioTrack: String,
+    stableKeyOverride: String = "",
+): String {
     val digest = MessageDigest.getInstance("SHA-256")
-    listOf("adaptive-speech-v$SUBTITLE_CORRECTION_SCHEMA", contentKey, stableSyncUrl(request.url), request.mimeType, stableSyncUrl(request.referer),
+    val assetKey = stableKeyOverride.takeIf { it.isNotBlank() } ?: stableSyncUrl(request.url)
+    listOf("adaptive-speech-v$SUBTITLE_CORRECTION_SCHEMA", contentKey, assetKey, request.mimeType, stableSyncUrl(request.referer),
         stableSyncRules(request.streamUrlRules), request.preferredVideoWidth.toString(), request.preferredVideoHeight.toString(),
         runCatching { JSONObject(request.selectionJson).let { "${it.optString("provider")}|${stableSyncUrl(it.optString("baseUrl"))}" } }.getOrDefault(""),
         audioTrack, cues).forEach {
