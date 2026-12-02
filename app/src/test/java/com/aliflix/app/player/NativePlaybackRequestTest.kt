@@ -57,4 +57,41 @@ class NativePlaybackRequestTest {
         assertTrue(result.contains("00:00:00.000 --> 00:00:01.500\nvisible"))
         assertTrue(result.contains("01:01:00.500 --> 01:01:01.500\nlater"))
     }
+
+    @Test fun localMediaRequestsRoundTripWhileNetworkRequestsStillRejectFileUris() {
+        val local = NativePlaybackRequest(
+            url = "content://media/external/video/media/42",
+            mimeType = "video/x-matroska",
+            referer = "",
+            userAgent = "",
+            cookie = "",
+            title = "Inception",
+            positionMs = 120_000,
+            playing = true,
+            localMediaId = "abcdef0123456789",
+            localThumbnailPath = "/data/user/0/com.aliflix.app/no_backup/local-media-thumbs/abcdef0123456789.jpg",
+            localFileName = "Inception.2010.1080p.mkv",
+            localFileSize = 2_147_483_648L,
+        )
+        assertTrue(local.isLocalMedia)
+        assertEquals(local, NativePlaybackRequest.fromJson(local.toJson()))
+        assertTrue(isLocalMediaUri("content://com.android.externalstorage.documents/document/primary%3ADownload%2FMovie.mkv"))
+        assertTrue(isLocalMediaUri("file:///storage/emulated/0/Download/Movie.mkv"))
+        assertFalse(isLocalMediaUri("file:///storage/../etc/passwd"))
+        assertFalse(isLocalMediaUri("content://user@host/video"))
+        assertFalse(isLocalMediaUri("https://cdn.example/video.mp4"))
+
+        // Network-origin requests without localMediaId must continue rejecting file:// and content://.
+        assertThrows(IllegalArgumentException::class.java) {
+            NativePlaybackRequest.fromJson(
+                JSONObject()
+                    .put("url", "file:///storage/emulated/0/Download/Movie.mkv")
+                    .put("mimeType", "video/mp4")
+                    .put("referer", "https://example.com")
+                    .put("userAgent", "UA")
+                    .put("title", "Sneaky")
+                    .toString(),
+            )
+        }
+    }
 }

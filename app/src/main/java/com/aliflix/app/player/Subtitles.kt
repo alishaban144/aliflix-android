@@ -346,13 +346,17 @@ internal fun parseAssSubtitleCues(raw: String): List<SubtitleCue> {
         val start = parseAssTimestamp(values.getOrNull(columns.indexOf("start")).orEmpty()) ?: return@forEach
         val end = parseAssTimestamp(values.getOrNull(columns.indexOf("end")).orEmpty()) ?: return@forEach
         val textIndex = columns.indexOf("text")
-        val text = sanitizeSubtitleText(values.getOrNull(textIndex).orEmpty().replace("\\N", "\n").replace("\\n", "\n"))
+        val rawText = values.getOrNull(textIndex).orEmpty()
+        if (ASS_DRAWING_TAG.containsMatchIn(rawText)) return@forEach
+        val text = sanitizeSubtitleText(
+            rawText.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " "),
+        )
         if (end > start && text.isNotBlank()) cues += SubtitleCue(start, end, text)
     }
     return cues.sortedBy(SubtitleCue::startSeconds).take(MAX_SUBTITLE_CUES)
 }
 
-private fun parseSubtitleTimestamp(value: String): Double? {
+internal fun parseSubtitleTimestamp(value: String): Double? {
     val cleaned = value.substringBefore(' ').replace(',', '.')
     val parts = cleaned.split(':')
     if (parts.size !in 2..3) return null
@@ -381,7 +385,7 @@ private fun stripAssOverrideTags(value: String): String {
     return sanitized.toString()
 }
 
-private fun sanitizeSubtitleText(value: String): String = stripAssOverrideTags(value)
+internal fun sanitizeSubtitleText(value: String): String = stripAssOverrideTags(value)
     .replace(Regex("(?i)<br\\s*/?>"), "\n")
     .replace(Regex("<[^>]+>"), "")
     .replace("&nbsp;", " ", ignoreCase = true)
@@ -396,6 +400,7 @@ private fun sanitizeSubtitleText(value: String): String = stripAssOverrideTags(v
     .joinToString("\n")
     .trim()
 
+private val ASS_DRAWING_TAG = Regex("\\{[^}]*\\\\p[1-9][^}]*\\}")
 private val SUPPORTED_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa")
 private const val MAX_UNPACKED_SUBTITLE_BYTES = 4 * 1024 * 1024
-private const val MAX_SUBTITLE_CUES = 6_000
+internal const val MAX_SUBTITLE_CUES = 6_000

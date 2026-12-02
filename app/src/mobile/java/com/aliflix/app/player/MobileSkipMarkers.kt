@@ -19,7 +19,7 @@ import kotlin.math.abs
 /** Read timing metadata only. Streams, subtitles and their original clocks are untouched. */
 internal class MobileSkipMarkers(private val context: Context) {
     suspend fun discover(selection: PlaybackSelection, duration: () -> Long, result: (List<IntroSegment>) -> Unit) = supervisorScope {
-        if (selection.media.type != MediaType.TV) return@supervisorScope
+        if (selection.media.type != MediaType.TV || selection.media.id <= 0) return@supervisorScope
         val sources = arrayOfNulls<List<IntroSegment>>(3)
         suspend fun publish(index: Int, markers: List<IntroSegment>) = withContext(Dispatchers.Main.immediate) {
             sources[index] = markers

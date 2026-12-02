@@ -217,8 +217,10 @@ class NativePlaybackService : MediaSessionService() {
             .setRenderersFactory(SpeechCaptureRenderers(this, speechCapture).setEnableDecoderFallback(true))
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(30_000, 60_000, 250, 1_000).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory {
-                if (request?.offlineDownloadId?.isNotBlank() == true) DefaultDataSource(this, com.aliflix.app.downloads.OfflineDownloads.get(this).offlineFactory().createDataSource())
-                else {
+                when {
+                    request?.isLocalMedia == true -> DefaultDataSource.Factory(this).createDataSource()
+                    request?.offlineDownloadId?.isNotBlank() == true -> DefaultDataSource(this, com.aliflix.app.downloads.OfflineDownloads.get(this).offlineFactory().createDataSource())
+                    else -> {
                 val fragments = androidx.media3.datasource.DataSource.Factory {
                     val source = scopedHttp.createDataSource()
                     val current = request
@@ -237,6 +239,7 @@ class NativePlaybackService : MediaSessionService() {
                         CineJoyManifestDataSource(upstream, current,
                             adaptiveVideo = (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW,
                         ) else upstream
+                    }
                 }
             }, ReferenceExtractorsFactory(embeddedSyncReference)).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request?.referer == CineJoyNativeCatalog.REFERER }))
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -467,7 +470,7 @@ class NativePlaybackService : MediaSessionService() {
             .setSelectUndeterminedTextLanguage(false)
             // Enable embedded text only after onTracksChanged finds this exact language.
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, next.subtitlesVtt.isBlank()).build()
-        relay = if (next.offlineDownloadId.isBlank()) runCatching { CastStreamRelay(prepared, lanAddress()) }.getOrNull() else null
+        relay = if (next.offlineDownloadId.isBlank() && !next.isLocalMedia) runCatching { CastStreamRelay(prepared, lanAddress()) }.getOrNull() else null
         playbackReady = false; playbackFailure = null; hasSelectedAudio = false
         activeRequest = prepared
         activeStreamUrl = next.url
@@ -479,15 +482,28 @@ class NativePlaybackService : MediaSessionService() {
                 episodeTitle = json.optString("episodeTitle").takeIf { it.isNotBlank() },
                 source = PlaybackSource(PlaybackProvider.valueOf(json.getString("provider")), json.getString("baseUrl")))
         }.getOrNull()
-        val headers = mutableMapOf("Referer" to next.referer, "Origin" to java.net.URI(next.referer).let { "${it.scheme}://${it.rawAuthority}" })
+        val headers = buildMap {
+            if (next.referer.isNotBlank()) {
+                put("Referer", next.referer)
+                runCatching { java.net.URI(next.referer) }.getOrNull()?.let { uri ->
+                    if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
+                        put("Origin", "${uri.scheme}://${uri.rawAuthority}")
+                    }
+                }
+            }
+        }
         // Cookie forwarding for segmented streams is handled per origin by the relay.
         httpFactory.setUserAgent(next.userAgent).setDefaultRequestProperties(headers)
         val saved = if (next.offlineDownloadId.isNotBlank()) com.aliflix.app.downloads.OfflineDownloads.get(this).manager.downloadIndex.getDownload(next.offlineDownloadId) else null
         require(next.offlineDownloadId.isBlank() || saved?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) { "Download unavailable" }
+        val artworkUri = selection?.media?.backdropUrl?.let(android.net.Uri::parse)
+            ?: next.localThumbnailPath
+                .takeIf { com.aliflix.app.downloads.isSafeLocalThumbnailPath(this, it) }
+                ?.let { android.net.Uri.fromFile(java.io.File(it)) }
         val itemBuilder = (saved?.request?.toMediaItem()?.buildUpon() ?: MediaItem.Builder()).setMediaId(selection?.key ?: next.title).setUri(next.url)
-            .setMimeType(next.mimeType).setMediaMetadata(MediaMetadata.Builder().setTitle(next.title)
+            .setMimeType(next.mimeType.takeIf { it.isNotBlank() }).setMediaMetadata(MediaMetadata.Builder().setTitle(next.title)
                 .setSubtitle(selection?.episodeTitle)
-                .setArtworkUri(selection?.media?.backdropUrl?.let(android.net.Uri::parse)).build())
+                .setArtworkUri(artworkUri).build())
         if (next.subtitlesVtt.isNotBlank()) {
             val file = java.io.File(cacheDir, "native-playback-subtitles.vtt").apply { writeText(initialVtt) }
             val lang = next.subtitleLanguage.ifBlank { "en" }
@@ -702,7 +718,14 @@ class NativePlaybackService : MediaSessionService() {
             player.playbackState !in setOf(Player.STATE_READY, Player.STATE_BUFFERING, Player.STATE_ENDED)) return
         val duration = player.duration
         if (duration <= 0) return
-        (application as AliflixApplication).playbackProgressStore.savePlayerProgress(current, player.currentPosition / 1000.0, duration / 1000.0, urgent, ended = player.playbackState == Player.STATE_ENDED)
+        val ended = player.playbackState == Player.STATE_ENDED
+        val active = request
+        if (active?.isLocalMedia == true) {
+            com.aliflix.app.downloads.LocalVideoStore.get(this)
+                .saveProgress(active.localMediaId, player.currentPosition, duration, ended = ended)
+            if (current.media.id <= 0) return
+        }
+        (application as AliflixApplication).playbackProgressStore.savePlayerProgress(current, player.currentPosition / 1000.0, duration / 1000.0, urgent, ended = ended)
     }
 
     private fun enforceSceneRange() {
@@ -806,6 +829,23 @@ class NativePlaybackService : MediaSessionService() {
             check(Looper.myLooper() == Looper.getMainLooper())
             val service = activeService ?: return
             service.audioSelection.select(group, index)
+        }
+
+        internal fun selectEmbeddedSubtitle(group: androidx.media3.common.TrackGroup, index: Int) {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            val service = activeService ?: return
+            service.externalCaptionCues = emptyList()
+            service.originalCaptionJson = null
+            embeddedSubtitlesActive = true
+            service.embeddedLanguageSample.clear()
+            service.request = service.request?.copy(subtitlesVtt = "", preferEmbeddedSubtitles = false)
+            activeRequest = service.request
+            service.relay?.updateSubtitles("")
+            service.player.trackSelectionParameters = service.player.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(androidx.media3.common.TrackSelectionOverride(group, index))
+                .build()
         }
 
         internal val audioSelectionState get() = activeService?.audioSelection?.state

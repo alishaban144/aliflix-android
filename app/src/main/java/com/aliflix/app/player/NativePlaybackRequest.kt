@@ -29,7 +29,13 @@ internal data class NativePlaybackRequest(
     val startupAudioLanguage: String = "",
     val companionAudioJson: String = "",
     val companionAudioOffsetMs: Long = 0,
+    val localMediaId: String = "",
+    val localThumbnailPath: String = "",
+    val localFileName: String = "",
+    val localFileSize: Long = 0L,
 ) {
+    val isLocalMedia: Boolean get() = localMediaId.isNotBlank()
+
     fun toJson(): String = JSONObject().apply {
         put("sourceAudioLanguage", sourceAudioLanguage); put("sourceAudioOptions", sourceAudioOptions)
         put("sourceSubtitleOptions", sourceSubtitleOptions)
@@ -44,13 +50,20 @@ internal data class NativePlaybackRequest(
         put("selectionJson", selectionJson)
         put("preferEmbeddedSubtitles", preferEmbeddedSubtitles)
         put("subtitleLanguage", subtitleLanguage); put("subtitleLabel", subtitleLabel)
+        if (localMediaId.isNotBlank()) put("localMediaId", localMediaId)
+        if (localThumbnailPath.isNotBlank()) put("localThumbnailPath", localThumbnailPath)
+        if (localFileName.isNotBlank()) put("localFileName", localFileName)
+        if (localFileSize > 0L) put("localFileSize", localFileSize)
     }.toString()
 
     companion object {
         fun fromJson(raw: String): NativePlaybackRequest {
             val json = JSONObject(raw)
             val url = json.getString("url")
-            require(isNativeStreamUrl(url)) { "The provider has not exposed a playable video stream" }
+            val localMediaId = json.optString("localMediaId")
+            require(if (localMediaId.isNotBlank()) isLocalMediaUri(url) else isNativeStreamUrl(url)) {
+                "The provider has not exposed a playable video stream"
+            }
             return NativePlaybackRequest(
                 url, json.getString("mimeType"), json.getString("referer"),
                 json.getString("userAgent"), json.optString("cookie"), json.getString("title"),
@@ -68,6 +81,10 @@ internal data class NativePlaybackRequest(
                 json.optString("sourceAudioLanguage"), json.optString("sourceAudioOptions"), json.optString("sourceSubtitleOptions"),
                 json.optString("startupAudioLanguage"), json.optString("companionAudioJson"),
                 json.optLong("companionAudioOffsetMs").coerceIn(0, 15_000),
+                localMediaId,
+                json.optString("localThumbnailPath"),
+                json.optString("localFileName"),
+                json.optLong("localFileSize").coerceAtLeast(0L),
             )
         }
     }
@@ -117,6 +134,23 @@ internal fun isNativeStreamUrl(raw: String): Boolean = runCatching {
     val uri = URI(raw)
     uri.scheme in setOf("https", "http") && !uri.host.isNullOrBlank() && uri.userInfo == null
 }.getOrDefault(false)
+
+internal fun isLocalMediaUri(raw: String): Boolean {
+    val value = raw.trim()
+    if (value.isBlank() || value.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+    return when {
+        value.startsWith("content://", ignoreCase = true) -> {
+            val rest = value.substring("content://".length)
+            val authority = rest.substringBefore('/')
+            authority.isNotBlank() && '@' !in authority && !authority.contains("..")
+        }
+        value.startsWith("file://", ignoreCase = true) -> {
+            val path = value.substring("file://".length)
+            path.startsWith("/") && path.length > 1 && path.split('/').none { it == ".." }
+        }
+        else -> false
+    }
+}
 
 internal fun nativePlaybackOriginRules(sourceHost: String): Set<String> =
     (PlaybackNavigationPolicy.defaultApprovedPlaybackHosts + PlaybackNavigationPolicy.moviepirePlayerDocumentHosts + sourceHost)

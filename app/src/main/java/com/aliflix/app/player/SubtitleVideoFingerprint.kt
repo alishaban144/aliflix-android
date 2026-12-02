@@ -1,10 +1,15 @@
 package com.aliflix.app.player
 
+import android.content.Context
+import android.net.Uri
+import java.io.File
+import java.io.FileInputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -60,4 +65,66 @@ internal suspend fun subtitleVideoFingerprint(request: NativePlaybackRequest): S
         SubtitleVideoFingerprint(subtitleVideoHash(first.second, first.first, last.first), first.second,
             URI(request.url).path.substringAfterLast('/').take(240))
     } catch (_: Exception) { ensureActive(); null }
+}
+
+/** Local OpenSubtitles content hash via bounded FileChannel reads (first & last 64 KiB). */
+internal suspend fun subtitleVideoFingerprint(
+    context: Context,
+    request: NativePlaybackRequest,
+): SubtitleVideoFingerprint? {
+    if (!request.isLocalMedia) return subtitleVideoFingerprint(request)
+    return withContext(Dispatchers.IO) {
+        try {
+            val uri = Uri.parse(request.url)
+            val fileName = request.localFileName
+                .ifBlank { uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':').orEmpty() }
+                .take(240)
+            when (uri.scheme?.lowercase()) {
+                "file" -> {
+                    val file = uri.path?.let(::File)?.takeIf(File::isFile) ?: return@withContext null
+                    FileInputStream(file).use { input ->
+                        fingerprintFromChannel(input.channel, file.length(), fileName)
+                    }
+                }
+                "content" -> {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        FileInputStream(afd.fileDescriptor).use { input ->
+                            val channel = input.channel
+                            val totalSize = afd.length.takeIf { it > 0L } ?: channel.size()
+                            val baseOffset = afd.startOffset.coerceAtLeast(0L)
+                            fingerprintFromChannel(channel, totalSize, fileName, baseOffset)
+                        }
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            ensureActive()
+            null
+        }
+    }
+}
+
+private fun fingerprintFromChannel(
+    channel: FileChannel,
+    size: Long,
+    fileName: String,
+    baseOffset: Long = 0L,
+): SubtitleVideoFingerprint? {
+    if (size < 65536L) return null
+    val first = readExact(channel, baseOffset, 65536) ?: return null
+    val last = readExact(channel, baseOffset + size - 65536L, 65536) ?: return null
+    return SubtitleVideoFingerprint(subtitleVideoHash(size, first, last), size, fileName)
+}
+
+private fun readExact(channel: FileChannel, offset: Long, count: Int): ByteArray? {
+    val bytes = ByteArray(count)
+    val buffer = ByteBuffer.wrap(bytes)
+    var position = offset
+    while (buffer.hasRemaining()) {
+        val read = channel.read(buffer, position)
+        if (read < 0) return null
+        position += read
+    }
+    return bytes
 }

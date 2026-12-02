@@ -104,10 +104,14 @@ internal class PlayerSeekThumbnails(private val context: Context, private val re
     }
 
     suspend fun run() {
-        val source = if (request.offlineDownloadId.isNotBlank()) {
-            com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory()
-        } else StartupStreamCache.mediaFactory(context, request)
-        val item = MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType).build()
+        val source = when {
+            request.isLocalMedia -> androidx.media3.datasource.DefaultDataSource.Factory(context)
+            request.offlineDownloadId.isNotBlank() -> com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory()
+            else -> StartupStreamCache.mediaFactory(context, request)
+        }
+        val item = MediaItem.Builder().setUri(request.url)
+            .setMimeType(request.mimeType.takeIf { it.isNotBlank() })
+            .build()
         val factory = if (request.mimeType == MimeTypes.APPLICATION_M3U8) {
             HlsMediaSource.Factory(source).setPlaylistParserFactory(PreviewHlsPlaylists())
         } else DefaultMediaSourceFactory(source)
