@@ -1199,7 +1199,21 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
         detailJob = viewModelScope.launch(com.aliflix.app.data.ForegroundRequestPriorityElement) {
             offlineDetails.load(item)?.let { cached ->
                 if (_detail.value.item?.key == item.key) {
-                    _detail.value = _detail.value.copy(item = cached); mobileDetailCache[item.key] = cached
+                    // Never flash stale UNAVAILABLE ("N/A") from an earlier failed offline snapshot
+                    // while fresh live ratings are about to be fetched.
+                    val hydrated = cached.copy(
+                        imdbRatingState = if (cached.imdbRating == null && cached.imdbRatingState == com.aliflix.app.model.RatingSourceState.UNAVAILABLE) {
+                            com.aliflix.app.model.RatingSourceState.LOADING
+                        } else {
+                            cached.imdbRatingState
+                        },
+                        rottenTomatoesState = if (cached.rottenTomatoesRating == null && cached.rottenTomatoesState == com.aliflix.app.model.RatingSourceState.UNAVAILABLE) {
+                            com.aliflix.app.model.RatingSourceState.LOADING
+                        } else {
+                            cached.rottenTomatoesState
+                        },
+                    )
+                    _detail.value = _detail.value.copy(item = hydrated); mobileDetailCache[item.key] = hydrated
                 }
             }
             if (item.type == MediaType.TV) launch {

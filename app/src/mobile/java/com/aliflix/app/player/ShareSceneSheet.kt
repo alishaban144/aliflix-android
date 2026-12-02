@@ -150,14 +150,23 @@ internal fun ShareSceneSheet(
                 OutlinedTextField(startText, { updateFields(it, endText) },
                     Modifier.weight(1f).testTag("scene-start"), label = { Text("Start") }, singleLine = true,
                     isError = start == null || end != null && start >= end,
+                    shape = com.aliflix.app.ui.common.AliflixCorners.Small,
+                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.textFieldColors(),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
                 OutlinedTextField(endText, { updateFields(startText, it) },
                     Modifier.weight(1f).testTag("scene-end"), label = { Text("End") }, singleLine = true,
                     isError = end == null || start != null && start >= end,
+                    shape = com.aliflix.app.ui.common.AliflixCorners.Small,
+                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.textFieldColors(),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(enabled = range != null, modifier = Modifier.weight(1f).heightIn(min = 48.dp), onClick = {
+                OutlinedButton(enabled = range != null, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    border = null,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = com.aliflix.app.ui.common.AliflixSurfaceDefaults.color(),
+                        contentColor = com.aliflix.app.ui.theme.AliflixContentPrimary,
+                    ), onClick = {
                     val link = SharedSceneLink.from(selection, checkNotNull(range)).uri()
                     clipboard?.setPrimaryClip(ClipData.newPlainText("Share Scene", link.toString()))
                     if (android.os.Build.VERSION.SDK_INT < 33) android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()

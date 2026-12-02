@@ -1081,6 +1081,18 @@ class CatalogClient(
             .distinctBy(Media::key)
             .take(18)
 
+        val detailUpdateLock = Mutex()
+        suspend fun commitDetailUpdate(transform: (Media) -> Media?): Media? {
+            val updated = detailUpdateLock.withLock {
+                val latest = catalogue.firstOrNull { it.key == metadata.key } ?: metadataWithPendingRatings
+                val next = transform(latest) ?: return@withLock null
+                catalogue = listOf(next) + catalogue.filterNot { it.key == next.key }
+                next
+            }
+            if (updated != null) onProgress(updated, recommendations)
+            return updated
+        }
+
         catalogue = (listOf(metadataWithPendingRatings) + catalogue.filterNot { it.key == metadata.key })
         onProgress(metadataWithPendingRatings, recommendations)
 
@@ -1098,9 +1110,9 @@ class CatalogClient(
                     )
                     val omdbMeta = omdbClient.lookup(req)
                     if (omdbMeta != null && omdbMeta.found) {
-                        omdbEnriched = (if (nativeMetadata) catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched else omdbEnriched).mergeWithOmdb(omdbMeta)
-                        catalogue = listOf(omdbEnriched) + catalogue.filterNot { it.key == omdbEnriched.key }
-                        onProgress(omdbEnriched, recommendations)
+                        commitDetailUpdate { latest ->
+                            latest.mergeWithOmdb(omdbMeta).also { omdbEnriched = it }
+                        }
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
@@ -1112,48 +1124,56 @@ class CatalogClient(
 
         val imdbJob = async {
             try {
-                val current = catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
+                val current = detailUpdateLock.withLock {
+                    catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
+                }
 
                 val imdbSnapshot = imdbRatingRepository.ratingFor(current)
-                val latest = catalogue.firstOrNull { it.key == current.key } ?: current
-                val keepVerified = imdbSnapshot.rating == null && latest.imdbRating != null &&
-                    latest.imdbRatingState in setOf(RatingSourceState.VERIFIED, RatingSourceState.STALE)
-                val enriched = if (keepVerified) latest else latest.copy(
-                    imdbId = imdbSnapshot.identity.imdbId.takeIf { it.isNotBlank() } ?: latest.imdbId,
-                    imdbRating = imdbSnapshot.rating, imdbVoteCount = imdbSnapshot.voteCount,
-                    imdbRatingState = imdbSnapshot.state,
-                )
-                run {
-                    catalogue = (listOf(enriched) + catalogue.filterNot { it.key == enriched.key })
-                    onProgress(enriched, recommendations)
-                    enriched.imdbRating?.let { imdbRatingsCache[enriched.key] = it }
+                val updated = commitDetailUpdate { latest ->
+                    val keepVerified = imdbSnapshot.rating == null && latest.imdbRating != null &&
+                        latest.imdbRatingState in setOf(RatingSourceState.VERIFIED, RatingSourceState.STALE)
+                    if (keepVerified) {
+                        latest
+                    } else {
+                        latest.copy(
+                            imdbId = imdbSnapshot.identity.imdbId.takeIf { it.isNotBlank() } ?: latest.imdbId,
+                            imdbRating = imdbSnapshot.rating,
+                            imdbVoteCount = imdbSnapshot.voteCount,
+                            imdbRatingState = imdbSnapshot.state,
+                        )
+                    }
                 }
+                updated?.imdbRating?.let { imdbRatingsCache[updated.key] = it }
                 imdbSnapshot.originalReleaseYear
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                val current = catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
-                val unavailable = if (current.imdbRating != null) current else current.copy(imdbRatingState = RatingSourceState.UNAVAILABLE)
-                catalogue = listOf(unavailable) + catalogue.filterNot { it.key == unavailable.key }
-                onProgress(unavailable, recommendations)
+                commitDetailUpdate { latest ->
+                    if (latest.imdbRating != null) latest
+                    else latest.copy(imdbRatingState = RatingSourceState.UNAVAILABLE)
+                }
                 null
             }
         }
 
         val rtJob = async {
             try {
-                val current = catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
+                val current = detailUpdateLock.withLock {
+                    catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
+                }
                 if (current.rottenTomatoesRating != null && current.rottenTomatoesState == RatingSourceState.VERIFIED) {
                     return@async
                 }
 
                 suspend fun publish(snapshot: RottenTomatoesSnapshot) {
-                    val latest = catalogue.firstOrNull { it.key == current.key } ?: return
-                    if (snapshot.rating == null && latest.rottenTomatoesRating != null &&
-                        latest.rottenTomatoesState in setOf(RatingSourceState.VERIFIED, RatingSourceState.STALE)) return
-                    val enriched = latest.copy(rottenTomatoesRating = snapshot.rating, rottenTomatoesState = snapshot.state)
-                    catalogue = listOf(enriched) + catalogue.filterNot { it.key == enriched.key }
-                    onProgress(enriched, recommendations)
+                    commitDetailUpdate { latest ->
+                        if (snapshot.rating == null && latest.rottenTomatoesRating != null &&
+                            latest.rottenTomatoesState in setOf(RatingSourceState.VERIFIED, RatingSourceState.STALE)
+                        ) {
+                            return@commitDetailUpdate null
+                        }
+                        latest.copy(rottenTomatoesRating = snapshot.rating, rottenTomatoesState = snapshot.state)
+                    }
                 }
 
                 val memory = rottenTomatoesRatingsCache[current.key]
@@ -1171,10 +1191,11 @@ class CatalogClient(
                 }
 
                 var rt = rottenTomatoesClient.loadRating(current)
-                if(rt.state==RatingSourceState.UNAVAILABLE && !current.imdbId.isNullOrBlank()) {
-                    val originalYear=kotlinx.coroutines.withTimeoutOrNull(1_000) { imdbJob.await() }
-                    if(originalYear!=null&&originalYear!=current.year.take(4).toIntOrNull())
-                        rt=rottenTomatoesClient.loadRating(current.copy(year=originalYear.toString()))
+                if (rt.state == RatingSourceState.UNAVAILABLE && !current.imdbId.isNullOrBlank()) {
+                    val originalYear = kotlinx.coroutines.withTimeoutOrNull(2_000) { imdbJob.await() }
+                    if (originalYear != null && originalYear != current.year.take(4).toIntOrNull()) {
+                        rt = rottenTomatoesClient.loadRating(current.copy(year = originalYear.toString()))
+                    }
                 }
                 publish(rt)
                 if (rt.state in setOf(RatingSourceState.VERIFIED, RatingSourceState.STALE, RatingSourceState.NOT_RATED)) {
@@ -1184,10 +1205,10 @@ class CatalogClient(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                val current = catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
-                val unavailable = if (current.rottenTomatoesRating != null) current else current.copy(rottenTomatoesState = RatingSourceState.UNAVAILABLE)
-                catalogue = listOf(unavailable) + catalogue.filterNot { it.key == unavailable.key }
-                onProgress(unavailable, recommendations)
+                commitDetailUpdate { latest ->
+                    if (latest.rottenTomatoesRating != null) latest
+                    else latest.copy(rottenTomatoesState = RatingSourceState.UNAVAILABLE)
+                }
             }
         }
 
@@ -1210,12 +1231,9 @@ class CatalogClient(
                         }
                     }.awaitAll()
 
-                    val current = catalogue.firstOrNull { it.key == metadata.key } ?: omdbEnriched
-                    val enriched = current.copy(
-                        reviews = (fullReviews + current.reviews).distinctBy { it.id },
-                    )
-                    catalogue = listOf(enriched) + catalogue.filterNot { it.key == enriched.key }
-                    onProgress(enriched, recommendations)
+                    commitDetailUpdate { latest ->
+                        latest.copy(reviews = (fullReviews + latest.reviews).distinctBy { it.id })
+                    }
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -1837,8 +1855,8 @@ class CatalogClient(
                 imdbId = imdbSnapshot?.identity?.imdbId,
                 imdbVoteCount = imdbSnapshot?.voteCount,
                 imdbState = imdbSnapshot?.state ?: RatingSourceState.UNAVAILABLE,
-                rottenTomatoes = rtSnapshot?.rating,
-                rottenTomatoesState = rtSnapshot?.state ?: RatingSourceState.UNAVAILABLE,
+                rottenTomatoes = rtSnapshot.rating,
+                rottenTomatoesState = rtSnapshot.state,
             )
         }
         ratings.imdb?.let { imdbRatingsCache[item.key] = it }

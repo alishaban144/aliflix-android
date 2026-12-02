@@ -22,7 +22,7 @@ class RottenTomatoesCacheV3Test {
         store.saveRottenTomatoesRating("movie:2", RottenTomatoesSnapshot(null, RatingSourceState.LOADING))
         assertNull(store.loadRottenTomatoesRating("movie:1", Long.MAX_VALUE))
         assertNull(store.loadRottenTomatoesRating("movie:2", Long.MAX_VALUE))
-        assertFalse(File(directory, "rotten-tomatoes-ratings-v4.json").exists())
+        assertFalse(File(directory, "rotten-tomatoes-ratings-v5.json").exists())
     }
 
     @Test fun `verified and confirmed not rated are restored`() = runBlocking {
@@ -34,15 +34,18 @@ class RottenTomatoesCacheV3Test {
         assertEquals(97, store.loadRottenTomatoesRating("movie:1", Long.MAX_VALUE)?.rating)
         assertEquals(RatingSourceState.NOT_RATED, store.loadRottenTomatoesRating("movie:2", Long.MAX_VALUE)?.state)
         assertEquals(0, store.loadRottenTomatoesRating("episode:tv:3:s1:e1", Long.MAX_VALUE)?.rating)
-        assertTrue(File(directory, "rotten-tomatoes-ratings-v4.json").exists())
+        assertTrue(File(directory, "rotten-tomatoes-ratings-v5.json").exists())
     }
 
     @Test fun `legacy negative cache generations are ignored`() = runBlocking {
         val directory = temporaryFolder.newFolder("rt-v3-legacy")
         File(directory, "rotten-tomatoes-ratings-v2.json").writeText("""{"entries":[{"key":"movie:1","state":"NOT_RATED","fetchedAt":${System.currentTimeMillis()}}]}""")
+        File(directory, "rotten-tomatoes-ratings-v4.json").writeText("""{"entries":[{"key":"movie:2","state":"NOT_RATED","fetchedAt":${System.currentTimeMillis()}}]}""")
         val store = store(directory)
         assertNull(store.loadRottenTomatoesRating("movie:1", Long.MAX_VALUE))
+        assertNull(store.loadRottenTomatoesRating("movie:2", Long.MAX_VALUE))
         assertFalse(File(directory, "rotten-tomatoes-ratings-v2.json").exists())
+        assertFalse(File(directory, "rotten-tomatoes-ratings-v4.json").exists())
     }
 
     private fun store(directory: File) = AndroidCatalogCacheStore(

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
@@ -85,15 +84,7 @@ fun AskAliflixDescribe(
                     .fillMaxWidth()
                     .focusRequester(focusRequester),
                 shape = AliflixCorners.Panel,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = AliflixSurfaceDefaults.Focus,
-                    unfocusedBorderColor = Color.Transparent,
-                    focusedContainerColor = AliflixSurfaceDefaults.color(),
-                    unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-                    focusedTextColor = AliflixContentPrimary,
-                    unfocusedTextColor = AliflixContentPrimary,
-                    cursorColor = AliflixAccentSecondary,
-                ),
+                colors = AliflixSurfaceDefaults.textFieldColors(),
             )
 
         }

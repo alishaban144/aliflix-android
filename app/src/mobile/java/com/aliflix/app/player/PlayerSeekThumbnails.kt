@@ -209,7 +209,7 @@ internal fun PlayerSeekThumbnail(
     val bitmap = frames?.frame(positionMs)
     val shape = RoundedCornerShape(12.dp)
     Box(modifier.aspectRatio(16f / 9f).clip(shape).background(Color(0xFF171923))
-        .border(1.dp, Color.White.copy(alpha = .18f), shape), contentAlignment = Alignment.BottomCenter) {
+        .border(com.aliflix.app.ui.common.AliflixBorder.Width, com.aliflix.app.ui.common.AliflixBorder.Subtle, shape), contentAlignment = Alignment.BottomCenter) {
         if (bitmap != null) Image(remember(bitmap) { bitmap.asImageBitmap() }, null,
             Modifier.fillMaxSize().testTag("seek-thumbnail-frame"), contentScale = ContentScale.Fit)
         if (showTime) Text(formatPlaybackTime(positionMs / 1000.0),

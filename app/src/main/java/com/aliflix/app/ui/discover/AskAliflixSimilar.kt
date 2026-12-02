@@ -28,7 +28,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
@@ -141,15 +140,7 @@ fun AskAliflixSimilar(
                         .fillMaxWidth()
                         .focusRequester(focusRequester),
                     shape = AliflixCorners.Card,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AliflixSurfaceDefaults.Focus,
-                        unfocusedBorderColor = Color.Transparent,
-                        focusedContainerColor = AliflixSurfaceDefaults.color(),
-                        unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-                        focusedTextColor = AliflixContentPrimary,
-                        unfocusedTextColor = AliflixContentPrimary,
-                        cursorColor = AliflixAccentSecondary,
-                    ),
+                    colors = AliflixSurfaceDefaults.textFieldColors(),
                 )
 
                 Spacer(Modifier.height(10.dp))

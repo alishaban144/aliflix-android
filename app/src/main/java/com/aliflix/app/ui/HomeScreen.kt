@@ -704,7 +704,7 @@ private fun HeroBanner(
                     shape = AliflixCorners.Card,
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                     modifier = Modifier.heightIn(min = 50.dp),
-                    border = androidx.compose.foundation.BorderStroke(0.75.dp, Color.White.copy(alpha = 0.14f)),
+                    border = null,
                 ) {
                     Icon(
                         Icons.Rounded.Info,

@@ -1,5 +1,6 @@
 package com.aliflix.app.data
 
+import com.aliflix.app.mergeStableMobileDetailUpdate
 import com.aliflix.app.model.Media
 import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.RatingSourceState
@@ -47,6 +48,24 @@ class RottenTomatoesDetailPipelineTest {
         assertTrue(RatingSourceState.LOADING in onlineStates)
         assertTrue(RatingSourceState.VERIFIED in onlineStates)
         assertTrue(calls.get() >= 3)
+    }
+
+    @Test fun `concurrent loading snapshot cannot clobber already verified rotten tomatoes rating`() {
+        val verified = item.copy(
+            rottenTomatoesRating = 63,
+            rottenTomatoesState = RatingSourceState.VERIFIED,
+            imdbRating = 7.4,
+            imdbRatingState = RatingSourceState.VERIFIED,
+        )
+        val staleLoading = item.copy(
+            rottenTomatoesRating = null,
+            rottenTomatoesState = RatingSourceState.LOADING,
+            imdbRating = 7.4,
+            imdbRatingState = RatingSourceState.VERIFIED,
+        )
+        val merged = verified.mergeStableMobileDetailUpdate(staleLoading)
+        assertEquals(63, merged.rottenTomatoesRating)
+        assertEquals(RatingSourceState.VERIFIED, merged.rottenTomatoesState)
     }
 
     private fun catalogClient(calls: AtomicInteger, response: () -> String): CatalogClient {

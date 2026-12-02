@@ -34,8 +34,8 @@ val AliflixContentSecondary = Color(0xFFB8BAC7)
 val AliflixContentTertiary = Color(0xFF858A99)
 val AliflixContentInverse = Color(0xFF111019)
 
-val AliflixBorderSubtle = Color(0xFF2A303C)
-val AliflixBorderStrong = Color(0xFF454D5D)
+val AliflixBorderSubtle = Color.White.copy(alpha = 0.08f)
+val AliflixBorderStrong = Color(0xFF3E4554)
 val AliflixAccentPrimary = Color(0xFF6E59D9)
 val AliflixAccentPrimaryContainer = Color(0xFF251D45)
 val AliflixAccentSecondary = Color(0xFFC5B9FF)
@@ -110,7 +110,7 @@ private val AliflixMobileColors = darkColorScheme(
     onError = Color(0xFF250007),
     errorContainer = Color(0xFF442229),
     onErrorContainer = Color(0xFFEBC6CA),
-    outline = AliflixBorderStrong,
+    outline = Color.White.copy(alpha = 0.10f),
     outlineVariant = AliflixBorderSubtle,
     scrim = Color.Black,
 )

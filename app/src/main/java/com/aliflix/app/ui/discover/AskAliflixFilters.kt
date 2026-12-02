@@ -45,7 +45,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -252,14 +251,7 @@ fun AskAliflixFilters(
                         enabled = spec.productionCompanies.size < 8,
                         singleLine = true,
                         shape = AliflixCorners.Card,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AliflixSurfaceDefaults.Focus,
-                            unfocusedBorderColor = Color.Transparent,
-                            focusedContainerColor = AliflixSurfaceDefaults.color(),
-                            unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-                            focusedTextColor = AliflixContentPrimary,
-                            unfocusedTextColor = AliflixContentPrimary,
-                        ),
+                        colors = AliflixSurfaceDefaults.textFieldColors(),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     companySuggestionsError?.let { message ->
@@ -575,14 +567,7 @@ private fun NumericRangeFields(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 shape = AliflixCorners.Small,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = AliflixSurfaceDefaults.Focus,
-                    unfocusedBorderColor = Color.Transparent,
-                    focusedContainerColor = AliflixSurfaceDefaults.color(),
-                    unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-                    focusedTextColor = AliflixContentPrimary,
-                    unfocusedTextColor = AliflixContentPrimary,
-                ),
+                colors = AliflixSurfaceDefaults.textFieldColors(),
                 modifier = Modifier.weight(1f),
             )
         }

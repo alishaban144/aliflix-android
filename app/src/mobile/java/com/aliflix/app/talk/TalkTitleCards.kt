@@ -91,7 +91,7 @@ internal fun talkPosterPath(value:String?):String? {
     Column(modifier.graphicsLayer{scaleX=depth;scaleY=depth}.onGloballyPositioned{onBounds(title.key,it.findRootCoordinates().localBoundingBoxOf(it,clipBounds=false))}
         .clickable(enabled=enabled,role=Role.Button,onClick={onOpen(title)}).semantics(mergeDescendants=true){}.testTag("talk-title-${title.key}"),verticalArrangement=Arrangement.spacedBy(6.dp)) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f/3f).clip(RoundedCornerShape(16.dp))
-            .border(if(focused)1.5.dp else .75.dp,if(focused)AliflixAccentSecondary else Color.White.copy(alpha=.14f),RoundedCornerShape(16.dp))) {
+            .then(if(focused) Modifier.border(1.dp,com.aliflix.app.ui.common.AliflixBorder.Focus,RoundedCornerShape(16.dp)) else Modifier)) {
             TalkPoster(title,Modifier.fillMaxSize())
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha=.24f),Color.Transparent,Color.Black.copy(alpha=.22f)))))
             if(title.year.isNotBlank())Text(title.year,color=Color.White,fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.SemiBold,

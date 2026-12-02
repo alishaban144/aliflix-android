@@ -18,4 +18,15 @@ The APK is written to `app/build/outputs/apk/mobile/debug/app-mobile-debug.apk`.
 
 For development, start with the [code map](docs/ARCHITECTURE.md), then use the [development guide](docs/DEVELOPMENT.md) or the [release guide](docs/RELEASING.md). The [documentation index](docs/README.md) points to feature references and historical validation.
 
+## Ratings & Metadata Resolution
+
+- **Rotten Tomatoes** (`RottenTomatoesClient`, `RottenTomatoesSearchIndex`): Resolves canonical titles via Rotten Tomatoes' `content_rt` Algolia index (using bundled search-only credentials immediately, refreshing from `/search` only on HTTP 401/403) with year-window (`±2` years), `aka`/`originalTitle`, hyphen/compound normalization, and cast/crew disambiguation, then verifies the single canonical RT page without `Cache-Control: no-cache`. If `www.rottentomatoes.com` blocks, throttles, or times out on mobile, an authoritative verified Algolia `criticsScore` keeps Tomatometer ratings available instead of showing `N/A`.
+- **Honest unrated vs. unavailable states**: JSON-LD `AudienceScore` / Popcornmeter blocks are never promoted to Tomatometer scores; titles with `0..4` critic reviews and no Tomatometer score report `NOT_RATED` (`—`) rather than `UNAVAILABLE` (`N/A`), and `0%` Tomatometer scores persist intact across JSON/cache round-trips (`rotten-tomatoes-ratings-v5.json`).
+- **IMDb & OMDb**: OMDb currently omits Rotten Tomatoes ratings upstream and supplies awards/metadata; IMDb GraphQL/page resolution and RT run concurrently behind a serialized detail-update lock so late responses cannot clobber verified ratings.
+
+## Visual Surfaces & Borders
+
+- **Tonal layering over decorative borders** (`AliflixSurfaces`, `AliflixTheme`): Cards, chips, pills, poster frames, segmented controls, floating chrome, and player/Talk sheets separate through dark tonal depth and subtle top `ambientHighlight` rather than per-component outlines.
+- **Single neutral hairline family** (`AliflixBorder`): Functional strokes (active text-input focus, keyboard/voice focus rings, unchecked choice marks, and video/subtitle preview frames) all share one translucent monochrome white scale (`0.5.dp`) with transparent idle borders so controls never clash with multicolored outlines.
+
 Use playback sources you have permission to access. Source availability and playback capabilities vary by provider.

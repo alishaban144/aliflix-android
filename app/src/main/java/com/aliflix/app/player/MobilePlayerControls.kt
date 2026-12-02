@@ -7,10 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -85,8 +83,7 @@ internal fun MobilePlayerTopBar(
             }
         }
         val actions: @Composable () -> Unit = {
-            Row(Modifier.clip(RoundedCornerShape(24.dp)).background(Color(0xD912141B))
-                .border(.5.dp, Color.White.copy(alpha = .10f), RoundedCornerShape(24.dp)), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.clip(RoundedCornerShape(24.dp)).background(Color(0xD912141B)), verticalAlignment = Alignment.CenterVertically) {
                 if (isTv) CompactTopButton(Icons.AutoMirrored.Rounded.ViewList, "Episodes", onEpisodes)
                 CompactTopButton(Icons.Rounded.Subtitles, "Audio & Subtitles", onSubtitles)
                 onQuality?.let { CompactTopButton(Icons.Rounded.HighQuality, "Quality", it) }

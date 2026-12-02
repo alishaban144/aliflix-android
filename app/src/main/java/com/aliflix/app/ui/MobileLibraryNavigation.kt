@@ -32,7 +32,7 @@ internal fun MobileLibraryTabs(tabs: List<Pair<String, Int>>, selected: Int, onS
     ) {
         tabs.forEachIndexed { index, (label, count) ->
             val active = selected == index
-            Column(Modifier.weight(1f).heightIn(min = 52.dp).clip(AliflixCorners.Small).aliflixSelection(active)
+            Column(Modifier.weight(1f).heightIn(min = 52.dp).aliflixSelection(active, AliflixCorners.Small)
                 .selectable(active, role = Role.Tab, onClick = { onSelect(index) })
                 .testTag("library-tab-$index").padding(vertical = 7.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {

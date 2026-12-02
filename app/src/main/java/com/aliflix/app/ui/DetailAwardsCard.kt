@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.aliflix.app.ui.common.AliflixBorder
 import com.aliflix.app.ui.common.AliflixCorners
 import com.aliflix.app.ui.common.AliflixSpacing
 import com.aliflix.app.ui.common.AliflixSurface
@@ -91,10 +92,12 @@ internal fun DetailAwardsCard(awards: String, modifier: Modifier = Modifier, foc
         modifier = modifier.fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
             .focusable(enabled = focusable)
-            .border(
-                if (focused) 2.dp else 1.dp,
-                accent.copy(alpha = if (focused) 1f else 0.18f),
-                AliflixCorners.Card,
+            .then(
+                if (focused) {
+                    Modifier.border(1.dp, AliflixBorder.Focus, AliflixCorners.Card)
+                } else {
+                    Modifier
+                },
             ),
     ) {
         Column(

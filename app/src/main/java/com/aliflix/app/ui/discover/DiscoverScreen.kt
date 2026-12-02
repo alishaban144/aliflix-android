@@ -21,7 +21,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.aliflix.app.ui.common.MobileTopSafeArea
@@ -72,7 +71,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -243,12 +241,12 @@ internal fun DiscoverScreen(
                             filterDraft = filterDraft.forCatalogueKind(kind).copy(
                                 requiredStatus = filterDraft.requiredStatus.takeIf { type == "Series" },
                             )
-                        }, label = { Text(label) })
+                        }, label = { Text(label) }, border = null, colors = AliflixSurfaceDefaults.filterChipColors())
                     }
                 }
                 if(filterTypeDraft=="Series")Row(Modifier.padding(horizontal=20.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     listOf("Any status" to null,"Running" to "Returning Series","Ended" to "Ended").forEach { (label,status) ->
-                        FilterChip(selected=filterDraft.requiredStatus==status,onClick={filterDraft=filterDraft.copy(requiredStatus=status)},label={Text(label)})
+                        FilterChip(selected=filterDraft.requiredStatus==status,onClick={filterDraft=filterDraft.copy(requiredStatus=status)},label={Text(label)},border=null,colors=AliflixSurfaceDefaults.filterChipColors())
                     }
                 }
                 })
@@ -474,15 +472,7 @@ internal fun DiscoverScreen(
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(
                                     color = AliflixContentPrimary,
                                 ),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = AliflixSurfaceDefaults.color(),
-                                    unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-                                    focusedBorderColor = AliflixSurfaceDefaults.Focus,
-                                    unfocusedBorderColor = AliflixSurfaceDefaults.borderColor(),
-                                    cursorColor = AliflixAccentSecondary,
-                                    focusedTextColor = AliflixContentPrimary,
-                                    unfocusedTextColor = AliflixContentPrimary,
-                                ),
+                                colors = AliflixSurfaceDefaults.textFieldColors(),
                                 shape = AliflixCorners.Card,
                                 modifier = Modifier
                                     .weight(1f)

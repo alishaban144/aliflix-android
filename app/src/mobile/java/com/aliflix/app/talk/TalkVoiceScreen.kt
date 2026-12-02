@@ -8,7 +8,6 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -192,7 +191,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                         Column(Modifier.fillMaxWidth(),horizontalAlignment=if(line.role=="user")Alignment.End else Alignment.Start) {
                             if(line.text.isNotBlank())Surface(color=if(line.role=="user")AliflixAccentSecondary.copy(alpha=.14f) else Color.Transparent,
                                 shape=RoundedCornerShape(22.dp,22.dp,if(line.role=="user")6.dp else 22.dp,if(line.role=="user")22.dp else 6.dp),
-                                border=if(line.role=="user")BorderStroke(1.dp,AliflixAccentSecondary.copy(alpha=.24f)) else null,
+                                border=null,
                                 modifier=Modifier.widthIn(max=520.dp)) {
                                 SelectionContainer { Text(remember(line.text,line.role){if(line.role=="assistant")talkFormattedAnswer(line.text)else androidx.compose.ui.text.AnnotatedString(line.text)},Modifier.padding(horizontal=if(line.role=="user")16.dp else 2.dp,vertical=12.dp),color=AliflixContentPrimary,fontSize=16.sp,lineHeight=25.sp) }
                             }
@@ -202,11 +201,11 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                             if(index==state.lines.lastIndex&&line.role=="assistant"&&line.titles.isNotEmpty()&&!state.sending) {
                                 LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.padding(top=6.dp)) {
                                     if(line.titles.any{it.type==com.aliflix.app.model.MediaType.TV}) {
-                                        item { SuggestionChip(onClick={session.sendText("Only ended series. Keep the other constraints from this search.")},label={Text("Ended")}) }
-                                        item { SuggestionChip(onClick={session.sendText("Only running series. Keep the other constraints from this search.")},label={Text("Running")}) }
+                                        item { SuggestionChip(onClick={session.sendText("Only ended series. Keep the other constraints from this search.")},label={Text("Ended")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                        item { SuggestionChip(onClick={session.sendText("Only running series. Keep the other constraints from this search.")},label={Text("Running")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                     }
-                                    item { SuggestionChip(onClick={session.sendText("More different titles with the same constraints. Exclude the ones already shown.")},label={Text("More like these")}) }
-                                    item { SuggestionChip(onClick={session.sendText("Only recent titles from the last 3 years. Keep the other constraints.")},label={Text("Recent only")}) }
+                                    item { SuggestionChip(onClick={session.sendText("More different titles with the same constraints. Exclude the ones already shown.")},label={Text("More like these")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                    item { SuggestionChip(onClick={session.sendText("Only recent titles from the last 3 years. Keep the other constraints.")},label={Text("Recent only")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                 }
                             }
 
@@ -231,7 +230,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     Surface(
                         color=AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated),
                         shape=RoundedCornerShape(16.dp),
-                        border=BorderStroke(1.dp,AliflixAccentSecondary.copy(alpha=.35f)),
+                        border=null,
                         modifier=Modifier.fillMaxWidth().padding(bottom=6.dp).testTag("talk-chat-recovery"),
                     ) {
                         Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
@@ -257,7 +256,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     OutlinedTextField(value=draft,onValueChange={draft=if(it.text.length<=1600)it else it.copy(text=it.text.take(1600))},modifier=Modifier.weight(1f).focusRequester(composerFocus).testTag("talk-composer").playerMeasured("player-full-input"),
                         placeholder={Text("Message Aliflix",fontSize=14.sp)},singleLine=compactComposer,maxLines=if(compactComposer)1 else 5,shape=RoundedCornerShape(24.dp),
                         keyboardOptions=KeyboardOptions(imeAction=ImeAction.Send),keyboardActions=KeyboardActions(onSend={send()}),
-                        colors=OutlinedTextFieldDefaults.colors(focusedBorderColor=AliflixAccentSecondary,unfocusedBorderColor=AliflixContentTertiary.copy(alpha=.3f),focusedTextColor=AliflixContentPrimary,unfocusedTextColor=AliflixContentPrimary))
+                        colors=AliflixSurfaceDefaults.textFieldColors())
                     val stop=talkShowsResponseProgress(state.sending,state.answerComplete)&&draft.text.isBlank()
                     IconButton(onClick={if(stop)session.stopAnswer()else send()},enabled=stop||draft.text.isNotBlank(),modifier=Modifier.size(48.dp).clip(CircleShape).background(AliflixAccentSecondary.copy(alpha=if(!stop&&draft.text.isBlank()).12f else .85f)).testTag("talk-send").playerMeasured("player-full-send")) {
                         Icon(if(stop)Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,if(stop)"Stop response" else "Send message",tint=if(!stop&&draft.text.isBlank())AliflixContentTertiary else AliflixBackgroundBase)

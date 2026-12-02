@@ -44,7 +44,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -762,16 +761,7 @@ private fun AccountTextField(
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         shape = AliflixCorners.Card,
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = AliflixSurfaceDefaults.Focus,
-            focusedContainerColor = AliflixSurfaceDefaults.color(),
-            unfocusedContainerColor = AliflixSurfaceDefaults.color(),
-            unfocusedBorderColor = Color.Transparent,
-            focusedTextColor = AliflixContentPrimary,
-            unfocusedTextColor = AliflixContentPrimary,
-            focusedLabelColor = AliflixAccentSecondary,
-            cursorColor = AliflixAccentSecondary,
-        ),
+        colors = AliflixSurfaceDefaults.textFieldColors(),
     )
 }
 

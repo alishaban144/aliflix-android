@@ -1,6 +1,5 @@
 package com.aliflix.app.ui.discover
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aliflix.app.recommendation.RecommendationSort
+import com.aliflix.app.ui.common.AliflixSurfaceDefaults
 import com.aliflix.app.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -27,8 +27,8 @@ import kotlinx.coroutines.launch
 @Composable internal fun DiscoverSortControl(value:RecommendationSort,onChange:(RecommendationSort)->Unit) {
  var open by remember{mutableStateOf(false)}
  OutlinedButton(onClick={open=true},shape=RoundedCornerShape(16.dp),
-  border=BorderStroke(1.dp,AliflixContentTertiary.copy(alpha=.18f)),
-  colors=ButtonDefaults.outlinedButtonColors(contentColor=AliflixContentSecondary),
+  border=null,
+  colors=ButtonDefaults.outlinedButtonColors(containerColor=AliflixSurfaceDefaults.color(),contentColor=AliflixContentSecondary),
   contentPadding=PaddingValues(horizontal=14.dp),modifier=Modifier.heightIn(min=48.dp)) {
   Icon(Icons.Rounded.Sort,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp))
   Text("Sort",fontSize=13.sp,fontWeight=FontWeight.Medium)

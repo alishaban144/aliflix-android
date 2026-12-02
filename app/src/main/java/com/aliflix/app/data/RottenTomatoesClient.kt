@@ -12,10 +12,10 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.runInterruptible
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -25,6 +25,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlin.system.measureTimeMillis
 
 data class RtHttpResponse(
@@ -74,37 +75,41 @@ fun interface RottenTomatoesTransport {
 
 internal class AndroidRottenTomatoesTransport : RottenTomatoesTransport {
     override suspend fun fetch(url: String): RtHttpResponse = runInterruptible(Dispatchers.IO) {
-        var connection: HttpURLConnection? = null
         var response: RtHttpResponse? = null
         val elapsed = measureTimeMillis {
-            connection = URI(url).toURL().openConnection() as HttpURLConnection
-            connection!!.connectTimeout = 1_500
-            connection!!.readTimeout = 2_000
-            connection!!.instanceFollowRedirects = true
-            connection!!.requestMethod = "GET"
-            connection!!.setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-            connection!!.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            connection!!.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            connection!!.setRequestProperty("Cache-Control", "no-cache")
+            val conn = URI(url).toURL().openConnection() as HttpURLConnection
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            conn.instanceFollowRedirects = true
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", BROWSER_USER_AGENT)
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            conn.setRequestProperty("Sec-Fetch-Dest", "document")
+            conn.setRequestProperty("Sec-Fetch-Mode", "navigate")
+            conn.setRequestProperty("Sec-Fetch-Site", "none")
+            conn.setRequestProperty("Upgrade-Insecure-Requests", "1")
             try {
-                val code = connection!!.responseCode
-                val stream = if (code in 200..399) connection!!.inputStream else connection!!.errorStream
+                val code = conn.responseCode
+                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
                 // A byte order mark ahead of the document stops the HTML parser from recognising the
                 // page at all, which would silently cost every title its rating.
                 val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
                     .orEmpty()
                     .removePrefix(RottenTomatoesClient.BYTE_ORDER_MARK)
-                response = RtHttpResponse(url, connection!!.url.toString(), code, connection!!.contentType, body, 0)
+                response = RtHttpResponse(url, conn.url.toString(), code, conn.contentType, body, 0)
             } finally {
-                connection!!.disconnect()
+                conn.disconnect()
             }
         }
-        response!!.copy(elapsedMs = elapsed)
+        requireNotNull(response).copy(elapsedMs = elapsed)
     }
 
     private companion object {
+        const val CONNECT_TIMEOUT_MS = 3_500
+        const val READ_TIMEOUT_MS = 4_500
         const val BROWSER_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 16; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 15; Pixel 7a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
     }
 }
 
@@ -182,47 +187,161 @@ class RottenTomatoesClient internal constructor(
     }
 
     private suspend fun loadWithinDeadline(item: Media, started: Long): RottenTomatoesFetchResult {
-        val directPaths = directPathsFor(item)
-        val direct = raceDirect(directPaths, item, started)
-        if (direct is RottenTomatoesFetchResult.Verified || direct == RottenTomatoesFetchResult.ConfirmedNotRated) return direct
-        if (direct is RottenTomatoesFetchResult.Unavailable && direct.reason in HARD_BLOCKED_REASONS) return direct
+        val triedPaths = LinkedHashSet<String>()
+        val rawIndexHits = searchIndex.resolve(item)
+        val rankedHits = rankSearchHits(rawIndexHits, item)
 
-        // Guessed slugs miss titles whose vanity cannot be derived from the title, so fall back to the
-        // index the website itself searches. The discovered path is still fetched and verified below,
-        // and the entry's own title and year travel with it so a differently named record still matches.
-        val indexHits = searchIndex.resolve(item)
-            .filter { it.path !in directPaths }
-            .filter { hit -> item.year.take(4).toIntOrNull()?.let { year -> hit.year == null || hit.year == year } ?: true }
-        indexHits.take(SEARCH_INDEX_CANDIDATE_LIMIT)
-            .map { it.path }
-            .takeIf { it.isNotEmpty() }
-            ?.let { candidates ->
-                val fromIndex = raceDirect(
-                    paths = candidates,
-                    item = item,
-                    started = started,
-                    // The catalogue returned this record as the answer to this exact title, so the
-                    // requested name is an accepted name for the page. Identity still rests on the
-                    // year: the candidates above are already filtered to the requested year and the
-                    // page must state that same year itself.
-                    aliasesByPath = indexHits.associate { hit ->
-                        hit.path to listOfNotNull(hit.title.takeIf(String::isNotBlank)) + item.title
-                    },
+        // 1. Canonical Algolia-first lookup (fast JSON on Algolia CDN, immune to www.rottentomatoes.com
+        //    bot blocks/origin timeouts, and resolves vanity slugs + year offsets in a single page fetch).
+        if (rankedHits.isNotEmpty()) {
+            val top = rankedHits.first()
+            val topAuthoritative = isAuthoritativeAlgoliaHit(top, rankedHits, item)
+            val topAliases = aliasesForHit(top, item)
+            val topAcceptedYears = acceptedYearsForHit(top, item)
+            triedPaths += top.hit.path
+
+            val topPageResult = if (topAuthoritative && top.hit.criticsScore != null) {
+                withTimeoutOrNull(PAGE_VERIFICATION_TIMEOUT_MS) {
+                    evaluatePage(
+                        fetchOrUnavailable("$ROTTEN_TOMATOES_URL${top.hit.path}"),
+                        item,
+                        started,
+                        topAliases,
+                        topAcceptedYears,
+                    )
+                } ?: RottenTomatoesFetchResult.Unavailable(
+                    FailureReason.TIMEOUT,
+                    finalUrl = "$ROTTEN_TOMATOES_URL${top.hit.path}",
                 )
-                if (fromIndex is RottenTomatoesFetchResult.Verified ||
-                    fromIndex == RottenTomatoesFetchResult.ConfirmedNotRated
-                ) return fromIndex
-                if (fromIndex is RottenTomatoesFetchResult.Unavailable &&
-                    fromIndex.reason in HARD_BLOCKED_REASONS
-                ) return fromIndex
+            } else {
+                evaluatePage(
+                    fetchOrUnavailable("$ROTTEN_TOMATOES_URL${top.hit.path}"),
+                    item,
+                    started,
+                    topAliases,
+                    topAcceptedYears,
+                )
             }
 
+            if (topPageResult is RottenTomatoesFetchResult.Verified ||
+                topPageResult == RottenTomatoesFetchResult.ConfirmedNotRated
+            ) {
+                return topPageResult
+            }
+
+            // If www.rottentomatoes.com blocked, timed out, errored, or shifted layout on the
+            // exact authoritative canonical hit, fall back to Rotten Tomatoes' own Algolia
+            // criticsScore rather than showing N/A.
+            if (topAuthoritative && top.hit.criticsScore != null &&
+                topPageResult is RottenTomatoesFetchResult.Unavailable &&
+                topPageResult.reason != FailureReason.IDENTITY_MISMATCH
+            ) {
+                return verifiedFromIndex(top.hit, item, started)
+            }
+
+            val remainingHits = rankedHits.drop(1)
+                .filter { it.hit.path !in triedPaths }
+                .take(SEARCH_INDEX_CANDIDATE_LIMIT - 1)
+            if (remainingHits.isNotEmpty() &&
+                !(topPageResult is RottenTomatoesFetchResult.Unavailable && topPageResult.reason in HARD_BLOCKED_REASONS)
+            ) {
+                remainingHits.forEach { triedPaths += it.hit.path }
+                val fromRemaining = raceDirect(
+                    paths = remainingHits.map { it.hit.path },
+                    item = item,
+                    started = started,
+                    aliasesByPath = remainingHits.associate { it.hit.path to aliasesForHit(it, item) },
+                    acceptedYearsByPath = remainingHits.associate { it.hit.path to acceptedYearsForHit(it, item) },
+                )
+                if (fromRemaining is RottenTomatoesFetchResult.Verified ||
+                    fromRemaining == RottenTomatoesFetchResult.ConfirmedNotRated
+                ) {
+                    return fromRemaining
+                }
+            }
+
+            // Last check across authoritative ranked hits if RT HTML was hard-blocked or timed out.
+            rankedHits.firstOrNull { candidate ->
+                candidate.hit.criticsScore != null && isAuthoritativeAlgoliaHit(candidate, rankedHits, item)
+            }?.let { fallbackHit ->
+                if (topPageResult is RottenTomatoesFetchResult.Unavailable &&
+                    topPageResult.reason in setOf(
+                        FailureReason.HTTP_403,
+                        FailureReason.HTTP_429,
+                        FailureReason.BLOCKED_PAGE,
+                        FailureReason.TIMEOUT,
+                        FailureReason.NETWORK,
+                    )
+                ) {
+                    return verifiedFromIndex(fallbackHit.hit, item, started)
+                }
+            }
+
+            if (topPageResult is RottenTomatoesFetchResult.Unavailable &&
+                topPageResult.reason in HARD_BLOCKED_REASONS
+            ) {
+                return topPageResult
+            }
+        }
+
+        // 2. Direct guessed slugs (covers unit tests with disabled search index, brand-new titles
+        //    not yet indexed in Algolia, or Algolia network outages).
+        val directPaths = directPathsFor(item).filterNot { it in triedPaths }
+        if (directPaths.isNotEmpty()) {
+            val directOutcomes = ConcurrentHashMap<String, FetchOutcome>()
+            val direct = raceDirect(directPaths, item, started, capturedOutcomes = directOutcomes)
+            if (direct is RottenTomatoesFetchResult.Verified || direct == RottenTomatoesFetchResult.ConfirmedNotRated) {
+                return direct
+            }
+            if (direct is RottenTomatoesFetchResult.Unavailable && direct.reason in HARD_BLOCKED_REASONS) {
+                return direct
+            }
+
+            // If the canonical bare slug returned HTTP 200 with an exact title match and all
+            // year-suffixed direct slugs were 404 (meaning RT has no disambiguated remake page for
+            // expectedYear), accept a 1-2 year festival/theatrical release offset cleanly.
+            val expectedYear = item.year.take(4).toIntOrNull()
+            val barePath = directPaths.firstOrNull()
+            if (expectedYear != null &&
+                barePath != null &&
+                direct is RottenTomatoesFetchResult.Unavailable &&
+                direct.reason == FailureReason.IDENTITY_MISMATCH
+            ) {
+                val bareResponse = (directOutcomes[barePath] as? FetchOutcome.Success)?.response
+                val suffixedPaths = directPaths.drop(1)
+                val allSuffixedMissing = suffixedPaths.isNotEmpty() && suffixedPaths.all { path ->
+                    val resp = (directOutcomes[path] as? FetchOutcome.Success)?.response
+                    resp != null && resp.statusCode == 404
+                }
+                if (bareResponse != null && bareResponse.statusCode in 200..299 && allSuffixedMissing) {
+                    val nearbyYears = ((expectedYear - NEARBY_YEAR_TOLERANCE)..(expectedYear + NEARBY_YEAR_TOLERANCE)).toSet()
+                    if (isExactTitleMatch(bareResponse.body, item)) {
+                        val relaxed = evaluatePage(
+                            FetchOutcome.Success(bareResponse),
+                            item,
+                            started,
+                            acceptedYears = nearbyYears,
+                        )
+                        if (relaxed is RottenTomatoesFetchResult.Verified ||
+                            relaxed == RottenTomatoesFetchResult.ConfirmedNotRated
+                        ) {
+                            return relaxed
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Guarded HTML search fallback (only fetches candidates whose slug/context actually
+        //    resembles the requested title, never unrelated homepage promotional links).
         val query = URLEncoder.encode(item.title, StandardCharsets.UTF_8.toString())
         val searchResponse = fetchOrUnavailable("$ROTTEN_TOMATOES_URL/search?search=$query")
         if (searchResponse is FetchOutcome.Failure) return searchResponse.result.copyReason(FailureReason.SEARCH_FAILED)
         val response = (searchResponse as FetchOutcome.Success).response
         if (isBlockedPage(response.body)) return unavailable(response, FailureReason.BLOCKED_PAGE, item, started)
         val candidatePaths = parseCandidatePaths(response.body, item)
+            .filterNot { it in triedPaths }
+            .filter { path -> pathMatchesTitleForFallback(path, item) }
         val bestPath = candidatePaths.firstOrNull()
             ?: return unavailable(response, FailureReason.SEARCH_FAILED, item, started)
         val searchCandidatesToTry = candidatePaths.take(2)
@@ -231,6 +350,173 @@ class RottenTomatoesClient internal constructor(
             return searchDirect
         }
         return evaluatePage(fetchOrUnavailable("$ROTTEN_TOMATOES_URL$bestPath"), item, started)
+    }
+
+    private fun verifiedFromIndex(
+        hit: RottenTomatoesSearchHit,
+        item: Media,
+        started: Long,
+    ): RottenTomatoesFetchResult.Verified {
+        val canonicalUrl = "$ROTTEN_TOMATOES_URL${hit.path}"
+        val elapsed = System.currentTimeMillis() - started
+        val rating = requireNotNull(hit.criticsScore)
+        diagnosticSink(
+            RtFetchDiagnostic(
+                requestedUrl = canonicalUrl,
+                statusCode = 200,
+                finalUrl = canonicalUrl,
+                networkMs = elapsed,
+                responseBytes = 0,
+                contentType = "application/json; source=algolia-fallback",
+                pageTitle = hit.title.takeIf(String::isNotBlank),
+                canonicalUrl = canonicalUrl,
+                firstTomatometerMatch = "$rating% (index)",
+                identityVerified = true,
+                ratingParsed = rating,
+                finalState = RatingSourceState.VERIFIED,
+                totalMs = elapsed,
+                failureReason = null,
+            ),
+        )
+        return RottenTomatoesFetchResult.Verified(rating, canonicalUrl, elapsed)
+    }
+
+    internal data class RankedSearchHit(
+        val hit: RottenTomatoesSearchHit,
+        val titleScore: Int,
+        val yearDiff: Int?,
+        val peopleOverlap: Int,
+    )
+
+    internal fun rankSearchHits(
+        hits: List<RottenTomatoesSearchHit>,
+        item: Media,
+    ): List<RankedSearchHit> {
+        if (hits.isEmpty()) return emptyList()
+        val expectedYear = item.year.take(4).toIntOrNull()
+        val wantedNames = wantedNamesFor(item)
+        val itemPeople = (item.cast + item.creators.map { it.name })
+            .map(::normalizeText)
+            .filter(String::isNotBlank)
+            .toSet()
+
+        val scored = hits.mapNotNull { hit ->
+            if (hit.type != item.type) return@mapNotNull null
+            val candidateNames = buildList {
+                if (hit.title.isNotBlank()) add(hit.title)
+                addAll(hit.aliases)
+            }
+            val titleScore = bestTitleMatchScore(wantedNames, candidateNames)
+            val slugYear = slugYear(hit.path)
+            val candidateYears = listOfNotNull(hit.year, slugYear)
+            val yearDiff = if (expectedYear == null) {
+                null
+            } else {
+                candidateYears.minOfOrNull { abs(it - expectedYear) }
+            }
+            val peopleOverlap = if (itemPeople.isEmpty() || hit.castCrew.isEmpty()) {
+                0
+            } else {
+                hit.castCrew.map(::normalizeText).count { it in itemPeople }
+            }
+
+            val accepted = when {
+                expectedYear == null -> titleScore >= 65 || peopleOverlap >= 2
+                // Exact year match: accept strong title matches AND translated-title index hits
+                // (e.g., Detective Conan -> Case Closed 1996); translated hits are still verified
+                // against the HTML page and never used for HTML-less Algolia fallback.
+                yearDiff == 0 -> true
+                // Off by 1-2 years (festival vs theatrical vs local premiere, e.g., On the Silver
+                // Globe 1989 vs 1987, Perfect Blue 1997 vs 1999, The Office UK 2001 vs 2002).
+                yearDiff != null && yearDiff in 1..NEARBY_YEAR_TOLERANCE ->
+                    titleScore >= 90 || (titleScore >= 65 && peopleOverlap >= 1)
+                // Larger theatrical delay (3-5 years) requires exact title + strong cast/crew match.
+                yearDiff != null && yearDiff in 3..5 ->
+                    titleScore >= 95 && peopleOverlap >= 2
+                // Undated index record: only accept if title is an exact/strong match (HTML page
+                // must still verify expectedYear).
+                yearDiff == null -> titleScore >= 90
+                else -> false
+            }
+            if (!accepted) return@mapNotNull null
+            RankedSearchHit(hit, titleScore, yearDiff, peopleOverlap)
+        }
+
+        val hasExactYearStrongTitle = scored.any { it.yearDiff == 0 && it.titleScore >= 90 }
+        return scored.filter { candidate ->
+            // When an exact-year strong-title match exists, drop off-year candidates so a remake
+            // or adjacent-year homonym can never overtake the exact film.
+            if (hasExactYearStrongTitle && candidate.yearDiff != null && candidate.yearDiff > 0) {
+                false
+            } else {
+                true
+            }
+        }.sortedWith(
+            compareBy<RankedSearchHit>(
+                {
+                    when {
+                        it.titleScore >= 95 -> 0
+                        it.titleScore >= 85 -> 1
+                        it.titleScore >= 65 -> 2
+                        else -> 3
+                    }
+                },
+                { it.yearDiff ?: 50 },
+                { -it.peopleOverlap },
+                { -it.titleScore },
+                { if (it.hit.criticsScore != null) 0 else 1 },
+                { -it.hit.popularity },
+            ),
+        )
+    }
+
+    private fun isAuthoritativeAlgoliaHit(
+        candidate: RankedSearchHit,
+        ranked: List<RankedSearchHit>,
+        item: Media,
+    ): Boolean {
+        if (candidate.hit.type != item.type) return false
+        if (candidate.titleScore < 85 && candidate.peopleOverlap == 0) return false
+        val expectedYear = item.year.take(4).toIntOrNull()
+        if (expectedYear == null) {
+            val peers = ranked.filter { it.titleScore >= 95 }
+            return candidate.titleScore >= 95 && peers.mapNotNull { it.hit.criticsScore }.distinct().size <= 1
+        }
+        return when {
+            candidate.yearDiff == 0 -> true
+            candidate.yearDiff != null && candidate.yearDiff in 1..NEARBY_YEAR_TOLERANCE -> {
+                val hasCloserPeer = ranked.any { other ->
+                    other.hit.path != candidate.hit.path &&
+                        other.titleScore >= 90 &&
+                        other.yearDiff != null &&
+                        other.yearDiff < candidate.yearDiff
+                }
+                !hasCloserPeer && (candidate.titleScore >= 95 || candidate.peopleOverlap >= 1)
+            }
+            candidate.yearDiff != null && candidate.yearDiff in 3..5 ->
+                candidate.titleScore >= 95 && candidate.peopleOverlap >= 2
+            else -> false
+        }
+    }
+
+    private fun aliasesForHit(candidate: RankedSearchHit, item: Media): List<String> = buildList {
+        if (candidate.hit.title.isNotBlank()) add(candidate.hit.title)
+        addAll(candidate.hit.aliases)
+        // Only treat the requested title as an alias for the page when this hit is an exact-year
+        // catalogue answer (e.g., Detective Conan -> Case Closed 1996) or already matches the title.
+        if (candidate.yearDiff == 0 || candidate.titleScore >= 65) {
+            add(item.title)
+            if (item.originalTitle.isNotBlank()) add(item.originalTitle)
+        }
+    }.distinct()
+
+    private fun acceptedYearsForHit(candidate: RankedSearchHit, item: Media): Set<Int> {
+        val expectedYear = item.year.take(4).toIntOrNull() ?: return emptySet()
+        return buildSet {
+            add(expectedYear)
+            candidate.hit.year?.let(::add)
+            slugYear(candidate.hit.path)?.let(::add)
+        }
     }
 
     private fun directPathsFor(item: Media): List<String> {
@@ -251,6 +537,31 @@ class RottenTomatoesClient internal constructor(
     private suspend fun resolveTvSeriesPath(series: Media): String? {
         canonicalTvPaths[series.key]?.let { return it }
         val resolved = withTimeoutOrNull(SERIES_PATH_TIMEOUT_MS) {
+            val rankedHits = rankSearchHits(searchIndex.resolve(series), series)
+                .take(SEARCH_INDEX_CANDIDATE_LIMIT)
+            val tried = LinkedHashSet<String>()
+
+            for (candidate in rankedHits) {
+                val path = candidate.hit.path
+                tried += path
+                when (val outcome = fetchOrUnavailable("$ROTTEN_TOMATOES_URL$path")) {
+                    is FetchOutcome.Failure -> if (outcome.result.reason in setOf(
+                            FailureReason.HTTP_403,
+                            FailureReason.HTTP_429,
+                            FailureReason.BLOCKED_PAGE,
+                        )
+                    ) return@withTimeoutOrNull null
+                    is FetchOutcome.Success -> {
+                        verifiedSeriesPath(
+                            outcome.response,
+                            series,
+                            aliasesForHit(candidate, series),
+                            acceptedYearsForHit(candidate, series),
+                        )?.let { return@withTimeoutOrNull it }
+                    }
+                }
+            }
+
             val slug = rottenTomatoesSlug(series.title)
             val year = series.year.take(4).takeIf { it.matches(Regex("\\d{4}")) }
             val yearInt = year?.toIntOrNull()
@@ -261,20 +572,9 @@ class RottenTomatoesClient internal constructor(
                     add("/tv/${slug}_${it - 1}")
                     add("/tv/${slug}_${it + 1}")
                 }
-            }.distinct()
+            }.distinct().filterNot { it in tried }
 
-            // Series whose vanity is not derivable from the title, such as Detective Conan which is
-            // filed as `case_closed_1996`, only resolve through the index the website searches. The
-            // entry's own title is carried along so the differently named page still verifies.
-            val indexHits = searchIndex.resolve(series)
-                .filter { it.path !in directPaths }
-                .filter { hit -> series.year.take(4).toIntOrNull()?.let { year -> hit.year == null || hit.year == year } ?: true }
-                .take(SEARCH_INDEX_CANDIDATE_LIMIT)
-            val indexPaths = indexHits.map { it.path }
-            val aliasesByPath = indexHits.associate { hit ->
-                hit.path to listOfNotNull(hit.title.takeIf(String::isNotBlank)) + series.title
-            }
-            for (path in directPaths + indexPaths) {
+            for (path in directPaths) {
                 when (val outcome = fetchOrUnavailable("$ROTTEN_TOMATOES_URL$path")) {
                     is FetchOutcome.Failure -> if (outcome.result.reason in setOf(
                             FailureReason.HTTP_403,
@@ -283,7 +583,7 @@ class RottenTomatoesClient internal constructor(
                         )
                     ) return@withTimeoutOrNull null
                     is FetchOutcome.Success -> {
-                        verifiedSeriesPath(outcome.response, series, aliasesByPath[path].orEmpty())?.let {
+                        verifiedSeriesPath(outcome.response, series)?.let {
                             return@withTimeoutOrNull it
                         }
                     }
@@ -298,6 +598,8 @@ class RottenTomatoesClient internal constructor(
             for (path in parseCandidatePaths(search.response.body, series)
                 .mapNotNull(::rootTvPath)
                 .distinct()
+                .filterNot { it in tried }
+                .filter { pathMatchesTitleForFallback(it, series) }
                 .take(2)
             ) {
                 val outcome = fetchOrUnavailable("$ROTTEN_TOMATOES_URL$path")
@@ -317,11 +619,12 @@ class RottenTomatoesClient internal constructor(
         response: RtHttpResponse,
         series: Media,
         aliases: List<String> = emptyList(),
+        acceptedYears: Set<Int> = emptySet(),
     ): String? {
         if (response.statusCode !in 200..299 || response.body.isBlank() || isBlockedPage(response.body)) {
             return null
         }
-        if (!isIdentityVerified(response.body, series, aliases)) return null
+        if (!isIdentityVerified(response.body, series, aliases, acceptedYears)) return null
         val document = Jsoup.parse(response.body, response.finalUrl)
         val canonical = document.selectFirst("link[rel=canonical]")
             ?.absUrl("href")
@@ -458,7 +761,8 @@ class RottenTomatoesClient internal constructor(
             val episodeMatches = episode.title.equals("Episode ${episode.number}", ignoreCase = true) ||
                 titleIdentityScore(
                     normalizedEpisodeRatingTitle(episode.title),
-                    normalizedEpisodeRatingTitle(returnedTitle)) >= 55
+                    normalizedEpisodeRatingTitle(returnedTitle),
+                ) >= 55
             // Current RT episode JSON-LD can omit episodeNumber and the part
             // suffix. The exact canonical S/E path plus primary series/season
             // identity still distinguishes adjacent parts without guessing.
@@ -487,22 +791,26 @@ class RottenTomatoesClient internal constructor(
         reviewScoreBlocks(document).forEach { json ->
             sequenceOf("criticsScore", "criticsAll", "criticsTop").forEach { key ->
                 val critics = json.optJSONObject(key) ?: return@forEach
-                val score = critics.optIntValue("score")
+                val score = critics.optScorePercent("score") ?: critics.optScorePercent("scorePercent")
                 val ratingCount = critics.optIntValue("ratingCount")
                 val reviewCount = critics.optIntValue("reviewCount")
-                if (score == null && (ratingCount == 0 || reviewCount == 0)) return true
+                // Rotten Tomatoes requires at least 5 critic reviews before publishing a Tomatometer
+                // score, so a structured critics block with no score and 0..4 reviews is genuinely
+                // unrated rather than a parser failure.
+                if (score == null && ((ratingCount != null && ratingCount in 0..4) || (reviewCount != null && reviewCount in 0..4))) {
+                    return true
+                }
             }
         }
-        return Regex("Tomatometer\\s+0\\s+Reviews?", RegexOption.IGNORE_CASE)
+        return Regex("Tomatometer\\s+[0-4]\\s+Reviews?", RegexOption.IGNORE_CASE)
             .containsMatchIn(document.text())
     }
 
     /**
      * Every embedded reviews payload on the page.
      *
-     * The critic score is published in a JSON island the site marks up as a plain script, so both
-     * script types have to be read. Scanning only the JSON-typed script missed the block entirely
-     * and reported pages that genuinely carry no critic score as a parser failure.
+     * The critic score is published in a JSON island the site marks up as either `application/json`
+     * or `text/javascript`, so both script types have to be read.
      */
     private fun reviewScoreBlocks(document: Document): List<JSONObject> =
         sequenceOf(
@@ -515,15 +823,33 @@ class RottenTomatoesClient internal constructor(
     private fun JSONObject.optIntValue(key: String): Int? =
         opt(key)?.let { (it as? Number)?.toInt() ?: it.toString().trim().toIntOrNull() }
 
+    private fun JSONObject.optScorePercent(key: String): Int? =
+        opt(key)?.let { value ->
+            when (value) {
+                is Number -> value.toInt()
+                else -> value.toString().trim().removeSuffix("%").trim().toIntOrNull()
+            }
+        }?.takeIf { it in 0..100 }
+
     private suspend fun raceDirect(
         paths: List<String>,
         item: Media,
         started: Long,
         aliasesByPath: Map<String, List<String>> = emptyMap(),
+        acceptedYearsByPath: Map<String, Set<Int>> = emptyMap(),
+        capturedOutcomes: MutableMap<String, FetchOutcome>? = null,
     ): RottenTomatoesFetchResult = coroutineScope {
         val jobs = paths.map { path ->
             async {
-                evaluatePage(fetchOrUnavailable("$ROTTEN_TOMATOES_URL$path"), item, started, aliasesByPath[path].orEmpty())
+                val outcome = fetchOrUnavailable("$ROTTEN_TOMATOES_URL$path")
+                capturedOutcomes?.put(path, outcome)
+                evaluatePage(
+                    outcome,
+                    item,
+                    started,
+                    aliasesByPath[path].orEmpty(),
+                    acceptedYearsByPath[path].orEmpty(),
+                )
             }
         }
         val remaining = jobs.toMutableList()
@@ -542,7 +868,9 @@ class RottenTomatoesClient internal constructor(
                 RottenTomatoesFetchResult.ConfirmedNotRated -> confirmedNotRated = true
                 is RottenTomatoesFetchResult.Unavailable -> {
                     val currentFailure = bestFailure
-                    if (currentFailure == null || failurePriority(result.reason) > failurePriority(currentFailure.reason)) bestFailure = result
+                    if (currentFailure == null || failurePriority(result.reason) > failurePriority(currentFailure.reason)) {
+                        bestFailure = result
+                    }
                 }
             }
         }
@@ -565,6 +893,7 @@ class RottenTomatoesClient internal constructor(
         item: Media,
         started: Long,
         aliases: List<String> = emptyList(),
+        acceptedYears: Set<Int> = emptySet(),
     ): RottenTomatoesFetchResult {
         if (outcome is FetchOutcome.Failure) {
             emitFailure(item, started, outcome.result.reason, outcome.result.statusCode, outcome.result.finalUrl)
@@ -577,7 +906,7 @@ class RottenTomatoesClient internal constructor(
             response.statusCode !in 200..299 -> FailureReason.HTTP_OTHER
             response.body.isBlank() -> FailureReason.EMPTY_RESPONSE
             isBlockedPage(response.body) -> FailureReason.BLOCKED_PAGE
-            !isIdentityVerified(response.body, item, aliases) -> FailureReason.IDENTITY_MISMATCH
+            !isIdentityVerified(response.body, item, aliases, acceptedYears) -> FailureReason.IDENTITY_MISMATCH
             else -> null
         }
         if (reason != null) return unavailable(response, reason, item, started)
@@ -594,30 +923,70 @@ class RottenTomatoesClient internal constructor(
         val canonical = document.selectFirst("link[rel=canonical]")?.absUrl("href").orEmpty().ifBlank { response.finalUrl }
         val total = System.currentTimeMillis() - started
         val state = if (rating != null) RatingSourceState.VERIFIED else RatingSourceState.NOT_RATED
-        emitDiagnostic(response, item, total, state, rating, null)
+        emitDiagnostic(response, item, total, state, rating, null, aliases, acceptedYears)
         return rating?.let { RottenTomatoesFetchResult.Verified(it, canonical, total) }
             ?: RottenTomatoesFetchResult.ConfirmedNotRated
     }
 
-    private fun unavailable(response: RtHttpResponse, reason: FailureReason, item: Media, started: Long): RottenTomatoesFetchResult.Unavailable {
+    private fun unavailable(
+        response: RtHttpResponse,
+        reason: FailureReason,
+        item: Media,
+        started: Long,
+    ): RottenTomatoesFetchResult.Unavailable {
         emitDiagnostic(response, item, System.currentTimeMillis() - started, RatingSourceState.UNAVAILABLE, null, reason)
         return RottenTomatoesFetchResult.Unavailable(reason, response.statusCode, response.finalUrl)
     }
 
     private fun emitFailure(item: Media, started: Long, reason: FailureReason, status: Int? = null, url: String? = null) {
-        diagnosticSink(RtFetchDiagnostic(url ?: item.title, status, url, 0, 0, null, null, null, null, false, null, RatingSourceState.UNAVAILABLE, System.currentTimeMillis() - started, reason))
+        diagnosticSink(
+            RtFetchDiagnostic(
+                url ?: item.title,
+                status,
+                url,
+                0,
+                0,
+                null,
+                null,
+                null,
+                null,
+                false,
+                null,
+                RatingSourceState.UNAVAILABLE,
+                System.currentTimeMillis() - started,
+                reason,
+            ),
+        )
     }
 
-    private fun emitDiagnostic(response: RtHttpResponse, item: Media, total: Long, state: RatingSourceState, rating: Int?, reason: FailureReason?) {
+    private fun emitDiagnostic(
+        response: RtHttpResponse,
+        item: Media,
+        total: Long,
+        state: RatingSourceState,
+        rating: Int?,
+        reason: FailureReason?,
+        aliases: List<String> = emptyList(),
+        acceptedYears: Set<Int> = emptySet(),
+    ) {
         val doc = Jsoup.parse(response.body, response.finalUrl)
         diagnosticSink(
             RtFetchDiagnostic(
-                response.requestedUrl, response.statusCode, response.finalUrl, response.elapsedMs,
-                response.body.toByteArray(StandardCharsets.UTF_8).size, response.contentType,
-                doc.title().takeIf(String::isNotBlank), doc.selectFirst("link[rel=canonical]")?.absUrl("href")?.takeIf(String::isNotBlank),
-                visibleTomatometerPattern.find(doc.text())?.value, isIdentityVerified(response.body, item), rating,
-                state, total, reason,
-            )
+                response.requestedUrl,
+                response.statusCode,
+                response.finalUrl,
+                response.elapsedMs,
+                response.body.toByteArray(StandardCharsets.UTF_8).size,
+                response.contentType,
+                doc.title().takeIf(String::isNotBlank),
+                doc.selectFirst("link[rel=canonical]")?.absUrl("href")?.takeIf(String::isNotBlank),
+                visibleTomatometerPattern.find(doc.text())?.value,
+                isIdentityVerified(response.body, item, aliases, acceptedYears),
+                rating,
+                state,
+                total,
+                reason,
+            ),
         )
     }
 
@@ -625,49 +994,56 @@ class RottenTomatoesClient internal constructor(
         html: String,
         item: Media,
         aliases: List<String> = emptyList(),
+        acceptedYears: Set<Int> = emptySet(),
     ): Boolean {
         if (html.isBlank()) return false
         val expectedPrefix = if (item.type == MediaType.MOVIE) "/m/" else "/tv/"
         val doc = Jsoup.parse(html, ROTTEN_TOMATOES_URL)
         val canonical = doc.selectFirst("link[rel=canonical]")?.attr("href").orEmpty()
         if (canonical.isNotBlank() && !canonical.contains(expectedPrefix)) return false
-        val rawTitle = doc.title()
-            .substringBefore(" | Rotten Tomatoes")
-            .substringBefore(" - Rotten Tomatoes")
-            .substringBefore(" - Movie Reviews")
-            .replace(Regex("\\(\\d{4}\\)"), "")
-            .trim()
-        val pageTitle = normalizeText(rawTitle)
-        val wanted = normalizeText(item.title)
-        // A catalogue entry may be filed under a different name than the one requested, such as the
-        // 1996 anime Detective Conan which the site files as Case Closed. The alternate titles the
-        // catalogue publishes for the entry are the only names allowed to stand in for the page title.
-        val titleMatches = aliases.any { normalizeText(it) == wanted } ||
-            (pageTitle.isNotBlank() && wanted.isNotBlank() &&
-                (pageTitle == wanted || pageTitle.startsWith("$wanted ") || wanted.startsWith("$pageTitle ") ||
-                 titleIdentityScore(wanted, pageTitle) >= 65))
+        val rawTitle = extractPageTitle(doc)
+        val wantedNames = wantedNamesFor(item)
+        val candidateNames = buildList {
+            if (rawTitle.isNotBlank()) add(rawTitle)
+            addAll(aliases)
+        }
+        val titleMatches = bestTitleMatchScore(wantedNames, candidateNames) >= 65
         if (!titleMatches) return false
         val expectedYear = item.year.take(4).toIntOrNull()
         if (expectedYear != null) {
-            // A page must state a year and it must be the requested one. Rotten Tomatoes disambiguates
-            // same-name titles inside the slug itself, so a slug year counts as a stated year; that is
-            // what lets Caveat (2021) match its page, which is slugged `caveat_2021` yet publishes a
-            // 2020 festival release year. An entirely undated page stays unverified so a remake can
-            // never be accepted on title alone.
+            // A page must state a year and it must match the requested year (or a year explicitly
+            // corroborated by Rotten Tomatoes' own Algolia catalogue entry). An undated page stays
+            // unverified so a remake can never be accepted on title alone.
             val known = releaseYears(html, doc, canonical)
-            if (expectedYear !in known) return false
+            val allowedYears = if (acceptedYears.isNotEmpty()) acceptedYears else setOf(expectedYear)
+            if (known.none { it in allowedYears }) return false
         }
         return true
     }
 
+    private fun isExactTitleMatch(html: String, item: Media): Boolean {
+        if (html.isBlank()) return false
+        val doc = Jsoup.parse(html, ROTTEN_TOMATOES_URL)
+        val rawTitle = extractPageTitle(doc)
+        if (rawTitle.isBlank()) return false
+        return bestTitleMatchScore(wantedNamesFor(item), listOf(rawTitle)) >= 95
+    }
+
+    private fun extractPageTitle(doc: Document): String = doc.title()
+        .substringBefore(" | Rotten Tomatoes")
+        .substringBefore(" - Rotten Tomatoes")
+        .substringBefore(" - Movie Reviews")
+        .replace(Regex("\\(\\d{4}\\)"), "")
+        .trim()
+
     /**
      * Every release year the page states.
      *
-     * `dateCreated` is deliberately excluded. Rotten Tomatoes sets it to the most recent release
-     * event for a title rather than the original one, so Avatar (2009) publishes `2022-09-23` for
-     * its 4K re-release and treating it as the release year rejected the correct page. The real
-     * signals are the where-to-watch `releaseYear`, the structured start dates, the year shown in
-     * the title, and the year Rotten Tomatoes embeds in the canonical slug.
+     * `dateCreated` is deliberately excluded unless the page states no other year. Rotten Tomatoes
+     * sets it to the most recent release event (e.g., Avatar's 2022 4K re-release). Real signals
+     * include `releaseYear`, structured start dates, the year shown in the title, `media-hero`
+     * metadata props (including TV ranges like `"2005 - 2007"` and `"1999 - Present"`), and the
+     * canonical slug year.
      */
     private fun releaseYears(html: String, doc: Document, canonical: String): Set<Int> {
         val years = LinkedHashSet<Int>()
@@ -686,14 +1062,24 @@ class RottenTomatoesClient internal constructor(
             add(json.optJSONObject("partOfSeries")?.optString("startDate")?.take(4)?.toIntOrNull())
         }
         add(yearInTitlePattern.find(doc.title())?.groupValues?.getOrNull(1)?.toIntOrNull())
-        doc.selectFirst("[slot=releaseYear], [data-qa=release-year]")?.text()?.take(4)?.toIntOrNull()?.let(::add)
-        // Current title headers publish the year as an exact metadata prop,
-        // including unrated shorts that have no JSON-LD release date.
-        doc.select("media-hero [slot=metadata-prop]").forEach {
-            it.text().trim().takeIf { value -> value.matches(Regex("[0-9]{4}")) }?.toIntOrNull()?.let(::add)
+        doc.selectFirst("[slot=releaseYear], [data-qa=release-year]")?.text()?.let { text ->
+            METADATA_YEAR_PATTERN.find(text.trim())?.groupValues?.getOrNull(1)?.toIntOrNull()?.let(::add)
+        }
+        // Current title headers publish movie years as "1987" and TV years as "2005 - 2007" or
+        // "1999 - Present". Extract both bounds of a TV range when present.
+        doc.select("media-hero [slot=metadata-prop]").forEach { prop ->
+            METADATA_YEAR_PATTERN.matchEntire(prop.text().trim())?.let { match ->
+                add(match.groupValues.getOrNull(1)?.toIntOrNull())
+                add(match.groupValues.getOrNull(2)?.toIntOrNull())
+            }
         }
         SLUG_YEAR_PATTERN.findAll(canonical.ifBlank { doc.location() }).forEach { match ->
             add(match.groupValues.getOrNull(1)?.toIntOrNull())
+        }
+        if (years.isEmpty()) {
+            CAG_RELEASE_YEAR_PATTERN.findAll(html).forEach { match ->
+                add(match.groupValues.getOrNull(1)?.toIntOrNull())
+            }
         }
         // `dateCreated` is only ever a last resort, and only for a page that states no other year.
         // It tracks the most recent release event, so trusting it ahead of a real release year made
@@ -714,11 +1100,15 @@ class RottenTomatoesClient internal constructor(
             val rating = runCatching {
                 val json = JSONObject(script.data())
                 val agg = json.optJSONObject("aggregateRating")
-                val ratingVal = agg?.opt("ratingValue")
-                val aggScore = when (ratingVal) {
-                    is Number -> ratingVal.toInt()
-                    is String -> ratingVal.toIntOrNull()
-                    else -> null
+                val aggScore = if (agg != null && !isAudienceAggregateRating(agg)) {
+                    val ratingVal = agg.opt("ratingValue")
+                    when (ratingVal) {
+                        is Number -> ratingVal.toInt()
+                        is String -> ratingVal.trim().removeSuffix("%").toIntOrNull()
+                        else -> null
+                    }
+                } else {
+                    null
                 }
                 aggScore?.takeIf { it in 0..100 }
                     ?: json.optInt("tomatometerScore", -1).takeIf { it in 0..100 }
@@ -731,18 +1121,31 @@ class RottenTomatoesClient internal constructor(
             document.selectFirst("media-scorecard rt-text[slot=criticsScore], rt-text[slot=criticsScore]")?.text(),
             document.selectFirst("[data-qa=tomatometer], [data-qa=score-panel-critics-score], [data-qa=critics-score]")?.text(),
         ).filterNotNull().mapNotNull { scoreText.find(it)?.value?.toIntOrNull() }.firstOrNull { it in 0..100 }?.let { return it }
-        // The reviews payload is the most reliable structured source on the current pages: it
-        // separates the critic score from the audience score, so a Popcornmeter value can never be
-        // mistaken for a Tomatometer value.
+        // The reviews payload separates critic and audience scores cleanly and currently uses
+        // `scorePercent` (e.g. "100%") as well as legacy `score`.
         parseReviewsCriticScore(document)?.let { return it }
         visibleTomatometerPattern.find(document.text())?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..100 }?.let { return it }
-        return rottenTomatoesPatterns.firstNotNullOfOrNull { pattern -> pattern.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..100 } }
+        return rottenTomatoesPatterns.firstNotNullOfOrNull { pattern ->
+            pattern.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..100 }
+        }
+    }
+
+    private fun isAudienceAggregateRating(agg: JSONObject): Boolean {
+        val name = agg.optString("name").lowercase()
+        val description = agg.optString("description").lowercase()
+        return name.contains("audience") ||
+            name.contains("popcorn") ||
+            description.contains("audience score") ||
+            description.contains("popcornmeter")
     }
 
     private fun parseReviewsCriticScore(document: Document): Int? {
         for (json in reviewScoreBlocks(document)) {
-            val score = json.optJSONObject("criticsScore")?.optIntValue("score")
-            if (score != null && score in 0..100) return score
+            for (key in listOf("criticsScore", "criticsAll")) {
+                val critics = json.optJSONObject(key) ?: continue
+                val score = critics.optScorePercent("score") ?: critics.optScorePercent("scorePercent")
+                if (score != null && score in 0..100) return score
+            }
         }
         return null
     }
@@ -776,10 +1179,17 @@ class RottenTomatoesClient internal constructor(
         return scores.entries.sortedByDescending(Map.Entry<String, Int>::value).map(Map.Entry<String, Int>::key)
     }
 
+    private fun pathMatchesTitleForFallback(path: String, item: Media): Boolean {
+        val slugPart = path.substringAfterLast('/').replace(Regex("^\\d+-"), "").replace(Regex("[_-]\\d{4}$"), "")
+        val slugTitle = slugPart.replace('_', ' ').replace('-', ' ')
+        return bestTitleMatchScore(wantedNamesFor(item), listOf(slugTitle)) >= 65
+    }
+
     private fun isBlockedPage(html: String): Boolean {
         val normalized = html.lowercase()
         return blockedMarkers.any(normalized::contains)
     }
+
     private fun rottenTomatoesSlug(value: String) =
         Normalizer.normalize(value, Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
@@ -788,25 +1198,13 @@ class RottenTomatoesClient internal constructor(
             .replace(Regex("['’‘`]"), "")
             .replace(Regex("[^a-z0-9]+"), "_")
             .trim('_')
-    private fun normalizeText(value: String) = Normalizer.normalize(value, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "")
-        .lowercase()
-        // An apostrophe sits inside a word, so it is removed rather than turned into a separator.
-        // Otherwise "Marvel's the Avengers" normalizes to "marvel s the avengers" and scores as a
-        // weak match against "the avengers".
-        .replace(Regex("['’‘`´]"), "")
-        .replace(Regex("[^a-z0-9]+"), " ").trim()
-    private fun titleIdentityScore(wanted: String, candidate: String): Int {
-        if (wanted == candidate) return 100
-        if (wanted.isBlank() || candidate.isBlank()) return 0
-        val wantedTokens = wanted.split(' ').filter(String::isNotBlank).toSet()
-        val candidateTokens = candidate.split(' ').filter(String::isNotBlank).toSet()
-        val union = wantedTokens union candidateTokens
-        val overlap = if (union.isEmpty()) 0.0 else (wantedTokens intersect candidateTokens).size.toDouble() / union.size
-        val containment = wanted.contains(candidate) || candidate.contains(wanted)
-        return (overlap * 82.0).toInt() + if (containment) 16 else 0
+
+    private fun failurePriority(reason: FailureReason) = when (reason) {
+        FailureReason.HTTP_403, FailureReason.HTTP_429, FailureReason.BLOCKED_PAGE -> 3
+        FailureReason.NETWORK, FailureReason.TIMEOUT -> 2
+        else -> 1
     }
-    private fun failurePriority(reason: FailureReason) = when (reason) { FailureReason.HTTP_403, FailureReason.HTTP_429, FailureReason.BLOCKED_PAGE -> 3; FailureReason.NETWORK, FailureReason.TIMEOUT -> 2; else -> 1 }
+
     private fun RottenTomatoesFetchResult.Unavailable.copyReason(reason: FailureReason) = copy(reason = reason)
 
     private sealed interface FetchOutcome {
@@ -825,8 +1223,10 @@ class RottenTomatoesClient internal constructor(
 
         /** The catalogue index Rotten Tomatoes' own search queries. */
         const val INDEX_NAME = "content_rt"
-        const val ABSOLUTE_TIMEOUT_MS = 4_000L
+        const val ABSOLUTE_TIMEOUT_MS = 8_000L
+        const val PAGE_VERIFICATION_TIMEOUT_MS = 3_500L
         const val SEARCH_INDEX_CANDIDATE_LIMIT = 4
+        const val NEARBY_YEAR_TOLERANCE = 2
         val HARD_BLOCKED_REASONS = setOf(
             FailureReason.HTTP_403,
             FailureReason.HTTP_429,
@@ -842,19 +1242,102 @@ class RottenTomatoesClient internal constructor(
         /** `"releaseYear":"2009"` as published in the where-to-watch block of a title page. */
         val RELEASE_YEAR_PATTERN = Regex(""""releaseYear"\s*:\s*"?(\d{4})""", RegexOption.IGNORE_CASE)
 
+        /** `"cag[release]":"Oct 28, 2005"` fallback year metadata published on RT title pages. */
+        val CAG_RELEASE_YEAR_PATTERN = Regex(""""cag\[release]"\s*:\s*"[^"]*?((?:18|19|20)\d{2})"""", RegexOption.IGNORE_CASE)
+
+        /** Matches bare movie years ("1987") and TV premiere/range props ("2005 - 2007", "1999 - Present"). */
+        val METADATA_YEAR_PATTERN = Regex("""^((?:18|19|20)\d{2})(?:\s*[-–—]\s*(?:((?:18|19|20)\d{2})|Present))?$""", RegexOption.IGNORE_CASE)
+
         /** A four-digit year that Rotten Tomatoes appends to a slug to disambiguate same-name titles. */
         val SLUG_YEAR_PATTERN = Regex("""[_-](\d{4})(?:$|[/?#])""")
         val rottenTomatoesPatterns = listOf(
             Regex("""tomatometerscore\s*=\s*["']?(\d{1,3})""", RegexOption.IGNORE_CASE),
             Regex(""""criticsScore"\s*:\s*"?(\d{1,3})""", RegexOption.IGNORE_CASE),
-            Regex(""""criticsScore"\s*:\s*\{[^{}]*"score"\s*:\s*"(\d{1,3})"""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex(""""criticsScore"\s*:\s*\{[^{}]*"score"\s*:\s*"?(\d{1,3})""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex(""""criticsScore"\s*:\s*\{[^{}]*"scorePercent"\s*:\s*"(\d{1,3})%?"""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
         )
-        const val SERIES_PATH_TIMEOUT_MS = 6_000L
+        const val SERIES_PATH_TIMEOUT_MS = 8_000L
         const val MAX_EPISODE_CONCURRENCY = 4
+        private val LEADING_ARTICLE_PATTERN = Regex("^(?:the|a|an)\\s+")
         private val blockedMarkers = listOf(
             "captcha", "access denied", "request blocked", "challenge page", "security challenge",
             "verify you are human", "enable javascript to continue", "are you a robot", "robot check",
             "too many requests",
         )
+
+        internal fun hitMatchesTitleQuickly(hit: RottenTomatoesSearchHit, item: Media): Boolean {
+            val candidates = buildList {
+                if (hit.title.isNotBlank()) add(hit.title)
+                addAll(hit.aliases)
+            }
+            return bestTitleMatchScore(wantedNamesFor(item), candidates) >= 85
+        }
+
+        private fun wantedNamesFor(item: Media): List<String> = buildList {
+            if (item.title.isNotBlank()) add(item.title)
+            if (item.originalTitle.isNotBlank()) add(item.originalTitle)
+        }.distinct()
+
+        internal fun slugYear(path: String): Int? =
+            SLUG_YEAR_PATTERN.findAll(path)
+                .lastOrNull()
+                ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it in 1888..2100 }
+
+        internal fun normalizeText(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+            .lowercase()
+            // An apostrophe sits inside a word, so it is removed rather than turned into a separator.
+            // Otherwise "Marvel's the Avengers" normalizes to "marvel s the avengers" and scores as a
+            // weak match against "the avengers".
+            .replace(Regex("['’‘`´]"), "")
+            .replace("&", " and ")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        private fun compactText(normalized: String): String = normalized.replace(" ", "")
+
+        private fun stripLeadingArticle(normalized: String): String =
+            normalized.replace(LEADING_ARTICLE_PATTERN, "").trim()
+
+        internal fun bestTitleMatchScore(wantedNames: List<String>, candidateNames: List<String>): Int {
+            var best = 0
+            for (rawWanted in wantedNames) {
+                val wanted = normalizeText(rawWanted)
+                if (wanted.isBlank()) continue
+                val wantedCompact = compactText(wanted)
+                val wantedNoArticle = stripLeadingArticle(wanted)
+                for (rawCandidate in candidateNames) {
+                    val candidate = normalizeText(rawCandidate)
+                    if (candidate.isBlank()) continue
+                    val candidateCompact = compactText(candidate)
+                    val candidateNoArticle = stripLeadingArticle(candidate)
+                    val score = when {
+                        wanted == candidate -> 100
+                        wantedCompact.length >= 4 && wantedCompact == candidateCompact -> 98
+                        wantedNoArticle.isNotBlank() && wantedNoArticle == candidateNoArticle -> 95
+                        wantedNoArticle.length >= 4 && compactText(wantedNoArticle) == compactText(candidateNoArticle) -> 93
+                        candidate.startsWith("$wanted ") || wanted.startsWith("$candidate ") ||
+                            candidate.endsWith(" $wanted") || wanted.endsWith(" $candidate") -> 88
+                        else -> titleIdentityScore(wanted, candidate)
+                    }
+                    if (score > best) best = score
+                    if (best == 100) return 100
+                }
+            }
+            return best
+        }
+
+        internal fun titleIdentityScore(wanted: String, candidate: String): Int {
+            if (wanted == candidate) return 100
+            if (wanted.isBlank() || candidate.isBlank()) return 0
+            val wantedTokens = wanted.split(' ').filter(String::isNotBlank).toSet()
+            val candidateTokens = candidate.split(' ').filter(String::isNotBlank).toSet()
+            val union = wantedTokens union candidateTokens
+            val overlap = if (union.isEmpty()) 0.0 else (wantedTokens intersect candidateTokens).size.toDouble() / union.size
+            val containment = wanted.contains(candidate) || candidate.contains(wanted)
+            return (overlap * 82.0).toInt() + if (containment) 16 else 0
+        }
     }
 }

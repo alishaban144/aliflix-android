@@ -297,7 +297,7 @@ internal fun UnifiedAskAliflix(
     val selectedIndex=choices.indexOfFirst{it.second==status}.coerceAtLeast(0)
     val position by animateFloatAsState(selectedIndex.toFloat(),if(motion)spring(stiffness=500f,dampingRatio=.86f)else snap(),label="series-status-selection")
     Box(Modifier.fillMaxWidth().padding(start=20.dp,end=20.dp,top=9.dp).clip(RoundedCornerShape(15.dp))
-        .background(Color.White.copy(alpha=.025f)).border(.5.dp,Color.White.copy(alpha=.09f),RoundedCornerShape(15.dp)).padding(3.dp).testTag("ask-series-status")){
+        .background(AliflixSurfaceDefaults.color()).padding(3.dp).testTag("ask-series-status")){
         Canvas(Modifier.matchParentSize()){val cell=size.width/3;drawRoundRect(Color.White.copy(alpha=.11f),topLeft=Offset(position*cell,0f),size=androidx.compose.ui.geometry.Size(cell,size.height),cornerRadius=androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()))}
         Row(Modifier.fillMaxWidth().selectableGroup()){
             choices.forEach{(label,value)->val selected=status==value
@@ -317,10 +317,10 @@ private enum class AskActionGlyph(val svg:String){
     val interaction=remember{androidx.compose.foundation.interaction.MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState();val focused by interaction.collectIsFocusedAsState();val motion=rememberMobileMotionEnabled()
     val scale by animateFloatAsState(if(pressed&&motion).98f else 1f,spring(stiffness=650f),label="ask-action-press")
-    val fill by animateColorAsState(Color.White.copy(alpha=if(selected).11f else if(pressed).07f else .028f),tween(if(motion)160 else 0),label="ask-action-surface")
-    val edge by animateColorAsState(Color.White.copy(alpha=if(focused).42f else if(selected).24f else .11f),tween(if(motion)160 else 0),label="ask-action-edge")
+    val fill by animateColorAsState(if(selected) AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Selected) else if(pressed) Color.White.copy(alpha=.09f) else AliflixSurfaceDefaults.color(),tween(if(motion)160 else 0),label="ask-action-surface")
     val shape=RoundedCornerShape(13.dp);val shade=Color(0xFFEEEAF2)
-    Row(modifier.heightIn(min=48.dp).scale(scale).clip(shape).background(fill).border(.5.dp,edge,shape)
+    Row(modifier.heightIn(min=48.dp).scale(scale).clip(shape).background(fill)
+        .then(if(focused) Modifier.border(AliflixBorder.Width,AliflixBorder.Focus,shape) else Modifier)
         .clickable(interactionSource=interaction,indication=null,role=Role.Button,onClick=onClick).semantics{this.selected=selected}.padding(horizontal=6.dp,vertical=9.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center){
         if(glyph==null)Icon(icon,null,Modifier.size(17.dp),tint=shade)else{

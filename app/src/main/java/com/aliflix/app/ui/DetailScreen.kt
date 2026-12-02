@@ -499,7 +499,7 @@ internal fun DetailScreen(
                 }
             }
         }
-        item(key = "metadata:${item.key}:${item.runtime}:${item.imdbRating}:${item.rottenTomatoesRating}") {
+        item(key = "metadata:${item.key}") {
             Column(
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),

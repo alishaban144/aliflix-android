@@ -94,7 +94,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -579,7 +578,6 @@ internal fun NativePlayerScreen(
                 modifier = Modifier.align(Alignment.Center).padding(24.dp).widthIn(max = 440.dp),
                 shape = RoundedCornerShape(20.dp),
                 color = Color(0xF510131A),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.15f)),
                 shadowElevation = 24.dp
             ) {
                 Column(
@@ -597,7 +595,11 @@ internal fun NativePlayerScreen(
                     ) {
                         OutlinedButton(
                             onClick = { moreVisible = true },
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                            border = null,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = com.aliflix.app.ui.common.AliflixSurfaceDefaults.color(com.aliflix.app.ui.common.AliflixSurfaceLevel.Elevated),
+                                contentColor = Color.White,
+                            ),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.Dns, null, modifier = Modifier.size(16.dp), tint = Color.White)
@@ -623,7 +625,6 @@ internal fun NativePlayerScreen(
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = Color(0xE610131A),
-                border = BorderStroke(1.dp, AliflixAccentPrimary.copy(alpha = 0.4f)),
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 80.dp).padding(horizontal = 24.dp)
             ) {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -835,7 +836,6 @@ internal fun NativePlayerScreen(
                     spring(dampingRatio = 1f, stiffness = 800f), label = "player-level")
                 Surface(
                     shape = RoundedCornerShape(50), color = Color(0xDC171922),
-                    border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.12f)),
                     shadowElevation = 4.dp,
                 ) {
                     Row(Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
@@ -1110,11 +1110,8 @@ internal fun NativePlayerScreen(
                                     selected = kotlin.math.abs(settings.subtitleFontSizeSp - size) < 1.5f,
                                     onClick = { onSubtitleFontSizeChange(size) },
                                     label = { Text(label, fontSize = 12.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = AliflixAccentPrimaryContainer,
-                                        selectedLabelColor = AliflixAccentSecondary,
-                                        labelColor = Color.White
-                                    )
+                                    border = null,
+                                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.filterChipColors()
                                 )
                             }
                         }
@@ -1127,11 +1124,8 @@ internal fun NativePlayerScreen(
                                     selected = kotlin.math.abs(settings.subtitleBackgroundOpacity - op) < 0.1f,
                                     onClick = { onSubtitleOpacityChange(op) },
                                     label = { Text(label, fontSize = 12.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = AliflixAccentPrimaryContainer,
-                                        selectedLabelColor = AliflixAccentSecondary,
-                                        labelColor = Color.White
-                                    )
+                                    border = null,
+                                    colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.filterChipColors()
                                 )
                             }
                         }
@@ -1140,7 +1134,7 @@ internal fun NativePlayerScreen(
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color.Black.copy(alpha = settings.subtitleBackgroundOpacity),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            border = BorderStroke(com.aliflix.app.ui.common.AliflixBorder.Width, com.aliflix.app.ui.common.AliflixBorder.Subtle),
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                         ) {
                             Text(
@@ -1193,11 +1187,8 @@ internal fun NativePlayerScreen(
                                         selected = activeLanguage?.equals(name, ignoreCase = true) == true,
                                         onClick = { language = name },
                                         label = { Text(name) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = AliflixAccentPrimaryContainer,
-                                            selectedLabelColor = AliflixAccentSecondary,
-                                            labelColor = Color.White
-                                        )
+                                        border = null,
+                                        colors = com.aliflix.app.ui.common.AliflixSurfaceDefaults.filterChipColors()
                                     )
                                 }
                             }

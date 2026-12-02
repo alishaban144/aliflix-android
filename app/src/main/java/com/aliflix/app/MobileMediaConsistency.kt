@@ -26,6 +26,7 @@ internal fun V3CatalogMedia.toMobileMedia(
         id = tmdbId,
         type = type,
         title = title,
+        originalTitle = originalTitle?.takeIf(String::isNotBlank) ?: fallback?.originalTitle.orEmpty(),
         overview = overview ?: fallback?.overview.orEmpty(),
         posterPath = mappedPoster,
         backdropPath = mappedBackdrop,
@@ -81,21 +82,43 @@ internal fun V3TitleDetails.toStableMobileMedia(fallback: Media): Media {
 
 internal fun Media.mergeStableMobileDetailUpdate(update: Media): Media {
     if (key != update.key) return this
+    val verifiedStates = setOf(
+        com.aliflix.app.model.RatingSourceState.VERIFIED,
+        com.aliflix.app.model.RatingSourceState.STALE,
+    )
+    // Never let a stale concurrent LOADING snapshot overwrite an already-verified rating.
+    val keepImdb = update.imdbRatingState == com.aliflix.app.model.RatingSourceState.LOADING &&
+        imdbRating != null && imdbRatingState in verifiedStates
+    val keepRt = update.rottenTomatoesState == com.aliflix.app.model.RatingSourceState.LOADING &&
+        rottenTomatoesRating != null && rottenTomatoesState in verifiedStates
     return update.copy(
         id = id,
         type = type,
         title = title,
+        originalTitle = originalTitle.ifBlank { update.originalTitle },
         overview = update.overview.ifBlank { overview },
         posterPath = posterPath ?: update.posterPath,
         backdropPath = backdropPath ?: update.backdropPath,
         year = year.ifBlank { update.year },
         rating = update.rating.takeIf { it > 0.0 } ?: rating.takeIf { it > 0.0 } ?: 0.0,
         imdbId = update.imdbId ?: imdbId,
-        imdbRating = if (update.imdbRatingState != null) update.imdbRating else update.imdbRating ?: imdbRating,
-        imdbRatingState = update.imdbRatingState ?: imdbRatingState,
-        imdbVoteCount = if (update.imdbRatingState != null) update.imdbVoteCount else update.imdbVoteCount ?: imdbVoteCount,
-        rottenTomatoesRating = if (update.rottenTomatoesState != null) update.rottenTomatoesRating else update.rottenTomatoesRating ?: rottenTomatoesRating,
-        rottenTomatoesState = update.rottenTomatoesState ?: rottenTomatoesState,
+        imdbRating = when {
+            keepImdb -> imdbRating
+            update.imdbRatingState != null -> update.imdbRating
+            else -> update.imdbRating ?: imdbRating
+        },
+        imdbRatingState = if (keepImdb) imdbRatingState else update.imdbRatingState ?: imdbRatingState,
+        imdbVoteCount = when {
+            keepImdb -> imdbVoteCount
+            update.imdbRatingState != null -> update.imdbVoteCount
+            else -> update.imdbVoteCount ?: imdbVoteCount
+        },
+        rottenTomatoesRating = when {
+            keepRt -> rottenTomatoesRating
+            update.rottenTomatoesState != null -> update.rottenTomatoesRating
+            else -> update.rottenTomatoesRating ?: rottenTomatoesRating
+        },
+        rottenTomatoesState = if (keepRt) rottenTomatoesState else update.rottenTomatoesState ?: rottenTomatoesState,
         tmdbVoteCount = tmdbVoteCount ?: update.tmdbVoteCount,
         genres = genres.ifEmpty { update.genres },
         cast = cast.ifEmpty { update.cast },

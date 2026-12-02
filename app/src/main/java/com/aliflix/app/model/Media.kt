@@ -71,6 +71,7 @@ data class Media(
     val castPeople: List<MediaCreator> = emptyList(),
     val omdbAwards: String? = null,
     val originCountries: List<String> = emptyList(),
+    val originalTitle: String = "",
 ) {
     val key: String get() = "${type.routeName}:$id"
     val posterUrl: String?
@@ -199,6 +200,7 @@ data class Media(
         put("omdbGenres", org.json.JSONArray(omdbGenres))
         omdbFullPlot?.let { put("omdbFullPlot", it) }
         omdbAwards?.let { put("omdbAwards", it) }
+        if (originalTitle.isNotBlank()) put("originalTitle", originalTitle)
     }
 
     companion object {
@@ -237,7 +239,7 @@ data class Media(
                         RatingSourceState.entries.firstOrNull { it.name == value }
                     },
                 rottenTomatoesRating = json.optInt("rottenTomatoesRating").takeIf {
-                    json.has("rottenTomatoesRating") && it > 0
+                    json.has("rottenTomatoesRating") && it in 0..100
                 },
                 rottenTomatoesState = json.optString("rottenTomatoesState")
                     .takeIf(String::isNotBlank)
@@ -301,6 +303,7 @@ data class Media(
                 }.orEmpty(),
                 omdbFullPlot = json.optString("omdbFullPlot").takeIf { it.isNotBlank() && it != "null" },
                 omdbAwards = cleanOmdbAwards(json.optString("omdbAwards")),
+                originalTitle = json.optString("originalTitle"),
             )
         }
     }

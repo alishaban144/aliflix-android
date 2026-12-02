@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.aliflix.app.data.RamoflixConfig
+import com.aliflix.app.ui.common.AliflixCorners
+import com.aliflix.app.ui.common.AliflixSurfaceDefaults
 
 @Composable
 fun ProviderUrlDialog(
@@ -54,6 +56,8 @@ fun ProviderUrlDialog(
                         null
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    shape = AliflixCorners.Card,
+                    colors = AliflixSurfaceDefaults.textFieldColors(),
                 )
             }
         },

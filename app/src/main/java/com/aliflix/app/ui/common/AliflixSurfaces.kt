@@ -6,15 +6,16 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -87,6 +88,13 @@ object AliflixMotion {
     fun <T> content() = tween<T>(Content, easing = FastOutSlowInEasing)
 }
 
+object AliflixBorder {
+    val Width = 0.5.dp
+    val Subtle = Color.White.copy(alpha = 0.07f)
+    val Chrome = Color.White.copy(alpha = 0.12f)
+    val Focus = Color.White.copy(alpha = 0.22f)
+}
+
 object AliflixSurfaceDefaults {
     fun color(level: AliflixSurfaceLevel = AliflixSurfaceLevel.Content, alpha: Float? = null): Color = when (level) {
         AliflixSurfaceLevel.Ambient -> Color.Transparent
@@ -98,19 +106,28 @@ object AliflixSurfaceDefaults {
         AliflixSurfaceLevel.Critical -> AliflixError.copy(alpha = AliflixAlpha.Critical)
             .compositeOver(color(AliflixSurfaceLevel.Content, alpha))
     }
-    val Focus = AliflixAccentSecondary.copy(alpha = AliflixAlpha.Focus)
+    val Focus = AliflixBorder.Focus
 
-    fun borderColor(level: AliflixSurfaceLevel = AliflixSurfaceLevel.Content): Color = when (level) {
-        AliflixSurfaceLevel.Ambient -> Color.Transparent
-        AliflixSurfaceLevel.Content -> Color.White.copy(alpha = 0.08f)
-        AliflixSurfaceLevel.Chrome -> Color.White.copy(alpha = 0.11f)
-        AliflixSurfaceLevel.Elevated -> Color.White.copy(alpha = 0.12f)
-        AliflixSurfaceLevel.Selected -> AliflixAccentSecondary.copy(alpha = 0.34f)
-        AliflixSurfaceLevel.Critical -> AliflixError.copy(alpha = 0.36f)
-    }
+    fun borderColor(level: AliflixSurfaceLevel = AliflixSurfaceLevel.Content): Color = Color.Transparent
 
-    fun border(level: AliflixSurfaceLevel = AliflixSurfaceLevel.Content): BorderStroke? =
-        if (level == AliflixSurfaceLevel.Ambient) null else BorderStroke(0.75.dp, borderColor(level))
+    fun border(level: AliflixSurfaceLevel = AliflixSurfaceLevel.Content): BorderStroke? = null
+
+    @Composable
+    fun filterChipColors() = FilterChipDefaults.filterChipColors(
+        containerColor = color(AliflixSurfaceLevel.Content),
+        labelColor = AliflixContentSecondary,
+        iconColor = AliflixContentSecondary,
+        selectedContainerColor = color(AliflixSurfaceLevel.Selected),
+        selectedLabelColor = AliflixContentPrimary,
+        selectedLeadingIconColor = AliflixAccentSecondary,
+    )
+
+    @Composable
+    fun suggestionChipColors() = SuggestionChipDefaults.suggestionChipColors(
+        containerColor = color(AliflixSurfaceLevel.Content),
+        labelColor = AliflixContentPrimary,
+        iconContentColor = AliflixContentSecondary,
+    )
 
     @Composable
     fun textFieldColors() = OutlinedTextFieldDefaults.colors(
@@ -118,10 +135,13 @@ object AliflixSurfaceDefaults {
         unfocusedContainerColor = color(),
         disabledContainerColor = color(),
         focusedBorderColor = Focus,
-        unfocusedBorderColor = borderColor(AliflixSurfaceLevel.Content),
+        unfocusedBorderColor = Color.Transparent,
         disabledBorderColor = Color.Transparent,
-        errorBorderColor = AliflixError.copy(alpha = AliflixAlpha.Focus),
+        errorBorderColor = AliflixError.copy(alpha = 0.45f),
         errorContainerColor = color(AliflixSurfaceLevel.Critical),
+        focusedTextColor = AliflixContentPrimary,
+        unfocusedTextColor = AliflixContentPrimary,
+        focusedLabelColor = AliflixAccentSecondary,
         cursorColor = AliflixAccentSecondary,
     )
 }
@@ -140,7 +160,6 @@ fun Modifier.aliflixSurface(
     alpha: Float? = null,
 ): Modifier = clip(shape)
     .background(AliflixSurfaceDefaults.color(level, alpha))
-    .then(if (level != AliflixSurfaceLevel.Ambient) Modifier.border(0.75.dp, AliflixSurfaceDefaults.borderColor(level), shape) else Modifier)
     .ambientHighlight(level != AliflixSurfaceLevel.Ambient)
 
 @Composable
@@ -149,11 +168,7 @@ fun Modifier.aliflixSelection(selected: Boolean, shape: Shape = AliflixCorners.C
         if (selected) AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Selected) else Color.Transparent,
         AliflixMotion.selection(), label = "surface-selection",
     )
-    val stroke by animateColorAsState(
-        if (selected) AliflixSurfaceDefaults.borderColor(AliflixSurfaceLevel.Selected) else Color.Transparent,
-        AliflixMotion.selection(), label = "surface-selection-border",
-    )
-    return clip(shape).background(color).border(0.75.dp, stroke, shape).ambientHighlight(selected)
+    return clip(shape).background(color).ambientHighlight(selected)
 }
 
 @Composable
@@ -167,11 +182,8 @@ fun AliflixSurface(
 ) {
     val color by animateColorAsState(AliflixSurfaceDefaults.color(level, alpha),
         AliflixMotion.selection(), label = "surface-color")
-    val stroke by animateColorAsState(AliflixSurfaceDefaults.borderColor(level),
-        AliflixMotion.selection(), label = "surface-border")
     Surface(modifier, shape, color,
-        contentColor, tonalElevation = AliflixElevation.None, shadowElevation = AliflixElevation.None,
-        border = if (level == AliflixSurfaceLevel.Ambient) null else BorderStroke(0.75.dp, stroke)) {
+        contentColor, tonalElevation = AliflixElevation.None, shadowElevation = AliflixElevation.None) {
         Box(Modifier.ambientHighlight(level != AliflixSurfaceLevel.Ambient), propagateMinConstraints = true) { content() }
     }
 }
@@ -189,12 +201,9 @@ fun AliflixSurface(
 ) {
     val color by animateColorAsState(AliflixSurfaceDefaults.color(level, alpha),
         AliflixMotion.selection(), label = "action-surface-color")
-    val stroke by animateColorAsState(AliflixSurfaceDefaults.borderColor(level),
-        AliflixMotion.selection(), label = "action-surface-border")
     Surface(onClick = onClick, modifier = modifier, enabled = enabled, shape = shape,
         color = color, contentColor = contentColor,
-        tonalElevation = AliflixElevation.None, shadowElevation = AliflixElevation.None,
-        border = if (level == AliflixSurfaceLevel.Ambient) null else BorderStroke(0.75.dp, stroke)) {
+        tonalElevation = AliflixElevation.None, shadowElevation = AliflixElevation.None) {
         Box(Modifier.ambientHighlight(level != AliflixSurfaceLevel.Ambient), propagateMinConstraints = true) { content() }
     }
 }
@@ -237,11 +246,7 @@ fun AliflixChip(
         AliflixSurfaceDefaults.color(if (selected) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content),
         AliflixMotion.selection(), label = "chip-selection",
     )
-    val stroke by animateColorAsState(
-        AliflixSurfaceDefaults.borderColor(if (selected) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content),
-        AliflixMotion.selection(), label = "chip-border",
-    )
-    Box(modifier.clip(AliflixCorners.Card).background(color).border(0.75.dp, stroke, AliflixCorners.Card).ambientHighlight().padding(contentPadding),
+    Box(modifier.clip(AliflixCorners.Card).background(color).ambientHighlight().padding(contentPadding),
         contentAlignment = contentAlignment, content = content)
 }
 
@@ -263,8 +268,7 @@ fun AliflixMediaCard(
     modifier: Modifier = Modifier,
     contentAlignment: Alignment = Alignment.TopStart,
     content: @Composable BoxScope.() -> Unit,
-) = Box(modifier.clip(AliflixCorners.Card).background(AliflixSurfaceDefaults.color())
-    .border(0.75.dp, Color.White.copy(alpha = 0.08f), AliflixCorners.Card),
+) = Box(modifier.clip(AliflixCorners.Card).background(AliflixSurfaceDefaults.color()),
     contentAlignment = contentAlignment, content = content)
 
 /** Keeps the caller's Dialog/ModalBottomSheet dismissal, insets and sizing contracts. */

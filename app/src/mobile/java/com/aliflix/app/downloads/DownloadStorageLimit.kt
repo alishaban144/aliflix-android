@@ -70,10 +70,11 @@ internal fun storageLimitSliderValue(value: Float): Int = value.roundToInt().coe
             Text("Storage limit", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(10, 25, 50, 100, 200).forEach { preset ->
-                    FilterChip(selected = storageLimitInput(input) == preset, onClick = { input = preset.toString() },
+                    val isPresetSelected = storageLimitInput(input) == preset
+                    FilterChip(selected = isPresetSelected, onClick = { input = preset.toString() },
                         label = { Text("$preset GB") }, shape = AliflixCorners.Small,
-                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = AliflixAccentPrimary.copy(alpha = .24f),
-                            selectedLabelColor = AliflixAccentSecondary))
+                        border = null,
+                        colors = AliflixSurfaceDefaults.filterChipColors())
                 }
             }
             val selected = storageLimitInput(input)
@@ -82,11 +83,17 @@ internal fun storageLimitSliderValue(value: Float): Int = value.roundToInt().coe
             }, label = { Text("Custom") }, suffix = { Text("GB") }, singleLine = true,
                 isError = selected == null, supportingText = if (selected == null) ({ Text("1–200 GB") }) else null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = AliflixSurfaceDefaults.textFieldColors(),
                 shape = AliflixCorners.Small, modifier = Modifier.fillMaxWidth().testTag("download-storage-custom"))
             if (selected != null && storageLimitBelowUsage(selected, usedBytes))
                 Text("Limit below usage", color = AliflixError, style = MaterialTheme.typography.labelMedium)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = ::dismiss, modifier = Modifier.weight(1f), shape = AliflixCorners.Small) { Text("Cancel") }
+                OutlinedButton(onClick = ::dismiss, modifier = Modifier.weight(1f), shape = AliflixCorners.Small,
+                    border = null,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AliflixSurfaceDefaults.color(),
+                        contentColor = AliflixContentPrimary,
+                    )) { Text("Cancel") }
                 Button(enabled = selected != null, onClick = {
                     selected?.let { store.preferences.edit().putInt("limitGb", it).apply() }
                     dismiss()

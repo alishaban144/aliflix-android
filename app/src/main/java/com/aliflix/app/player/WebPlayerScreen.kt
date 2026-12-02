@@ -6,8 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,7 +65,6 @@ import com.aliflix.app.model.Episode
 import com.aliflix.app.ui.theme.AliflixBlack
 import com.aliflix.app.ui.theme.AliflixAccentPrimary
 import com.aliflix.app.ui.theme.AliflixAccentSecondary
-import com.aliflix.app.ui.theme.AliflixBorderSubtle
 import com.aliflix.app.ui.theme.AliflixContentPrimary
 import com.aliflix.app.ui.theme.AliflixContentSecondary
 import com.aliflix.app.ui.theme.AliflixError
@@ -301,7 +298,6 @@ fun WebPlayerScreen(
                     .padding(28.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(AliflixSurfaceRaised)
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -430,7 +426,6 @@ private fun SubtitleDialog(
                 .heightIn(min = 280.dp),
             shape = RoundedCornerShape(28.dp),
             color = AliflixSurfaceRaised.copy(alpha = 0.99f),
-            border = BorderStroke(1.dp, AliflixBorderSubtle),
             shadowElevation = 18.dp,
         ) {
             Column(
@@ -482,7 +477,6 @@ private fun SubtitleDialog(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(20.dp))
                             .background(AliflixSurfaceElevated)
-                            .border(1.dp, AliflixBorderSubtle, RoundedCornerShape(20.dp))
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -640,11 +634,6 @@ private fun SubtitleTrackRow(
             .clip(RoundedCornerShape(17.dp))
             .background(
                 if (selected) AliflixAccentPrimary.copy(alpha = 0.18f) else AliflixSurfaceElevated,
-            )
-            .border(
-                1.dp,
-                if (selected) AliflixAccentSecondary.copy(alpha = 0.55f) else AliflixBorderSubtle,
-                RoundedCornerShape(17.dp),
             )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
