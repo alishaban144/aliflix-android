@@ -271,6 +271,48 @@ class NativeSubtitleRenderingTest {
         } finally { server.close() }
     }
 
+    @Test fun reopeningTheSameLocalVideoHonorsResumeAndStartOver() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val video = File.createTempFile("local-playback-", ".mp4", context.cacheDir).apply {
+            instrumentation.context.assets.open("cast-test.mp4").use { input ->
+                outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        val selection = com.aliflix.app.model.PlaybackSelection(
+            com.aliflix.app.model.Media(-1, com.aliflix.app.model.MediaType.MOVIE, "Local playback fixture"),
+        )
+        val request = NativePlaybackRequest(
+            android.net.Uri.fromFile(video).toString(), "video/mp4", "", "", "", "Local playback fixture", 3_000, true,
+            selectionJson = selection.nativeJson(), localMediaId = video.name,
+        )
+        val payload = File(context.cacheDir, "native-request-${java.util.UUID.randomUUID()}.json").apply {
+            writeText(request.toJson())
+        }
+        val scenario = ActivityScenario.launch<NativePlayerActivity>(
+            Intent(context, NativePlayerActivity::class.java).putExtra("requestFile", payload.name), nativePhoneLaunchOptions(),
+        )
+        try {
+            fun awaitPlayer(description: String, condition: (Player) -> Boolean) = await(description) {
+                var matched = false
+                scenario.onActivity { matched = it.playbackController?.let(condition) == true }
+                matched
+            }
+            awaitPlayer("Local video plays from its initial position") { it.isPlaying && it.currentPosition in 3_000..6_000 }
+            scenario.onActivity { it.playbackController!!.pause() }
+            awaitPlayer("Local video is paused") { !it.isPlaying }
+            scenario.onActivity { NativePlaybackLauncher.launch(it, request.copy(positionMs = 9_000)) }
+            awaitPlayer("The same video resumes at the requested position") { it.isPlaying && it.currentPosition in 9_000..13_000 }
+            scenario.onActivity { NativePlaybackLauncher.launch(it, request.copy(positionMs = 0)) }
+            awaitPlayer("The same video starts over from the beginning") { it.isPlaying && it.currentPosition < 3_000 }
+        } finally {
+            scenario.close()
+            context.stopService(Intent(context, NativePlaybackService::class.java))
+            payload.delete()
+            video.delete()
+        }
+    }
+
     private fun awaitCaptions(scenario: ActivityScenario<NativePlayerActivity>, expected: String) = await("Visible $expected") {
         var visible = false
         scenario.onActivity { activity ->

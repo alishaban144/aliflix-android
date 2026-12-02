@@ -432,7 +432,8 @@ class NativePlaybackService : MediaSessionService() {
         embeddedSyncReference.reset(); playedUntil = 0.0
         lastAudioFingerprint = ""
         lastAudioFormat = null
-        saveProgress(true)
+        val restartingLocalVideo = next.isLocalMedia && next.localMediaId == request?.localMediaId && next.positionMs == 0L
+        if (!restartingLocalVideo) saveProgress(true)
         sceneEndMessage?.cancel()
         sceneEndMessage = null
         sceneEndArmed = false

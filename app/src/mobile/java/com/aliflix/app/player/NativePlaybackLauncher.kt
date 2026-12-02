@@ -10,7 +10,8 @@ internal object NativePlaybackLauncher {
         withPlaybackRoomConsent(activity, nativeSelection(request.selectionJson)) {
         // The Activity starts/binds the service while visible, satisfying background-start rules.
         val intent = Intent(activity, NativePlayerActivity::class.java)
-        if (NativePlaybackService.activeStreamUrl != request.url) {
+        // A local library launch carries an explicit resume or restart position.
+        if (request.isLocalMedia || NativePlaybackService.activeStreamUrl != request.url) {
             val name = "native-request-${java.util.UUID.randomUUID()}.json"
             java.io.File(activity.cacheDir, name).writeText(request.toJson())
             intent.putExtra("requestFile", name)
