@@ -240,7 +240,8 @@ internal interface DownloadUiDependencies {
 
 @Composable internal fun downloadCount(): Int {
     val entries by rememberDownloads().entries.collectAsState()
-    return entries.count { it.download.state != Download.STATE_REMOVING }
+    val localEntries by rememberLocalVideos().entries.collectAsState()
+    return entries.count { it.download.state != Download.STATE_REMOVING } + localEntries.size
 }
 
 @Composable internal fun DownloadPicker(media: Media, initialEpisode: Episode?,
@@ -521,9 +522,36 @@ internal interface DownloadUiDependencies {
 @Composable internal fun DownloadsSection() {
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val store = rememberDownloads()
+    val localStore = rememberLocalVideos()
+    val localSubtitles = rememberLocalSubtitles()
     val entries by store.entries.collectAsState()
+    val localEntries by localStore.entries.collectAsState()
     val message by store.message.collectAsState()
     val activity = LocalActivity.current as ComponentActivity
+    val scope = rememberCoroutineScope()
+    var localStatus by remember { mutableStateOf<String?>(null) }
+    var activeTab by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableIntStateOf(if (entries.isEmpty() && localEntries.isNotEmpty()) 1 else 0)
+    }
+    val addLocalVideos = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val added = localStore.importSafUris(activity, uris)
+                if (added.isNotEmpty()) {
+                    activeTab = 1
+                    localStatus = if (added.size == 1) "Video added" else "${added.size} videos added"
+                }
+            }
+        }
+    }
+    LaunchedEffect(localStatus) {
+        if (localStatus != null) {
+            delay(2_600)
+            localStatus = null
+        }
+    }
     var deleting by remember { mutableStateOf<SavedDownload?>(null) }
     var retrying by remember { mutableStateOf<SavedDownload?>(null) }
     retrying?.let { saved ->
@@ -553,12 +581,118 @@ internal interface DownloadUiDependencies {
         }
     }
     Column(Modifier.fillMaxSize().testTag("downloads-section")) {
-        message?.let { Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(it, Modifier.weight(1f), color = AliflixError)
-            AliflixIconButton(onClick = { store.message.value = null }) { Icon(Icons.Rounded.Close, "Dismiss") }
-        } }
-        if (entries.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No downloads", color = AliflixContentSecondary) }
-        else LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(AliflixSpacing.Content), verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Small),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val activeDownloadCount = entries.count { it.download.state != Download.STATE_REMOVING }
+            AliflixSegmentedControl(Modifier.weight(1f)) {
+                listOf("Aliflix" to activeDownloadCount, "On Device" to localEntries.size).forEachIndexed { index, (label, count) ->
+                    val selected = activeTab == index
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .aliflixSelection(selected, AliflixCorners.Small)
+                            .selectable(selected, role = Role.Tab, onClick = { activeTab = index })
+                            .testTag(if (index == 0) "downloads-tab-aliflix" else "downloads-tab-device")
+                            .padding(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) AliflixContentPrimary else AliflixContentSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (count > 0) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = count.toString(),
+                                color = if (selected) AliflixAccentSecondary else AliflixContentTertiary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+            AliflixSurface(
+                onClick = { addLocalVideos.launch(arrayOf("video/*", "application/x-matroska")) },
+                shape = AliflixCorners.Card,
+                level = AliflixSurfaceLevel.Elevated,
+                modifier = Modifier.size(48.dp).testTag("downloads-add-local"),
+            ) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Add local video",
+                        tint = AliflixAccentSecondary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+        val bannerMessage = localStatus ?: message
+        bannerMessage?.let { text ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = AliflixSpacing.Content, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = text,
+                    modifier = Modifier.weight(1f),
+                    color = if (localStatus != null && !text.contains("Unavailable", true) && !text.contains("Unsupported", true) && !text.contains("large", true) && !text.contains("No cues", true)) {
+                        AliflixAccentSecondary
+                    } else {
+                        AliflixError
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                AliflixIconButton(onClick = {
+                    if (localStatus != null) localStatus = null else store.message.value = null
+                }) { Icon(Icons.Rounded.Close, "Dismiss") }
+            }
+        }
+        if (activeTab == 1) {
+            LocalVideosTab(
+                activity = activity,
+                videoStore = localStore,
+                subtitleStore = localSubtitles,
+                onAddVideos = { addLocalVideos.launch(arrayOf("video/*", "application/x-matroska")) },
+                onStatusMessage = { localStatus = it },
+                modifier = Modifier.weight(1f),
+            )
+        } else if (entries.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("No downloads", color = AliflixContentSecondary)
+                Spacer(Modifier.height(14.dp))
+                FilledTonalButton(
+                    onClick = { addLocalVideos.launch(arrayOf("video/*", "application/x-matroska")) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    shape = AliflixCorners.Card,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated),
+                        contentColor = AliflixAccentSecondary,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Local video", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        } else LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(AliflixSpacing.Content), verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium)) {
             items(entries, key = { it.id }) { saved ->
                 val d = saved.download
                 AliflixSurface(shape = AliflixCorners.Panel) {

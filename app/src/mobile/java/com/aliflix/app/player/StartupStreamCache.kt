@@ -32,6 +32,7 @@ internal object StartupStreamCache {
     }
 
     fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
+        if (request.isLocalMedia) return DefaultDataSource.Factory(context)
         val origin = java.net.URI(request.referer).let { "${it.scheme}://${it.rawAuthority}" }
         val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
             .setConnectTimeoutMs(4_000).setReadTimeoutMs(4_000)
@@ -78,7 +79,7 @@ internal object StartupStreamCache {
             }
             player.volume = 0f
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setPreferredAudioLanguage(audioLanguage.takeIf { it.isNotBlank() }).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-            player.setMediaItem(MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType).build(), request.positionMs)
+            player.setMediaItem(MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType.takeIf { it.isNotBlank() }).build(), request.positionMs)
             player.prepare()
             while (player.playbackState != Player.STATE_READY) {
                 player.playerError?.let { throw it }

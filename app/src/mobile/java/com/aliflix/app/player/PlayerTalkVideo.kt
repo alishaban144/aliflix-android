@@ -50,11 +50,18 @@ internal class PlayerTalkVideo(private val context: Context) {
                 val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
                     .setConnectTimeoutMs(4000).setReadTimeoutMs(4000)
                     .setDefaultRequestProperties(buildMap {
-                        put("Referer", request.referer)
-                        val origin = java.net.URI(request.referer)
-                        if (origin.scheme != null && origin.rawAuthority != null) put("Origin", "${origin.scheme}://${origin.rawAuthority}")
+                        if (request.referer.isNotBlank()) {
+                            put("Referer", request.referer)
+                            runCatching { java.net.URI(request.referer) }.getOrNull()?.let { origin ->
+                                if (origin.scheme != null && origin.rawAuthority != null) {
+                                    put("Origin", "${origin.scheme}://${origin.rawAuthority}")
+                                }
+                            }
+                        }
                     })
-                val item = MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType).build()
+                val item = MediaItem.Builder().setUri(request.url)
+                    .setMimeType(request.mimeType.takeIf { it.isNotBlank() })
+                    .build()
                 val scoped = ResolvingDataSource.Factory(http) { request.resolveStreamSpec(it) }
                 val fragments = DataSource.Factory {
                     val upstream = scoped.createDataSource()
@@ -65,10 +72,13 @@ internal class PlayerTalkVideo(private val context: Context) {
                     if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyAudioPlaylistDataSource(upstream, request.url, fragments) else upstream
                 }
                 val data = DataSource.Factory {
-                    val upstream = if (request.offlineDownloadId.isNotBlank())
-                        DefaultDataSource(context, com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory().createDataSource())
-                    else DefaultDataSource(context, playlists.createDataSource())
-                    if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(upstream, request) else upstream
+                    val upstream = when {
+                        request.isLocalMedia -> DefaultDataSource.Factory(context).createDataSource()
+                        request.offlineDownloadId.isNotBlank() ->
+                            DefaultDataSource(context, com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory().createDataSource())
+                        else -> DefaultDataSource(context, playlists.createDataSource())
+                    }
+                    if (!request.isLocalMedia && request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(upstream, request) else upstream
                 }
                 val factory = DefaultMediaSourceFactory(data)
                 FrameExtractor.Builder(context, item).setMediaSourceFactory(factory)
