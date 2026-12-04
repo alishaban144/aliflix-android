@@ -2018,7 +2018,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     try {
                         ui = ui.copy(server = savedRoute.server)
                         val attempt = startNative(request)
-                        withTimeout(4_000) { awaitNativeReady(request.url, attempt) }
+                        withTimeout(4_000) { awaitNativeReady(request.url, attempt, restored.expectsAudio()) }
                         verifyNativeDuration(controller?.duration ?: 0L, indianNativeDurationRange(restored))
                         intent.putExtra("selection", restored.nativeJson())
                         ui = ui.copy(stage = null, ready = true, error = null)
@@ -2121,7 +2121,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     try {
                         val request = if (pinned) resolved else resolved.withMovieStartupAudio(candidate)
                         val attempt = startNative(request.copy(positionMs = resume, playing = false, preferEmbeddedSubtitles = auto, subtitleLanguage = language.lowercase()))
-                        awaitNativeReady(resolved.url, attempt)
+                        awaitNativeReady(resolved.url, attempt, candidate.expectsAudio())
                         verifyNativeDuration(controller?.duration ?: 0L, indianNativeDurationRange(candidate))
                         rememberSuccessfulRoute(candidate, server, resolved)
                         applyPreparedCaptions(candidate, resolved, auto, language)
@@ -2313,14 +2313,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
     }
 
-    private suspend fun awaitNativeReady(url: String, attempt: String) = withTimeout(30_000) {
+    private suspend fun awaitNativeReady(url: String, attempt: String, expectsAudio: Boolean = false) = withTimeout(30_000) {
         while (true) {
             ensureActive()
             if (nativeAttemptMatches(attempt, NativePlaybackService.activeRequestId, url, NativePlaybackService.activeStreamUrl)) {
                 NativePlaybackService.playbackFailure?.let { throw it }
                 if (controller != null && NativePlaybackService.playbackReady &&
                     (NativePlaybackService.renderedStreamUrl == url || ui.external)) {
-                    check(ui.external || NativePlaybackService.hasSelectedAudio ||
+                    check(ui.external || NativePlaybackService.hasSelectedAudio || !expectsAudio &&
                         controller?.currentTracks?.groups?.none { it.type == C.TRACK_TYPE_AUDIO } == true) {
                         "The stream has no supported audio track"
                     }

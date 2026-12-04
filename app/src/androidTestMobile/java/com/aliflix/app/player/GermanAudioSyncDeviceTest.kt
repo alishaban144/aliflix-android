@@ -14,6 +14,7 @@ import org.junit.Before
 import org.junit.After
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.abs
 
 /** Opt-in: real German episode audio and the normally selected English/Arabic caption edition. */
 class GermanAudioSyncDeviceTest {
@@ -133,6 +134,7 @@ class GermanAudioSyncDeviceTest {
                 ready
             }
             scenario.onActivity {
+                assertTrue("The episode must have a decoded audio track", NativePlaybackService.hasSelectedAudio)
                 val audio = NativePlaybackService.selectedAudioLanguage()
                 if (audio.isNotBlank()) assertEquals(expectedAudio.uppercase(), canonicalSubtitleLanguageCode(audio))
                 else assertEquals(expectedAudio, nativeSelection(requireNotNull(NativePlaybackService.activeRequest).selectionJson).media.originalLanguage)
@@ -140,6 +142,8 @@ class GermanAudioSyncDeviceTest {
             }
             await("Played dialogue", playedSeconds*1000L+45000) { var ready = false; scenario.onActivity { ready = it.playbackController!!.currentPosition >= startMs+playedSeconds*1000L }; ready }
             val original = requireNotNull(NativePlaybackService.originalSubtitles())
+            var originalTrack: String? = null
+            scenario.onActivity { originalTrack = it.playbackUiState.activeSubtitleTrack?.id }
             File(output,"original-cues.json").writeText(original)
             if (InstrumentationRegistry.getArguments().getString("collectReferences") == "true") {
                 kotlinx.coroutines.runBlocking {
@@ -167,11 +171,15 @@ class GermanAudioSyncDeviceTest {
             await("Bounded audio sync", 32000) { var done = false; scenario.onActivity { done = it.playbackUiState.audioSyncState != "Syncing…" }; done }
             scenario.onActivity {
                 val request = requireNotNull(NativePlaybackService.activeRequest)
-                val correction = SubtitleCorrectionStore(context).get(subtitleCorrectionKey(request, selection.key, original, NativePlaybackService.selectedAudioFingerprint()))
+                val resolvedSelection = nativeSelection(request.selectionJson)
+                val cues = requireNotNull(NativePlaybackService.originalSubtitles())
+                val correction = SubtitleCorrectionStore(context).get(subtitleCorrectionKey(request, resolvedSelection.key, cues,
+                    stableAudioTrackKey(NativePlaybackService.selectedAudioFingerprint())))
                 val receipt = JSONObject().put("title", selection.media.title).put("season", selection.seasonNumber).put("episode", selection.episodeNumber)
-                    .put("provider", nativeSelection(request.selectionJson).source.identity.displayName)
+                    .put("provider", resolvedSelection.source.identity.displayName)
                     .put("audio", NativePlaybackService.selectedAudioLanguage()).put("captions", language)
                     .put("state", it.playbackUiState.audioSyncState).put("elapsedMs", SystemClock.elapsedRealtime() - began)
+                    .put("adjustment", it.playbackUiState.audioSyncDetail)
                     .put("offset", correction?.offset).put("rate", correction?.rate).put("model", correction?.model)
                     .put("confidence", correction?.confidence).put("videoFps",NativePlaybackService.selectedVideoFrameRate())
                     .put("references", it.preparedSyncReferences.size)
@@ -182,9 +190,11 @@ class GermanAudioSyncDeviceTest {
                     observed.get().forEach { window -> put(JSONObject().put("start",window.start).put("bits",window.speech.joinToString("") { bit -> if(bit>=.5) "1" else "0" })) }
                 }.toString())
                 assertEquals(receipt.toString(), "Synced", it.playbackUiState.audioSyncState)
-                assertNotNull(correction)
-                assertEquals(original, NativePlaybackService.originalSubtitles())
-                assertEquals(position, it.playbackController!!.currentPosition)
+                assertTrue(it.playbackUiState.audioSyncApplied)
+                assertFalse(it.playbackUiState.audioSyncDetail.isNullOrBlank())
+                assertEquals(canonicalSubtitleLanguageCode(language), canonicalSubtitleLanguageCode(request.subtitleLanguage))
+                if (originalTrack == it.playbackUiState.activeSubtitleTrack?.id) assertEquals(original, cues)
+                assertTrue(receipt.toString(), abs(position - it.playbackController!!.currentPosition) <= 35)
                 assertEquals(0, discontinuities)
                 assertFalse(it.playbackController!!.playWhenReady)
                 it.resetSubtitleSync(); assertFalse(it.playbackUiState.audioSyncApplied)

@@ -8,6 +8,9 @@ import kotlinx.coroutines.launch
 
 internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY)
 
+internal fun PlaybackSelection.expectsAudio(): Boolean =
+    media.originalLanguage.lowercase(java.util.Locale.ROOT) !in setOf("", "und", "zxx", "xx")
+
 internal fun filmoStartupLanguage(media: Media): String =
     if (canonicalSubtitleLanguageCode(media.originalLanguage) == "DE") "de" else "en"
 

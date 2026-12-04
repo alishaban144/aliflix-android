@@ -28,7 +28,9 @@ class PriorityFallbackDeviceTest {
  @Test fun arrival2013UsesOnlySourcesForTheSelectedFilm(){
   assumeTrue(InstrumentationRegistry.getArguments().getString("liveArrival2013")=="true")
   val media = Media(247620, MediaType.MOVIE, "Arrival", year = "2013", originalLanguage = "en")
-  writeReceipt("arrival-2013-fallback-receipt.json", verifyPlayback(PlaybackSelection(media), 120_000))
+  val evidence = verifyPlayback(PlaybackSelection(media), 120_000)
+  assertTrue(evidence.toString(), evidence.getLong("durationMs") in 1_620_000L..2_700_000L)
+  writeReceipt("arrival-2013-fallback-receipt.json", evidence)
  }
 
  private fun writeReceipt(name: String, evidence: JSONObject) {
@@ -52,7 +54,8 @@ class PriorityFallbackDeviceTest {
     scenario.onActivity{a->
      val actual=nativeSelection(requireNotNull(NativePlaybackService.activeRequest).selectionJson)
      assertEquals(selection.media.id,actual.media.id);assertTrue(a.playbackController!!.videoSize.width>0);assertNull(a.playbackController!!.playerError)
-     evidence.put("source",actual.source.identity.displayName).put("readyMs",SystemClock.elapsedRealtime()-began).put("passed",true)
+     evidence.put("source",actual.source.identity.displayName).put("readyMs",SystemClock.elapsedRealtime()-began)
+      .put("durationMs", a.playbackController!!.duration).put("passed",true)
     }
    }
   }finally{context.stopService(Intent(context,NativePlaybackService::class.java))}

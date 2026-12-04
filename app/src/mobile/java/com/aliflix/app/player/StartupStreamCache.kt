@@ -66,6 +66,8 @@ internal object StartupStreamCache {
     suspend fun awaitPlayable(context: Context, request: NativePlaybackRequest, audioLanguage: String = "",
         bufferMs: Long = 250, requireVideoFrame: Boolean = false, expectedDuration: LongRange? = null,
         requireAudioLanguage: Boolean = false) = withContext(Dispatchers.Main.immediate) { withTimeout(12_000) {
+        val expectsAudio = request.selectionJson.takeIf { it.isNotBlank() }
+            ?.let { runCatching { nativeSelection(it).expectsAudio() }.getOrDefault(false) } == true
         val media = mediaFactory(context, request)
         val player = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request.referer == CineJoyNativeCatalog.REFERER }))
@@ -102,7 +104,8 @@ internal object StartupStreamCache {
             }
             val groups=player.currentTracks.groups
             check(groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }) { "No playable video" }
-            check(groups.none { it.type == C.TRACK_TYPE_AUDIO } || groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }) { "No playable audio" }
+            val audioGroups = groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            check(audioGroups.any { it.isSelected } || !expectsAudio && audioGroups.isEmpty()) { "No playable audio" }
             if (requireAudioLanguage) {
                 val labels = supportedAudioLanguages(player.currentTracks)
                 check(audioLanguage in labels || labels == listOf("")) { "Requested soundtrack unavailable" }
