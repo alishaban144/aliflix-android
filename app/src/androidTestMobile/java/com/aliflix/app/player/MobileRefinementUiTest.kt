@@ -69,7 +69,7 @@ class MobileRefinementUiTest {
         compose.onNodeWithText("Time Offset").assertDoesNotExist()
     }
 
-    @Test fun subtitleShortcutOnlyShowsTracksAndSearchWhileMoreRetainsAdvancedSettings() {
+    @Test fun subtitleShortcutShowsSyncTracksAndSearchWhileMoreRetainsAdvancedSettings() {
         var loading by mutableStateOf(false)
         var tracks by mutableStateOf(listOf(track("a","Release A")))
         var uploaded by mutableStateOf(emptyList<SubtitleTrack>())
@@ -90,7 +90,9 @@ class MobileRefinementUiTest {
         compose.onNodeWithContentDescription("Subtitles").performClick()
         compose.onNodeWithText("SUBTITLE SIZE").assertIsDisplayed()
         compose.onNodeWithText("More Subtitles").performScrollTo().assertIsDisplayed()
-        for (text in listOf("AUDIO","SUBTITLE SYNC","Sync with Audio","Time Offset","BACKGROUND OPACITY"))
+        compose.onNodeWithText("SUBTITLE SYNC").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Sync with Audio").performScrollTo().assertIsDisplayed()
+        for (text in listOf("AUDIO","Time Offset","BACKGROUND OPACITY"))
             compose.onNodeWithText(text).assertDoesNotExist()
         compose.onNodeWithText("Search").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1,searches); assertTrue(loading); loading = false; tracks = listOf(track("b","Release B")) }
