@@ -49,6 +49,9 @@ internal data class SyncResult(
  */
 internal object SubtitleAudioSyncEngine {
     const val MAX_OFFSET_SECONDS = 600.0
+    // Similar speech cadences across distant scenes are easy to confuse. Use
+    // the wider search only when an independent transcript or reference can anchor it.
+    const val UNVERIFIED_OFFSET_RADIUS_SECONDS = 30.0
     private const val COARSE_HZ = 10
     private const val FINE_HZ = SPEECH_HZ // 50 Hz = 20 ms
     private const val FINE_RADIUS_SECONDS = 2.5

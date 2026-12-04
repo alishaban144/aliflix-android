@@ -3,6 +3,7 @@ package com.aliflix.app.player
 import com.aliflix.app.model.PlaybackSelection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -44,6 +45,7 @@ internal object SubtitleCandidateSyncResolver {
         mediaDurationSeconds: Double,
         allowLocalScene: Boolean,
         cancelled: () -> Unit = {},
+        allowAcoustic: Boolean = true,
     ): SyncResult? {
         if (cues.size < 4) return null
 
@@ -109,6 +111,8 @@ internal object SubtitleCandidateSyncResolver {
             }
         }
 
+        if (!allowAcoustic) return null
+
         // D. Clean Whisper speech-activity cadence windows (music/choir stripped).
         if (whisperWindows.isNotEmpty()) {
             val span = if (whisperWindows.size >= 2) {
@@ -122,6 +126,7 @@ internal object SubtitleCandidateSyncResolver {
                     windows = whisperWindows,
                     currentPositionSeconds = positionSeconds,
                     mediaDurationSeconds = mediaDurationSeconds,
+                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                     allowLocalSceneFallback = allowLocalScene,
                     requireWideSpan = wide && !allowLocalScene,
                 ),
@@ -143,6 +148,7 @@ internal object SubtitleCandidateSyncResolver {
                     windows = acousticWindows,
                     currentPositionSeconds = positionSeconds,
                     mediaDurationSeconds = mediaDurationSeconds,
+                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                     allowLocalSceneFallback = allowLocalScene,
                     requireWideSpan = false,
                 ),
@@ -225,56 +231,67 @@ internal object SubtitleCandidateSyncResolver {
         var bestSwitch: Resolution? = null
         var bestRank = -1.0
 
-        for (track in candidates) {
-            cancelled()
-            val cues = try {
-                withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty()
-            } catch (c: CancellationException) {
-                throw c
-            } catch (_: Exception) {
-                emptyList()
+        withTimeoutOrNull(6_000) {
+            val downloads = candidates.map { track ->
+                async {
+                    try {
+                        withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
             }
-            if (cues.size < minDialogueCues) continue
-            if (canonicalCaption.isNotBlank() && !subtitleLanguageIsPlausible(cues, canonicalCaption)) continue
-            if (selection != null && mediaDurationSeconds.isFinite() && mediaDurationSeconds > 180.0 &&
-                !automaticCaptionCoversMovie(cues, selection, (mediaDurationSeconds * 1000).toLong())
-            ) {
-                continue
-            }
-            val evaluated = withContext(Dispatchers.Default) {
-                evaluateCues(
-                    cues = cues,
-                    sameLanguageAsSpoken = sameLang,
-                    whisperClips = whisperClips,
-                    whisperWindows = whisperWindows,
-                    acousticWindows = acousticWindows,
-                    verifiedRefs = verifiedRefs,
-                    existingReferences = existingReferences,
-                    positionSeconds = positionSeconds,
-                    mediaDurationSeconds = mediaDurationSeconds,
-                    allowLocalScene = false,
-                    cancelled = cancelled,
-                )
-            } ?: continue
+            try {
+                for ((track, download) in candidates.zip(downloads)) {
+                    cancelled()
+                    val cues = download.await()
+                    if (cues.size < minDialogueCues) continue
+                    if (canonicalCaption.isNotBlank() && !subtitleLanguageIsPlausible(cues, canonicalCaption)) continue
+                    if (selection != null && mediaDurationSeconds.isFinite() && mediaDurationSeconds > 180.0 &&
+                        !automaticCaptionCoversMovie(cues, selection, (mediaDurationSeconds * 1000).toLong())
+                    ) {
+                        continue
+                    }
+                    val evaluated = withContext(Dispatchers.Default) {
+                        evaluateCues(
+                            cues = cues,
+                            sameLanguageAsSpoken = sameLang,
+                            whisperClips = whisperClips,
+                            whisperWindows = whisperWindows,
+                            acousticWindows = acousticWindows,
+                            verifiedRefs = verifiedRefs,
+                            existingReferences = existingReferences,
+                            positionSeconds = positionSeconds,
+                            mediaDurationSeconds = mediaDurationSeconds,
+                            allowLocalScene = false,
+                            cancelled = cancelled,
+                        )
+                    } ?: continue
 
-            val corr = evaluated.correction ?: continue
-            // Strongly prefer a candidate already at near-zero shift (same edition) or unit rate over an off-cut file.
-            val rank = evaluated.score * 2.0 +
-                (if (abs(corr.offset) <= 2.0) 1.5 else 0.0) +
-                (if (abs(corr.rate - 1.0) < 0.0002) 0.5 else 0.0) -
-                (if (track.hearingImpaired) 0.1 else 0.0)
-            if (rank > bestRank) {
-                bestRank = rank
-                bestSwitch = Resolution(
-                    result = evaluated.copy(reason = "${evaluated.reason}_switched"),
-                    switchedTrack = track,
-                    switchedCues = cues,
-                )
-                // Instant early exit if this candidate already matches almost dead-on cleanly.
-                if (evaluated.score >= 0.85 && abs(corr.offset) <= 3.0) break
+                    val corr = evaluated.correction ?: continue
+                    // Strongly prefer a candidate already at near-zero shift (same edition) or unit rate over an off-cut file.
+                    val rank = evaluated.score * 2.0 +
+                        (if (abs(corr.offset) <= 2.0) 1.5 else 0.0) +
+                        (if (abs(corr.rate - 1.0) < 0.0002) 0.5 else 0.0) -
+                        (if (track.hearingImpaired) 0.1 else 0.0)
+                    if (rank > bestRank) {
+                        bestRank = rank
+                        bestSwitch = Resolution(
+                            result = evaluated.copy(reason = "${evaluated.reason}_switched"),
+                            switchedTrack = track,
+                            switchedCues = cues,
+                        )
+                        // Instant early exit if this candidate already matches almost dead-on cleanly.
+                        if (evaluated.score >= 0.85 && abs(corr.offset) <= 3.0) break
+                    }
+                }
+            } finally {
+                downloads.forEach { it.cancel() }
             }
         }
-        if (bestSwitch != null) return bestSwitch
+        bestSwitch?.let { return it }
 
         // 3. Final rescue: playhead-local fit on the active subtitle track.
         val activeLocal = withContext(Dispatchers.Default) {

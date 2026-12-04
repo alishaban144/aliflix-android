@@ -621,7 +621,7 @@ internal object FuzzyTranscriptAligner {
                         cues = targetCues,
                         windows = refWindows,
                         mediaDurationSeconds = lastT + 10.0,
-                        maxOffsetSeconds = 600.0,
+                        maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                         allowLocalSceneFallback = false,
                         requireWideSpan = refSpan >= 180.0 && refWindows.size >= 4,
                     ),

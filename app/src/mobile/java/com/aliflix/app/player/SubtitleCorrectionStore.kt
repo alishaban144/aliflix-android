@@ -6,9 +6,8 @@ import org.json.JSONArray
 import java.security.MessageDigest
 import java.net.URI
 
-// v4 includes all-known-scene and early-drift verification. Never replay a
-// correction accepted by v3's weaker confidence gates after upgrading.
-internal const val SUBTITLE_CORRECTION_SCHEMA = 4
+// Recheck older automatic corrections after bounding unverified audio offsets.
+internal const val SUBTITLE_CORRECTION_SCHEMA = 5
 
 private val transientSyncField = Regex("(?i)^(headers|token|.*token.*|auth|authorization|cookie|expires?|exp|signature|sig|policy|key-pair-id|hdnea|hdnts|x-amz-.*|x-goog-.*)$")
 

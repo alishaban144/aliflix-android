@@ -201,6 +201,21 @@ class MultilingualAudioSyncStressTest {
     }
 
     @Test
+    fun largeAcousticMatchDoesNotCertifyUnrelatedCaptionTiming() {
+        val cues = synthDialogue(seed = 42, durationSeconds = 3000.0, language = "ar")
+        val windows = renderAudioWindows(cues, listOf(400.0 to 428.0, 1200.0 to 1228.0, 2100.0 to 2128.0),
+            offset = -183.0, seed = 99)
+        val unconstrained = SubtitleAudioSyncEngine.align(SyncRequest(cues, windows, mediaDurationSeconds = 3000.0))
+        assertEquals(-183.0, requireNotNull(unconstrained.correction).offset, .35)
+        val verified = SubtitleCandidateSyncResolver.evaluateCues(
+            cues, sameLanguageAsSpoken = false, whisperClips = emptyList(), whisperWindows = emptyList(),
+            acousticWindows = windows, verifiedRefs = emptyList(), existingReferences = emptyList(),
+            positionSeconds = 410.0, mediaDurationSeconds = 3000.0, allowLocalScene = false,
+        )
+        assertNull(verified)
+    }
+
+    @Test
     fun uncaptionedMusicalWindowDoesNotFalselyVetoCleanMatch() {
         val cues = synthDialogue(seed = 77, durationSeconds = 2400.0, language = "de")
         val anchors = listOf(300.0 to 322.0, 900.0 to 922.0, 1500.0 to 1522.0, 2000.0 to 2022.0)

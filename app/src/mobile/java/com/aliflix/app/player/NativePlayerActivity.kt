@@ -3006,6 +3006,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     currentPositionSeconds = position,
                                     mediaDurationSeconds = knownDuration,
                                     completeReference = embeddedRef,
+                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                     allowLocalSceneFallback = false,
                                     requireWideSpan = longMedia,
                                 ),
@@ -3051,6 +3052,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         currentPositionSeconds = currentPos,
                                         mediaDurationSeconds = effectiveDur,
                                         completeReference = embeddedRef,
+                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                         allowLocalSceneFallback = false,
                                         requireWideSpan = awaitMoreAnchors,
                                     ),
@@ -3080,6 +3082,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     currentPositionSeconds = relaxedPos,
                                     mediaDurationSeconds = knownDuration,
                                     completeReference = embeddedRef,
+                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                     allowLocalSceneFallback = false,
                                     requireWideSpan = false,
                                 ),
@@ -3177,125 +3180,155 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         } else null
                     } else null
 
+                    if (directHitOnActive?.correction != null) {
+                        return@run SubtitleCandidateSyncResolver.Resolution(result = directHitOnActive)
+                    }
+                    val preparedReferences = syncReferences
+                    if ((verifiedRefs.isNotEmpty() || preparedReferences.isNotEmpty()) && whisperClips.isNotEmpty()) {
+                        val matched = withContext(Dispatchers.Default) {
+                            val context = currentCoroutineContext()
+                            SubtitleCandidateSyncResolver.evaluateCues(
+                                cues = originals,
+                                sameLanguageAsSpoken = canonicalCaptionLang.equals(detectedSpokenLang, ignoreCase = true),
+                                whisperClips = whisperClips,
+                                whisperWindows = whisperWindows,
+                                acousticWindows = latestWindows,
+                                verifiedRefs = verifiedRefs,
+                                existingReferences = preparedReferences,
+                                positionSeconds = currentPos,
+                                mediaDurationSeconds = knownDuration,
+                                allowLocalScene = false,
+                                cancelled = { context.ensureActive(); deadlineCheck() },
+                                allowAcoustic = false,
+                            )
+                        }
+                        if (matched != null) return@run SubtitleCandidateSyncResolver.Resolution(result = matched)
+                    }
+
                     val refLangPool = listOfNotNull(
                         detectedSpokenLang?.lowercase()?.takeIf { it.length == 2 },
                         canonicalSubtitleLanguageCode(originalLang).lowercase().takeIf { it.length == 2 },
                     ).distinct()
-                    if (directHitOnActive == null &&
-                        verifiedRefs.isEmpty() &&
+                    if (verifiedRefs.isEmpty() &&
                         currentSel != null &&
                         currentSel.media.id > 0 &&
                         refLangPool.isNotEmpty() &&
                         (whisperClips.isNotEmpty() || latestWindows.isNotEmpty())
                     ) {
-                        val repo = SubtitleRepository()
-                        val activeTok = ui.activeSubtitleTrack?.downloadToken?.takeIf { it.isNotBlank() }
-                        val spokenCandidates = coroutineScope {
-                            val fp = scanRequest?.let { req ->
-                                withTimeoutOrNull(1_500) { subtitleVideoFingerprint(this@NativePlayerActivity, req) }
-                            }
-                            val flixerJob = async {
-                                withTimeoutOrNull(3_500) {
-                                    runCatching { FlixerSubtitleRepository.tracks(currentSel) }.getOrDefault(emptyList())
-                                }.orEmpty()
-                            }
-                            val remoteJobs = refLangPool.map { langCode ->
-                                async {
+                        withTimeoutOrNull(5_000) {
+                            val repo = SubtitleRepository()
+                            val activeTok = ui.activeSubtitleTrack?.downloadToken?.takeIf { it.isNotBlank() }
+                            val spokenCandidates = coroutineScope {
+                                val fp = scanRequest?.let { req ->
+                                    withTimeoutOrNull(1_500) { subtitleVideoFingerprint(this@NativePlayerActivity, req) }
+                                }
+                                val flixerJob = async {
                                     withTimeoutOrNull(3_500) {
-                                        repo.search(currentSel, preferredLanguage = langCode, fingerprint = fp)
-                                            .getOrDefault(emptyList())
+                                        runCatching { FlixerSubtitleRepository.tracks(currentSel) }.getOrDefault(emptyList())
                                     }.orEmpty()
                                 }
-                            }
-                            val combined = normalizeMobileSubtitleTracks(
-                                ui.subtitleTracks + flixerJob.await() + remoteJobs.flatMap { it.await() },
-                            )
-                            refLangPool.flatMap { langCode ->
-                                val pool = mobileSubtitleCandidates(
-                                    combined,
-                                    langCode,
-                                    currentSel.seasonNumber,
-                                    currentSel.episodeNumber,
-                                    currentSel.media.title,
+                                val remoteJobs = refLangPool.map { langCode ->
+                                    async {
+                                        withTimeoutOrNull(3_500) {
+                                            repo.search(currentSel, preferredLanguage = langCode, fingerprint = fp)
+                                                .getOrDefault(emptyList())
+                                        }.orEmpty()
+                                    }
+                                }
+                                val combined = normalizeMobileSubtitleTracks(
+                                    ui.subtitleTracks + flixerJob.await() + remoteJobs.flatMap { it.await() },
                                 )
-                                rankCompleteSubtitleCandidates(pool, videoFrameRate)
-                            }
-                                .distinctBy { it.downloadToken.ifBlank { it.id } }
-                                .filterNot {
-                                    (activeTok != null && it.downloadToken == activeTok) ||
-                                        it.releaseName.contains("forced", ignoreCase = true) ||
-                                        it.fileName.contains("forced", ignoreCase = true)
+                                refLangPool.flatMap { langCode ->
+                                    val pool = mobileSubtitleCandidates(
+                                        combined,
+                                        langCode,
+                                        currentSel.seasonNumber,
+                                        currentSel.episodeNumber,
+                                        currentSel.media.title,
+                                    )
+                                    rankCompleteSubtitleCandidates(pool, videoFrameRate)
                                 }
-                                .sortedBy { it.hearingImpaired }
-                                .take(6)
-                        }
-                        for (refTrack in spokenCandidates) {
-                            deadlineCheck()
-                            if (isFencedOut()) throw CancellationException("audio_sync_identity")
-                            val refCues = withTimeoutOrNull(2_500) {
-                                repo.download(refTrack, currentSel).getOrNull()
-                            }.orEmpty()
-                            if (refCues.size < 20) continue
-                            if (longMedia && !automaticCaptionCoversMovie(refCues, currentSel, (knownDuration * 1000).toLong())) continue
-                            val refLang = canonicalSubtitleLanguageCode(refTrack.languageCode)
-                            val spokenMatch = !detectedSpokenLang.isNullOrBlank() &&
-                                refLang.equals(detectedSpokenLang, ignoreCase = true)
-                            val matchedRef = withContext(Dispatchers.Default) {
-                                val ctx = currentCoroutineContext()
-                                val can = { ctx.ensureActive(); deadlineCheck() }
-                                var match: SyncResult? = if (whisperClips.isNotEmpty() && spokenMatch) {
-                                    FuzzyTranscriptAligner.alignWordsToCues(
-                                        cues = refCues,
-                                        clips = whisperClips,
-                                        currentPositionSeconds = currentPos,
-                                        requireWideClock = hasWideWhisperSpan,
-                                        cancelled = can,
-                                    ) ?: if (hasWideWhisperSpan) {
-                                        FuzzyTranscriptAligner.alignWordsToCues(
-                                            cues = refCues,
-                                            clips = whisperClips,
-                                            currentPositionSeconds = currentPos,
-                                            requireWideClock = false,
-                                            cancelled = can,
-                                        )
-                                    } else null
-                                } else null
-                                if (match?.correction == null && whisperWindows.isNotEmpty()) {
-                                    match = SubtitleAudioSyncEngine.align(
-                                        SyncRequest(
-                                            cues = refCues,
-                                            windows = whisperWindows,
-                                            currentPositionSeconds = currentPos,
-                                            mediaDurationSeconds = knownDuration,
-                                            allowLocalSceneFallback = false,
-                                            requireWideSpan = false,
-                                        ),
-                                        cancelled = can,
-                                    ).takeIf { it.status == SyncStatus.SYNCED && it.correction != null }
-                                }
-                                if (match?.correction == null && latestWindows.isNotEmpty()) {
-                                    match = SubtitleAudioSyncEngine.align(
-                                        SyncRequest(
-                                            cues = refCues,
-                                            windows = latestWindows,
-                                            currentPositionSeconds = currentPos,
-                                            mediaDurationSeconds = knownDuration,
-                                            allowLocalSceneFallback = false,
-                                            requireWideSpan = false,
-                                        ),
-                                        cancelled = can,
-                                    ).takeIf { it.status == SyncStatus.SYNCED && it.correction != null }
-                                }
-                                match
+                                    .distinctBy { it.downloadToken.ifBlank { it.id } }
+                                    .filterNot {
+                                        (activeTok != null && it.downloadToken == activeTok) ||
+                                            it.releaseName.contains("forced", ignoreCase = true) ||
+                                            it.fileName.contains("forced", ignoreCase = true)
+                                    }
+                                    .sortedBy { it.hearingImpaired }
+                                    .take(6)
                             }
-                            matchedRef?.correction?.let { corr ->
-                                verifiedRefs.add(SubtitleCandidateSyncResolver.VerifiedSpokenReference(refCues, corr))
+                            val files = spokenCandidates.map { refTrack ->
+                                async { withTimeoutOrNull(2_500) { repo.download(refTrack, currentSel).getOrNull() }.orEmpty() }
                             }
-                            val strongBreak = matchedRef?.let {
-                                it.status == SyncStatus.SYNCED &&
-                                    (it.reason.contains("verified_offset") || it.reason.startsWith("asr_fuzzy"))
-                            } == true
-                            if (verifiedRefs.size >= 2 || strongBreak) break
+                            try {
+                                for ((refTrack, file) in spokenCandidates.zip(files)) {
+                                    deadlineCheck()
+                                    if (isFencedOut()) throw CancellationException("audio_sync_identity")
+                                    val refCues = file.await()
+                                    if (refCues.size < 20) continue
+                                    if (longMedia && !automaticCaptionCoversMovie(refCues, currentSel, (knownDuration * 1000).toLong())) continue
+                                    val refLang = canonicalSubtitleLanguageCode(refTrack.languageCode)
+                                    val spokenMatch = !detectedSpokenLang.isNullOrBlank() &&
+                                        refLang.equals(detectedSpokenLang, ignoreCase = true)
+                                    val matchedRef = withContext(Dispatchers.Default) {
+                                        val ctx = currentCoroutineContext()
+                                        val can = { ctx.ensureActive(); deadlineCheck() }
+                                        var match: SyncResult? = if (whisperClips.isNotEmpty() && spokenMatch) {
+                                            FuzzyTranscriptAligner.alignWordsToCues(
+                                                cues = refCues,
+                                                clips = whisperClips,
+                                                currentPositionSeconds = currentPos,
+                                                requireWideClock = hasWideWhisperSpan,
+                                                cancelled = can,
+                                            ) ?: if (hasWideWhisperSpan) {
+                                                FuzzyTranscriptAligner.alignWordsToCues(
+                                                    cues = refCues,
+                                                    clips = whisperClips,
+                                                    currentPositionSeconds = currentPos,
+                                                    requireWideClock = false,
+                                                    cancelled = can,
+                                                )
+                                            } else null
+                                        } else null
+                                        if (match?.correction == null && whisperWindows.isNotEmpty()) {
+                                            match = SubtitleAudioSyncEngine.align(
+                                                SyncRequest(
+                                                    cues = refCues,
+                                                    windows = whisperWindows,
+                                                    currentPositionSeconds = currentPos,
+                                                    mediaDurationSeconds = knownDuration,
+                                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
+                                                    allowLocalSceneFallback = false,
+                                                    requireWideSpan = false,
+                                                ),
+                                                cancelled = can,
+                                            ).takeIf { it.status == SyncStatus.SYNCED && it.correction != null }
+                                        }
+                                        if (match?.correction == null && latestWindows.isNotEmpty()) {
+                                            match = SubtitleAudioSyncEngine.align(
+                                                SyncRequest(
+                                                    cues = refCues,
+                                                    windows = latestWindows,
+                                                    currentPositionSeconds = currentPos,
+                                                    mediaDurationSeconds = knownDuration,
+                                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
+                                                    allowLocalSceneFallback = false,
+                                                    requireWideSpan = false,
+                                                ),
+                                                cancelled = can,
+                                            ).takeIf { it.status == SyncStatus.SYNCED && it.correction != null }
+                                        }
+                                        match
+                                    }
+                                    matchedRef?.correction?.let { corr ->
+                                        verifiedRefs.add(SubtitleCandidateSyncResolver.VerifiedSpokenReference(refCues, corr))
+                                    }
+                                    val strongBreak = matchedRef?.reason?.startsWith("asr_fuzzy") == true && !matchedRef.isLocalSceneOnly
+                                    if (verifiedRefs.size >= 2 || strongBreak) break
+                                }
+                            } finally {
+                                files.forEach { it.cancel() }
+                            }
                         }
                     }
 
@@ -3377,6 +3410,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     currentPositionSeconds = localFallbackPos,
                                     mediaDurationSeconds = knownDuration,
                                     completeReference = embeddedRef,
+                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                     allowLocalSceneFallback = true,
                                     requireWideSpan = false,
                                 ),
@@ -3399,6 +3433,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     currentPositionSeconds = acousticFallbackPos,
                                     mediaDurationSeconds = knownDuration,
                                     completeReference = embeddedRef,
+                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                     allowLocalSceneFallback = true,
                                     requireWideSpan = false,
                                 ),
