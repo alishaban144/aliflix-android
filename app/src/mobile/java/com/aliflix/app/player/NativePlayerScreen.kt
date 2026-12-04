@@ -255,6 +255,7 @@ internal fun NativePlayerScreen(
     onResumeClicked: () -> Unit = {},
     onResumeRequested: (() -> Unit)? = null,
     onRetry: () -> Unit = {},
+    onOpenOfficialPlayback: (String) -> Unit = {},
     onVerifyProvider: () -> Unit = {},
     onWatchTogether: () -> Unit = {},
     onTalk: () -> Unit = {},
@@ -610,6 +611,7 @@ internal fun NativePlayerScreen(
         // In-Player Failure / Error Card (Keeping user inside player)
         if (state.error != null && !preparing) {
             val chooseSource = state.error == ONLINE_SOURCES_UNAVAILABLE
+            val officialPlayback = if (chooseSource && !state.isLocalMedia) officialPlaybackLink(state.playbackSelection) else null
             Surface(
                 modifier = Modifier.align(Alignment.Center).padding(24.dp).widthIn(max = 440.dp),
                 shape = RoundedCornerShape(20.dp),
@@ -626,6 +628,11 @@ internal fun NativePlayerScreen(
                             tint = if (state.verificationRequired) AliflixAccentSecondary else AliflixError, modifier = Modifier.size(42.dp))
                         Text(if (state.verificationRequired) "Verify streaming source" else "Playback Problem", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         Text(state.error, color = Color.White.copy(alpha = 0.75f), textAlign = TextAlign.Center, fontSize = 13.sp)
+                    }
+                    if (officialPlayback != null) {
+                        FilledTonalButton(onClick = { onOpenOfficialPlayback(officialPlayback.url) }) {
+                            Text("Watch on ${officialPlayback.provider}")
+                        }
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -644,7 +651,7 @@ internal fun NativePlayerScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Streaming source", color = Color.White, fontSize = 13.sp)
                         }
-                        Button(
+                        if (officialPlayback == null) Button(
                             onClick = if (state.verificationRequired) onVerifyProvider else onRetry,
                             colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
                             shape = RoundedCornerShape(12.dp)
@@ -1100,7 +1107,6 @@ internal fun NativePlayerScreen(
                         val syncing = state.audioSyncState == "Syncing…"
                         val synced = state.audioSyncState == "Synced" && state.audioSyncApplied
                         val failed = state.audioSyncState != null && !syncing && !synced
-                        val failedLabel = if (state.audioSyncState == "No dialogue") "No dialogue" else "Retry"
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 Modifier.fillMaxWidth(),
@@ -1121,7 +1127,6 @@ internal fun NativePlayerScreen(
                                     when {
                                         syncing -> com.aliflix.app.ui.common.AliflixSyncBars(Modifier.size(22.dp, 26.dp))
                                         synced -> Icon(Icons.Filled.Check, null, Modifier.size(18.dp))
-                                        failed -> Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
                                         else -> Icon(Icons.Rounded.GraphicEq, null, Modifier.size(20.dp))
                                     }
                                     Spacer(Modifier.width(10.dp))
@@ -1129,7 +1134,6 @@ internal fun NativePlayerScreen(
                                         text = when {
                                             syncing -> "Syncing…"
                                             synced -> "Synced"
-                                            failed -> failedLabel
                                             else -> "Sync with Audio"
                                         },
                                         fontSize = 13.sp,
@@ -1179,7 +1183,7 @@ internal fun NativePlayerScreen(
                                 }
                             }
                         }
-                        if (sheet == "Audio & subtitles") {
+                        if (sheet == "Audio & subtitles" || failed && state.audioSyncAvailable) {
                             AliflixSubtitleOffsetCard(
                                 tenths = settings.subtitleDelayTenths,
                                 onStep = onSubtitleDelayStep,

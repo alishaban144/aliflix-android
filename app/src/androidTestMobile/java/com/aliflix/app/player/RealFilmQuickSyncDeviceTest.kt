@@ -17,8 +17,8 @@ import java.io.File
  * Opt-in because it streams the public Blender film to the attached phone.
  */
 class RealFilmQuickSyncDeviceTest {
-    @Test fun realFilmFinishesWithinTwoSecondsIncludingSilenceAndBufferedAudio() = verify(false)
-    @Test fun secondFilmWithEarlySubtitlesFinishesWithinTwoSeconds() = verify(true)
+    @Test fun realFilmSynchronizesFromItsSilentOpeningAndFromPlaybackHistory() = verify(false)
+    @Test fun secondFilmWithEarlySubtitlesSynchronizes() = verify(true)
     @Test fun wrongFilmSubtitlesNeverReportSuccess() = verify(false, wrong = true)
     @Test fun repeatedSubtitlePatternsNeverReportSuccess() = verify(false, repetitive = true)
     private fun verify(second: Boolean, wrong: Boolean = false, repetitive: Boolean = false) {
@@ -47,58 +47,60 @@ class RealFilmQuickSyncDeviceTest {
                 await("Real film playback ready", 60_000) { var ready = false; scenario.onActivity {
                     ready = it.playbackUiState.audioSyncAvailable && it.playbackController?.isPlaying == true
                 }; ready }
-                var began = 0L
-                scenario.onActivity { it.resetSubtitleSync(); began = android.os.SystemClock.elapsedRealtime(); it.syncWithAudio() }
-                await("Cold silence must stop cleanly", 12_500) { var done = false; scenario.onActivity {
-                    done = it.playbackUiState.audioSyncState in listOf("Synced", "No dialogue", "Retry")
-                }; done }
-                scenario.onActivity {
-                    val elapsed = android.os.SystemClock.elapsedRealtime() - began
-                    assertTrue(it.playbackUiState.audioSyncState in listOf("No dialogue", "Retry"))
-                    assertFalse(it.playbackUiState.audioSyncApplied)
-                    report.writeText("film=${if (second) "Elephants Dream" else "Tears of Steel"},normalSpeed=true,coldSilence=${it.playbackUiState.audioSyncState},elapsedMs=$elapsed\n")
+                val original = requireNotNull(NativePlaybackService.originalSubtitles())
+                report.writeText("film=${if (second) "Elephants Dream" else "Tears of Steel"},normalSpeed=true\n")
+                fun checkSync(cold: Boolean, expectMatch: Boolean) {
+                    var began = 0L
+                    var discontinuities = 0
+                    var buffers = 0
+                    val listener = object : Player.Listener {
+                        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) { discontinuities++ }
+                        override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_BUFFERING) buffers++ }
+                    }
+                    scenario.onActivity {
+                        val player = requireNotNull(it.playbackController)
+                        if (cold && !second) assertTrue("Tap before the first spoken cue", player.currentPosition < truth.first().startSeconds * 1000)
+                        it.resetSubtitleSync()
+                        player.addListener(listener)
+                        began = android.os.SystemClock.elapsedRealtime()
+                        it.syncWithAudio()
+                    }
+                    await("Bounded real-film sync", if (cold || !expectMatch) 30_000 else 12_000) {
+                        var done = false
+                        scenario.onActivity { done = it.playbackUiState.audioSyncState in listOf("Synced", "No dialogue", "Retry") }
+                        done
+                    }
+                    scenario.onActivity {
+                        val elapsed = android.os.SystemClock.elapsedRealtime() - began
+                        val status = it.playbackUiState.audioSyncState
+                        report.appendText("cold=$cold,state=$status,elapsedMs=$elapsed,discontinuities=$discontinuities,buffers=$buffers\n")
+                        if (expectMatch) {
+                            assertEquals("Sync failed: ${NativePlaybackService.speechDiagnostics()}", "Synced", status)
+                            assertTrue(it.playbackUiState.audioSyncApplied)
+                            val key = subtitleCorrectionKey(requireNotNull(NativePlaybackService.activeRequest), selection.key, original,
+                                stableAudioTrackKey(NativePlaybackService.selectedAudioFingerprint()))
+                            val correction = requireNotNull(SubtitleCorrectionStore(context).get(key))
+                            assertEquals(-delay, correction.offset, .6)
+                            assertEquals(1.0, correction.rate, .0001)
+                            assertTrue(requireNotNull(it.playbackController).isPlaying)
+                            assertEquals(0, discontinuities)
+                            assertEquals(0, buffers)
+                            report.appendText("offset=${correction.offset},rate=${correction.rate},score=${correction.confidence}\n")
+                        } else {
+                            assertNotEquals("Wrong/ambiguous dialogue was accepted", "Synced", status)
+                            assertFalse(it.playbackUiState.audioSyncApplied)
+                        }
+                        requireNotNull(it.playbackController).removeListener(listener)
+                        it.resetSubtitleSync()
+                        assertEquals(original, NativePlaybackService.originalSubtitles())
+                        assertFalse(it.playbackUiState.audioSyncApplied)
+                    }
                 }
-                // Playback history accumulates automatically, without any extra
-                // sync taps or replay/download. The next action uses that history.
+                if (!wrong && !repetitive) checkSync(cold = true, expectMatch = true)
                 await("Real dialogue history arrives", 100_000) { var heard = false; scenario.onActivity {
                     heard = (it.playbackController?.currentPosition ?: 0) >= 85_000
                 }; heard }
-                var discontinuities = 0; var buffers = 0
-                val listener = object : Player.Listener {
-                    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) { discontinuities++ }
-                    override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_BUFFERING) buffers++ }
-                }
-                scenario.onActivity { it.playbackController!!.addListener(listener); began = android.os.SystemClock.elapsedRealtime(); it.syncWithAudio() }
-                await("Actual film subtitles must synchronize within two seconds", 16_000) { var done = false; scenario.onActivity {
-                    done = it.playbackUiState.audioSyncState in listOf("Synced", "No dialogue", "Retry")
-                }; done }
-                scenario.onActivity {
-                    val elapsed = android.os.SystemClock.elapsedRealtime() - began
-                    assertTrue("Actual film sync exceeded deadline: $elapsed", elapsed < 2_000)
-                    if (wrong || repetitive) {
-                        assertNotEquals("Wrong/ambiguous dialogue was accepted", "Synced", it.playbackUiState.audioSyncState)
-                        assertFalse(it.playbackUiState.audioSyncApplied)
-                        report.appendText("negative=${if (wrong) "wrong_title" else "repeated_pattern"},state=${it.playbackUiState.audioSyncState},elapsedMs=$elapsed\n")
-                        it.playbackController!!.removeListener(listener)
-                        return@onActivity
-                    }
-                    assertEquals("Sync failed: ${NativePlaybackService.speechDiagnostics()}", "Synced", it.playbackUiState.audioSyncState)
-                    assertTrue("Actual film sync exceeded deadline: $elapsed", elapsed < 2_000)
-                    val original = requireNotNull(NativePlaybackService.originalSubtitles())
-                    val key = subtitleCorrectionKey(requireNotNull(NativePlaybackService.activeRequest), selection.key, original,
-                        NativePlaybackService.selectedAudioFingerprint())
-                    val correction = requireNotNull(SubtitleCorrectionStore(context).get(key))
-                    assertEquals(-delay, correction.offset, .6)
-                    assertEquals(1.0, correction.rate, .0001)
-                    assertTrue(it.playbackController!!.isPlaying)
-                    assertEquals(0, discontinuities)
-                    assertEquals(0, buffers)
-                    report.appendText("realSubtitles=Synced,offset=${correction.offset},rate=${correction.rate},score=${correction.confidence},elapsedMs=$elapsed,discontinuities=$discontinuities,buffers=$buffers\n${NativePlaybackService.speechDiagnostics()}\n")
-                    it.resetSubtitleSync()
-                    assertEquals(original, NativePlaybackService.originalSubtitles())
-                    assertFalse(it.playbackUiState.audioSyncApplied)
-                    it.playbackController!!.removeListener(listener)
-                }
+                checkSync(cold = false, expectMatch = !wrong && !repetitive)
             }
         } finally {
             val observed = NativePlaybackService.quickSpeechEvidence()

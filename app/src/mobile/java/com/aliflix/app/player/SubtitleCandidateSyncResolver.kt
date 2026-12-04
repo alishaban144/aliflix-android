@@ -3,7 +3,10 @@ package com.aliflix.app.player
 import com.aliflix.app.model.PlaybackSelection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
@@ -86,6 +89,7 @@ internal object SubtitleCandidateSyncResolver {
         if (existingReferences.isNotEmpty() && whisperClips.isNotEmpty()) {
             val flattened = whisperClips.flatten()
             for (ref in existingReferences) {
+                if (ref.targetCues != cues) continue
                 val bridged = TranslatedSubtitleSync.match(
                     reference = ref,
                     heard = flattened,
@@ -185,6 +189,8 @@ internal object SubtitleCandidateSyncResolver {
         fetchSameLanguageCandidates: suspend () -> List<SubtitleTrack>,
         downloadTrack: suspend (SubtitleTrack) -> List<SubtitleCue>,
         cancelled: () -> Unit = {},
+        knownCandidates: List<SubtitleTrack> = emptyList(),
+        candidateBudgetMs: () -> Long = { 6_000L },
     ): Resolution? {
         val sameLang = spokenLanguage.isNullOrBlank() ||
             canonicalSubtitleLanguageCode(captionLanguage).equals(
@@ -214,81 +220,84 @@ internal object SubtitleCandidateSyncResolver {
 
         // 2. Active track failed global sync -> inspect same-language candidates cleanly in background.
         val canonicalCaption = canonicalSubtitleLanguageCode(captionLanguage)
-        val candidates = if (canonicalCaption.isNotBlank()) {
-            runCatching { withTimeoutOrNull(4_500) { fetchSameLanguageCandidates() }.orEmpty() }
-                .getOrDefault(emptyList())
-                .filter { track ->
-                    canonicalSubtitleLanguageCode(track.languageCode) == canonicalCaption &&
-                        track.downloadToken != activeTrackToken &&
-                        !track.releaseName.contains("forced", ignoreCase = true) &&
-                        !track.fileName.contains("forced", ignoreCase = true)
-                }
-                .distinctBy { it.downloadToken }
-                .take(8)
-        } else emptyList()
-
         val minDialogueCues = if (mediaDurationSeconds.isFinite() && mediaDurationSeconds >= 600.0) 40 else 8
         var bestSwitch: Resolution? = null
         var bestRank = -1.0
 
-        withTimeoutOrNull(6_000) {
-            val downloads = candidates.map { track ->
-                async {
-                    try {
-                        withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        emptyList()
+        withTimeoutOrNull(candidateBudgetMs().coerceIn(0L, 6_000L)) {
+            if (canonicalCaption.isBlank()) return@withTimeoutOrNull
+            val downloads = channelFlow {
+                val queued = mutableSetOf<String>()
+                fun enqueue(tracks: List<SubtitleTrack>, limit: Int) {
+                    tracks.asSequence().filter { track ->
+                        canonicalSubtitleLanguageCode(track.languageCode) == canonicalCaption &&
+                            track.downloadToken != activeTrackToken &&
+                            !track.releaseName.contains("forced", ignoreCase = true) &&
+                            !track.fileName.contains("forced", ignoreCase = true) &&
+                            queued.add(track.downloadToken)
+                    }.take(limit).forEach { track ->
+                        launch {
+                            val cues = try {
+                                withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                            send(track to cues)
+                        }
                     }
                 }
-            }
-            try {
-                for ((track, download) in candidates.zip(downloads)) {
-                    cancelled()
-                    val cues = download.await()
-                    if (cues.size < minDialogueCues) continue
-                    if (canonicalCaption.isNotBlank() && !subtitleLanguageIsPlausible(cues, canonicalCaption)) continue
-                    if (selection != null && mediaDurationSeconds.isFinite() && mediaDurationSeconds > 180.0 &&
-                        !automaticCaptionCoversMovie(cues, selection, (mediaDurationSeconds * 1000).toLong())
-                    ) {
-                        continue
-                    }
-                    val evaluated = withContext(Dispatchers.Default) {
-                        evaluateCues(
-                            cues = cues,
-                            sameLanguageAsSpoken = sameLang,
-                            whisperClips = whisperClips,
-                            whisperWindows = whisperWindows,
-                            acousticWindows = acousticWindows,
-                            verifiedRefs = verifiedRefs,
-                            existingReferences = existingReferences,
-                            positionSeconds = positionSeconds,
-                            mediaDurationSeconds = mediaDurationSeconds,
-                            allowLocalScene = false,
-                            cancelled = cancelled,
-                        )
-                    } ?: continue
+                enqueue(knownCandidates, 4)
+                val fresh = try {
+                    withTimeoutOrNull(4_000) { fetchSameLanguageCandidates() }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                enqueue(fresh, 8 - queued.size)
+            }.buffer(8)
+            downloads.firstOrNull { (track, cues) ->
+                cancelled()
+                if (cues.size < minDialogueCues) return@firstOrNull false
+                if (!subtitleLanguageIsPlausible(cues, canonicalCaption)) return@firstOrNull false
+                if (selection != null && mediaDurationSeconds.isFinite() && mediaDurationSeconds > 180.0 &&
+                    !automaticCaptionCoversMovie(cues, selection, (mediaDurationSeconds * 1000).toLong())
+                ) {
+                    return@firstOrNull false
+                }
+                val evaluated = withContext(Dispatchers.Default) {
+                    evaluateCues(
+                        cues = cues,
+                        sameLanguageAsSpoken = sameLang,
+                        whisperClips = whisperClips,
+                        whisperWindows = whisperWindows,
+                        acousticWindows = acousticWindows,
+                        verifiedRefs = verifiedRefs,
+                        existingReferences = emptyList(),
+                        positionSeconds = positionSeconds,
+                        mediaDurationSeconds = mediaDurationSeconds,
+                        allowLocalScene = false,
+                        cancelled = cancelled,
+                    )
+                } ?: return@firstOrNull false
 
-                    val corr = evaluated.correction ?: continue
-                    // Strongly prefer a candidate already at near-zero shift (same edition) or unit rate over an off-cut file.
-                    val rank = evaluated.score * 2.0 +
-                        (if (abs(corr.offset) <= 2.0) 1.5 else 0.0) +
-                        (if (abs(corr.rate - 1.0) < 0.0002) 0.5 else 0.0) -
-                        (if (track.hearingImpaired) 0.1 else 0.0)
-                    if (rank > bestRank) {
-                        bestRank = rank
-                        bestSwitch = Resolution(
-                            result = evaluated.copy(reason = "${evaluated.reason}_switched"),
-                            switchedTrack = track,
-                            switchedCues = cues,
-                        )
-                        // Instant early exit if this candidate already matches almost dead-on cleanly.
-                        if (evaluated.score >= 0.85 && abs(corr.offset) <= 3.0) break
-                    }
+                val corr = evaluated.correction ?: return@firstOrNull false
+                // Strongly prefer a candidate already at near-zero shift (same edition) or unit rate over an off-cut file.
+                val rank = evaluated.score * 2.0 +
+                    (if (abs(corr.offset) <= 2.0) 1.5 else 0.0) +
+                    (if (abs(corr.rate - 1.0) < 0.0002) 0.5 else 0.0) -
+                    (if (track.hearingImpaired) 0.1 else 0.0)
+                if (rank > bestRank) {
+                    bestRank = rank
+                    bestSwitch = Resolution(
+                        result = evaluated.copy(reason = "${evaluated.reason}_switched"),
+                        switchedTrack = track,
+                        switchedCues = cues,
+                    )
                 }
-            } finally {
-                downloads.forEach { it.cancel() }
+                evaluated.score >= 0.85 && abs(corr.offset) <= 3.0
             }
         }
         bestSwitch?.let { return it }

@@ -12,6 +12,13 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 
 class PlaybackSourceFallbackTest {
+    @Test fun officialWatchPageBelongsToTheCorrectArrival() {
+        val arrival = Media(247620, MediaType.MOVIE, "Arrival", year = "2013")
+        assertEquals("https://www.anthillfilms.com/watch/arrival", officialPlaybackLink(PlaybackSelection(arrival))?.url)
+        assertNull(officialPlaybackLink(PlaybackSelection(arrival.copy(id = 329865, year = "2016"))))
+        assertNull(officialPlaybackLink(PlaybackSelection(arrival.copy(type = MediaType.TV))))
+    }
+
     @Test fun shorterSameNamedFilmRejectsAFeatureLengthStream() {
         val selected = PlaybackSelection(Media(247620, MediaType.MOVIE, "Arrival", year = "2013", runtime = "35 min"))
         val range = requireNotNull(nativeDurationRange(selected))

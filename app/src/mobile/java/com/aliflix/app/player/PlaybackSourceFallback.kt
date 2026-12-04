@@ -8,6 +8,13 @@ import kotlinx.coroutines.launch
 
 internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY)
 
+internal data class OfficialPlaybackLink(val provider: String, val url: String)
+
+internal fun officialPlaybackLink(selection: PlaybackSelection?): OfficialPlaybackLink? = when (selection?.media?.key) {
+    "movie:247620" -> OfficialPlaybackLink("Anthill Films", "https://www.anthillfilms.com/watch/arrival")
+    else -> null
+}
+
 internal fun PlaybackSelection.expectsAudio(): Boolean =
     media.originalLanguage.lowercase(java.util.Locale.ROOT) !in setOf("", "und", "zxx", "xx")
 

@@ -6,6 +6,8 @@ import com.aliflix.app.downloads.LocalMediaFilenameParser
 import com.aliflix.app.model.Media
 import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.PlaybackSelection
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -236,7 +238,7 @@ class FuzzyTranscriptAlignerTest {
     }
 
     @Test
-    fun brokenForcedActiveTrackAutomaticallySwitchesToCleanSameLanguageCandidate() = runBlocking {
+    fun cachedCleanCandidateRecoversEvenWhenCatalogueAndHigherRankedDownloadStall() = runBlocking {
         // Broken 19-cue German forced track (only signs, fails global sync)
         val brokenForcedCues = (1..12).map { i ->
             SubtitleCue(i * 400.0, i * 400.0 + 1.5, "Schild $i")
@@ -270,10 +272,12 @@ class FuzzyTranscriptAlignerTest {
             verifiedRefs = emptyList(),
             existingReferences = emptyList(),
             positionSeconds = 265.0,
-            fetchSameLanguageCandidates = { listOf(forcedTrack, wrongTrack, cleanTrack) },
+            knownCandidates = listOf(forcedTrack, wrongTrack, cleanTrack),
+            candidateBudgetMs = { 2_000L },
+            fetchSameLanguageCandidates = { awaitCancellation() },
             downloadTrack = { candidate ->
                 when (candidate.downloadToken) {
-                    "tok-wrong" -> wrongCutDe
+                    "tok-wrong" -> { delay(3_000); wrongCutDe }
                     "tok-clean" -> cleanFullDe
                     else -> brokenForcedCues
                 }

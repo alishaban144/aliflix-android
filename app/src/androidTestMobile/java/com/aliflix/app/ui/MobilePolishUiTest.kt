@@ -28,6 +28,7 @@ import com.aliflix.app.ui.theme.AliflixMobileTheme
 import com.aliflix.app.ui.launch.AliflixLaunchOverlay
 import com.aliflix.app.player.NativePlayerScreen
 import com.aliflix.app.player.NativePlayerUi
+import com.aliflix.app.player.ONLINE_SOURCES_UNAVAILABLE
 import com.aliflix.app.downloads.DownloadSettings
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -226,7 +227,7 @@ class MobilePolishUiTest {
         }
     }
 
-    @Test fun failedAudioMatchOffersAnExplicitRetryWithoutReasonText() {
+    @Test fun unmatchedAudioOffersManualOffsetAndKeepsAutomaticSyncAvailable() {
         var attempts = 0
         compose.setContent { AliflixMobileTheme {
             NativePlayerScreen(NativePlayerUi(title = "Fixture", ready = true,
@@ -234,12 +235,14 @@ class MobilePolishUiTest {
                 audioSyncAvailable = true, audioSyncState = "Couldn't match this dialogue"), null,
                 onSyncWithAudio = { attempts++ })
         } }
-        compose.onNodeWithContentDescription("More").performClick()
-        compose.onNodeWithText("Audio & subtitles").performClick()
+        compose.onNodeWithContentDescription("Subtitles").performClick()
         compose.onNodeWithText("Couldn't match this dialogue").assertDoesNotExist()
-        compose.onNodeWithText("Retry").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Time Offset").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Adjust time offset over video").assertIsDisplayed()
+        compose.onNodeWithText("Sync with Audio").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(1, attempts) }
-        capture("sync-retry.png")
+        capture("sync-manual-offset.png")
     }
 
     @Test fun toolbarSubtitlesSheetExposesEnabledSyncWithoutAProgressBar() {
@@ -253,6 +256,24 @@ class MobilePolishUiTest {
         compose.onNodeWithText("SUBTITLE SYNC").assertIsDisplayed()
         compose.onNodeWithText("Sync with Audio").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(1, attempts) }
+    }
+
+    @Test fun officialWatchPageReplacesTheDeadEndForArrival2013() {
+        var link: String? = null
+        val arrival = Media(247620, MediaType.MOVIE, "Arrival", year = "2013")
+        var media by mutableStateOf(arrival)
+        var error by mutableStateOf<String?>(ONLINE_SOURCES_UNAVAILABLE)
+        compose.setContent { AliflixMobileTheme {
+            NativePlayerScreen(NativePlayerUi(title = media.title, error = error,
+                playbackSelection = PlaybackSelection(media)), null, onOpenOfficialPlayback = { link = it })
+        } }
+        compose.onNodeWithText("Watch on Anthill Films").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.runOnIdle { assertEquals("https://www.anthillfilms.com/watch/arrival", link); error = null }
+        compose.onNodeWithText("Watch on Anthill Films").assertDoesNotExist()
+        compose.runOnIdle { media = arrival.copy(id = 329865, year = "2016"); error = ONLINE_SOURCES_UNAVAILABLE }
+        compose.onNodeWithText("Watch on Anthill Films").assertDoesNotExist()
+        compose.onNodeWithText("Retry").assertIsDisplayed()
     }
 
     @Test fun downloadQualityChoicesMigrateInlineAndPreserveStreamingQuality() {

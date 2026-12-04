@@ -747,6 +747,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         exhaustedSources.clear(); triedServers.clear(); recoveryCount = 0
                         prepareSelection()
                     },
+                    onOpenOfficialPlayback = { url ->
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            getSystemService(android.content.ClipboardManager::class.java)
+                                ?.setPrimaryClip(android.content.ClipData.newPlainText("Watch link", url))
+                        }
+                    },
                     onVerifyProvider = { showProviderVerification = true },
                     onServer = { prepareSelection() },
                     onSelectServer = ::selectServer,
@@ -2971,6 +2979,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 audioSyncRemainingSeconds = null,
             )
             try {
+                val budgetMs = 28_000L
+                val deadline = android.os.SystemClock.elapsedRealtime() + budgetMs
                 val finalResolution = AudioSyncDeadline.run(
                     clock = android.os.SystemClock::elapsedRealtime,
                     onRemaining = {},
@@ -2984,7 +2994,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             )
                         }
                     },
-                    budgetMs = 28_000L,
+                    budgetMs = budgetMs,
                 ) { deadlineCheck ->
                     val audioLang = NativePlaybackService.selectedAudioLanguage()
                     val captionLang = ui.activeSubtitleTrack?.languageCode ?: scanRequest?.subtitleLanguage.orEmpty()
@@ -3052,7 +3062,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         currentPositionSeconds = currentPos,
                                         mediaDurationSeconds = effectiveDur,
                                         completeReference = embeddedRef,
-                                    maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
+                                        maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                                         allowLocalSceneFallback = false,
                                         requireWideSpan = awaitMoreAnchors,
                                     ),
@@ -3346,6 +3356,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             verifiedRefs = verifiedRefs,
                             existingReferences = syncReferences,
                             positionSeconds = currentPos,
+                            knownCandidates = currentSel?.let { current ->
+                                rankCompleteSubtitleCandidates(
+                                    mobileSubtitleCandidates(ui.subtitleTracks, canonicalCaptionLang, current.seasonNumber,
+                                        current.episodeNumber, current.media.title),
+                                    videoFrameRate,
+                                )
+                            }.orEmpty(),
+                            candidateBudgetMs = { deadline - android.os.SystemClock.elapsedRealtime() - 2_000L },
                             fetchSameLanguageCandidates = {
                                 if (currentSel == null || currentSel.media.id <= 0 || canonicalCaptionLang.isBlank()) {
                                     emptyList()
@@ -3368,7 +3386,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         }
                                         a.await() to b.await()
                                     }
-                                    val allTracks = normalizeMobileSubtitleTracks(ui.subtitleTracks + flixer + worker)
+                                    val allTracks = normalizeMobileSubtitleTracks(flixer + worker)
                                     val sameLang = mobileSubtitleCandidates(
                                         allTracks,
                                         canonicalCaptionLang,
