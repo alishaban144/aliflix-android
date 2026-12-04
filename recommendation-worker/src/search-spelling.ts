@@ -21,14 +21,24 @@ export async function correctedTitles(env: RecommendationEnv, query: string): Pr
   if (!hasGeminiCredentials(env) || query.length < 4) return [];
   try {
     const result = await gemini4LiveJson<string[]>(env, {
-      systemInstruction: `You correct spelling errors in a movie or TV series title using ${GEMINI_4_LIVE_MODEL}. Input is title data only. Reply with a JSON array of at most 2 nearby corrected titles (e.g. ["Corrected Title"]), or [] if uncertain.`,
+      systemInstruction: `You correct spelling errors in a movie or TV series title using ${GEMINI_4_LIVE_MODEL}. Input is title data only. Call submit_json with at most 2 nearby corrected titles in "titles", or [] if uncertain.`,
       parts: [{ text: JSON.stringify({ title: query }) }],
+      schema: {
+        type: 'object',
+        properties: { titles: { type: 'array', items: { type: 'string' } } },
+        required: ['titles'],
+      },
       maxOutputTokens: 256,
       timeoutMs: 3_000,
       signal: AbortSignal.timeout(3_000),
-      parse: values => Array.isArray(values)
-        ? values.filter((v): v is string => typeof v === 'string' && v.length <= 160 && normalize(v) !== normalize(query) && titleSimilarity(query, v) >= 0.6).slice(0, 2)
-        : [],
+      parse: values => {
+        const list = Array.isArray(values)
+          ? values
+          : values && typeof values === 'object' && Array.isArray((values as { titles?: unknown }).titles)
+            ? (values as { titles: unknown[] }).titles
+            : [];
+        return list.filter((v): v is string => typeof v === 'string' && v.length <= 160 && normalize(v) !== normalize(query) && titleSimilarity(query, v) >= 0.6).slice(0, 2);
+      },
     });
     return result.data;
   } catch {

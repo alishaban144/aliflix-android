@@ -4,8 +4,8 @@ import type { RecommendationEnv } from './types';
 
 const GEMINI_4_LIVE = 'gemini-4-live';
 
-/** A single bounded tool return via Gemini 4 Live across all 3 Gemini API keys.
- * Uses TEXT response modality + NON_BLOCKING tool declaration + medium thinking. */
+/** A single bounded tool return via Gemini 4 Live across all Gemini API keys.
+ * Uses AUDIO response modality + outputAudioTranscription + NON_BLOCKING tool declaration + low thinking. */
 export async function geminiLiveStructured(env: RecommendationEnv, instruction: string, parts: unknown[], schema: unknown): Promise<unknown> {
  const deadline = AbortSignal.timeout(14000);
  const url = 'https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -64,7 +64,8 @@ async function structuredSocket(socket:WebSocket,deadline:AbortSignal,instructio
   deadline.addEventListener('abort',aborted,{once:true});socket.accept();
   if(deadline.aborted){aborted();return;}
   socket.send(JSON.stringify({setup:{model:`models/${GEMINI_4_LIVE}`,
-   generationConfig:{responseModalities:['TEXT'],maxOutputTokens:3072,thinkingConfig:{thinkingLevel:'low'}},
+   generationConfig:{responseModalities:['AUDIO'],maxOutputTokens:3072,thinkingConfig:{thinkingLevel:'low'}},
+   outputAudioTranscription:{},
    systemInstruction:{parts:[{text:instruction+' Return the compiled result by calling compile_scene_memory exactly once. No extra tools or lookups.'}]},
    tools:[{functionDeclarations:[{name:'compile_scene_memory',description:'Return the evidence-linked scene memory and premise corrections.',behavior:'NON_BLOCKING',parameters:toolSchema(schema)}]}],
   }}));

@@ -63,7 +63,7 @@ export function sceneObserverSetup(scene:ScenePacket) {
   return value;
  };
  const schema=z.toJSONSchema(SceneObservationSchema);delete schema.$schema;
- return {model:`models/${TALK_MODEL}`,generationConfig:{responseModalities:['TEXT'],maxOutputTokens:2400,thinkingConfig:{thinkingLevel:'low'}},
+ return {model:`models/${TALK_MODEL}`,generationConfig:{responseModalities:['AUDIO'],maxOutputTokens:2400,thinkingConfig:{thinkingLevel:'low'}},outputAudioTranscription:{},
   systemInstruction:{parts:[{text:body.systemInstruction.parts[0].text+' Immediately return these observations by calling observe_scene once (or output valid JSON matching: '+JSON.stringify(geminiSceneSchema(schema))+'). Keep at most four short events and a one-sentence summary.'}]},
   tools:[{functionDeclarations:[{name:'observe_scene',description:'Return only evidence-supported observations of the supplied recent scene.',
    behavior:'NON_BLOCKING',parameters:toolSchema(schema)}]}]};

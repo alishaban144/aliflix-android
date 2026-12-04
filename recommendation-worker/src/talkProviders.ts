@@ -122,14 +122,13 @@ export function liveSetup(context: TalkContext) {
   if((context.companionVersion||0)>=12&&upgraded.parameters.properties.bridge)upgraded.parameters.properties={bridge:upgraded.parameters.properties.bridge,...upgraded.parameters.properties};
   return upgraded;
  });
- const useTextOnly = context.textMode && (context.companionVersion || 0) >= 20;
- const thinkingConfig = useTextOnly || context.activePlayer?.id ? { thinkingConfig: { thinkingLevel: 'low' } } : {};
+ const thinkingConfig = (context.textMode && (context.companionVersion || 0) >= 20) || context.activePlayer?.id
+   ? { thinkingConfig: { thinkingLevel: 'low' } }
+   : {};
  return { model: 'models/'+TALK_MODEL,
-  generationConfig: useTextOnly
-    ? { responseModalities: ['TEXT'], maxOutputTokens: 4096, ...thinkingConfig }
-    : { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
-        ...thinkingConfig,
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
+  generationConfig: { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
+      ...thinkingConfig,
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
   // Legacy installed clients cannot answer the new local topic/history tools.
   tools: [{functionDeclarations:[...tools,...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{
@@ -146,7 +145,7 @@ export function liveSetup(context: TalkContext) {
   }]:[]),...((context.companionVersion||0)>=8?agentTools:[]),...((context.companionVersion||0)>=6&&!context.textMode?[{
    name:'present_recommendations',behavior:'NON_BLOCKING',description:'Commit the recommendation speech and poster cards TOGETHER. REQUIRED after recommendations returns its pool. Choose requestedCount returned movie:id/tv:id keys (all if fewer), in your preferred order. Give each a distinct 4-7 word spoiler-free reason in the established language, without naming other films. Read the returned approved speechText exactly, without introduction, additions, substitutions or a closing question. Do not call this for ordinary card display or follow-ups.',
    parameters:{type:'OBJECT',properties:{picks:{type:'ARRAY',minItems:1,maxItems:(context.companionVersion||0)>=11?8:3,items:{type:'OBJECT',properties:{key:{type:'STRING'},reason:{type:'STRING'}},required:['key','reason']}},...((context.companionVersion||0)>=9?{narration:{type:'STRING',description:'Compose the actual spoken answer for this request in natural connected sentences, naming ALL selected canonical titles and no unselected alternatives. Give concrete useful observations; vary structure and rhythm with the request. No list-reading template, generic introduction, match explanation or search filler. Max 1800 characters.'}}:{})},required:(context.companionVersion||0)>=9?['picks','narration']:['picks']}
-  }]:[])]}], inputAudioTranscription: context.textMode?{}:{languageCodes:[...new Set([context.responseLanguage||'en','en'])]}, ...(useTextOnly ? {} : { outputAudioTranscription: {} }),
+  }]:[])]}], inputAudioTranscription: context.textMode?{}:{languageCodes:[...new Set([context.responseLanguage||'en','en'])]}, outputAudioTranscription: {},
   realtimeInputConfig: { automaticActivityDetection: (context.companionVersion||0)>=9 ? {disabled:true} : { disabled: false, startOfSpeechSensitivity: (context.companionVersion||0)>=8?'START_SENSITIVITY_LOW':'START_SENSITIVITY_HIGH',
     endOfSpeechSensitivity: 'END_SENSITIVITY_LOW', prefixPaddingMs: (context.companionVersion||0)>=8?500:180, silenceDurationMs: (context.companionVersion||0)>=8?1500:650 },
     activityHandling: 'START_OF_ACTIVITY_INTERRUPTS', turnCoverage: 'TURN_INCLUDES_ONLY_ACTIVITY' },

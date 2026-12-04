@@ -341,6 +341,7 @@ async function geminiStructuredContent<T>(
     const result = await gemini4LiveJson<T>(env, {
       systemInstruction: `${systemInstruction}\nReturn valid JSON strictly matching this schema: ${JSON.stringify(responseJsonSchema(schema))}`,
       parts: [{ text: JSON.stringify(input) }],
+      schema,
       thinkingLevel,
       maxOutputTokens,
       timeoutMs,

@@ -55,7 +55,7 @@ describe('Gemini 4 Live editorial contract', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(String(fetchMock.mock.calls[0][0])).toContain('BidiGenerateContent');
     expect(capturedSetup.model).toBe('models/gemini-4-live');
-    expect(capturedSetup.generationConfig.responseModalities).toEqual(['TEXT']);
+    expect(capturedSetup.generationConfig.responseModalities).toEqual(['AUDIO']);
     expect(capturedSetup.generationConfig.maxOutputTokens).toBe(8192);
     expect(capturedSetup.systemInstruction.parts[0].text).toContain(EDITORIAL_RECOMMENDATIONS_PROMPT);
     expect(JSON.parse(capturedContent.turns[0].parts[0].text).targetCount).toBe(20);
@@ -113,7 +113,7 @@ it('balances all 3 standard keys for Gemini 4 Live curation and ignores thought 
     return liveJsonSocketResponse((msg, send) => {
       if (msg.setup) {
         expect(msg.setup.model).toBe('models/gemini-4-live');
-        expect(msg.setup.generationConfig.responseModalities).toEqual(['TEXT']);
+        expect(msg.setup.generationConfig.responseModalities).toEqual(['AUDIO']);
         expect(msg.setup.generationConfig.thinkingConfig.thinkingLevel).toBe('low');
       }
       if (msg.clientContent) {

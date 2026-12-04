@@ -15,6 +15,33 @@ export function cleanGeminiJsonText(raw: string): string {
   return cleaned.trim();
 }
 
+export function toOpenApiSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(toOpenApiSchema);
+  if (!value || typeof value !== 'object') return value;
+  const source = value as Record<string, unknown>;
+  const allowed = new Set([
+    'type', 'nullable', 'properties', 'items', 'required', 'enum', 'description',
+    'minimum', 'maximum', 'minItems', 'maxItems', 'minLength', 'maxLength',
+  ]);
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(source)) {
+    if (!allowed.has(key) || item === undefined) continue;
+    if (key === 'nullable' && item !== true) continue;
+    if (key === 'type') {
+      if (Array.isArray(item)) {
+        const nonNull = item.filter((v): v is string => typeof v === 'string' && v.toLowerCase() !== 'null');
+        if (nonNull.length) out.type = nonNull[0].toUpperCase();
+        if (item.some(v => typeof v === 'string' && v.toLowerCase() === 'null')) out.nullable = true;
+      } else if (typeof item === 'string') {
+        out.type = item.toUpperCase();
+      }
+    } else {
+      out[key] = toOpenApiSchema(item);
+    }
+  }
+  return out;
+}
+
 function balancedSlots(env: RecommendationEnv): GeminiKeySlot[] {
   const pool = configuredGeminiSlots(env);
   if (pool.length <= 1) return pool;
@@ -43,6 +70,7 @@ interface LiveSocketOptions {
   signal: AbortSignal;
   onTextDelta?: (delta: string, accumulated: string) => void;
   onToolCall?: (calls: Array<{ name?: string; args?: unknown }>) => unknown | undefined;
+  allowTextFallback?: boolean;
 }
 
 function runLiveSocket(
@@ -73,6 +101,9 @@ function runLiveSocket(
     const onClosed = (event?: Event) => {
       const close = event as CloseEvent | undefined;
       const reason = close?.reason || '';
+      if (!settled) {
+        console.warn(JSON.stringify({ event: 'gemini4_live_close', code: close?.code, reason: reason.slice(0, 180) }));
+      }
       const quota = close?.code === 4429 || /quota|RESOURCE_EXHAUSTED|429/i.test(reason);
       finish(
         undefined,
@@ -152,7 +183,7 @@ function runLiveSocket(
         }
 
         if (packet.serverContent?.turnComplete) {
-          if (opts.onToolCall && settledTool === undefined) {
+          if (opts.onToolCall && settledTool === undefined && !(opts.allowTextFallback && accumulated.trim())) {
             throw new Gemini4LiveError('LIVE_INVALID_OUTPUT', 502, 'Gemini 4 Live turn finished without required tool call');
           }
           finish({ text: accumulated, toolResult: settledTool });
@@ -172,8 +203,9 @@ function runLiveSocket(
       return;
     }
 
+    const responseModalities = opts.responseModalities ?? ['AUDIO'];
     const generationConfig: Record<string, unknown> = {
-      responseModalities: opts.responseModalities ?? ['TEXT'],
+      responseModalities,
       maxOutputTokens: opts.maxOutputTokens ?? 2048,
     };
     if (opts.thinkingLevel) {
@@ -184,6 +216,9 @@ function runLiveSocket(
       generationConfig,
       systemInstruction: { parts: [{ text: opts.systemInstruction }] },
     };
+    if (responseModalities.includes('AUDIO')) {
+      setup.outputAudioTranscription = {};
+    }
     if (opts.tools?.length) {
       setup.tools = opts.tools;
     }
@@ -314,7 +349,7 @@ export async function gemini4LiveText(
         parts: opts.parts,
         thinkingLevel: opts.thinkingLevel,
         maxOutputTokens: opts.maxOutputTokens ?? 2048,
-        responseModalities: ['TEXT'],
+        responseModalities: ['AUDIO'],
         signal: attemptSignal,
         onTextDelta: opts.onTextDelta,
       }),
@@ -328,12 +363,22 @@ export async function gemini4LiveJson<T>(
     systemInstruction: string;
     parts: Array<Record<string, unknown>>;
     parse: (raw: unknown) => T;
+    schema?: unknown;
     thinkingLevel?: Gemini4LiveThinkingLevel;
     maxOutputTokens?: number;
     timeoutMs?: number;
     signal: AbortSignal;
   },
 ): Promise<{ data: T; keySlot: GeminiKeySlot }> {
+  const openApiSchema = opts.schema ? (toOpenApiSchema(opts.schema) as Record<string, unknown>) : undefined;
+  const useTypedObjectTool = Boolean(openApiSchema && openApiSchema.type === 'OBJECT' && openApiSchema.properties);
+  const toolParameters = useTypedObjectTool
+    ? openApiSchema
+    : {
+        type: 'OBJECT',
+        properties: { json: { type: 'STRING', description: 'Valid serialized JSON payload matching the requested structure.' } },
+        required: ['json'],
+      };
   const inputTokens = estimateGeminiInput(JSON.stringify({ system: opts.systemInstruction, parts: opts.parts }));
   return raceGemini4LiveAcrossKeys(
     env,
@@ -342,25 +387,47 @@ export async function gemini4LiveJson<T>(
     inputTokens,
     async (socket, attemptSignal) => {
       const res = await runLiveSocket(socket, attemptSignal, {
-        systemInstruction: opts.systemInstruction,
+        systemInstruction: `${opts.systemInstruction}\nReturn the final answer immediately by calling submit_json once. Do not speak.`,
         parts: opts.parts,
         thinkingLevel: opts.thinkingLevel,
         maxOutputTokens: opts.maxOutputTokens ?? 4096,
-        responseModalities: ['TEXT'],
+        responseModalities: ['AUDIO'],
+        tools: [{
+          functionDeclarations: [{
+            name: 'submit_json',
+            description: 'Return the final structured JSON result immediately.',
+            behavior: 'NON_BLOCKING',
+            parameters: toolParameters,
+          }],
+        }],
+        onToolCall: calls => {
+          const args = calls.find(c => c.name === 'submit_json')?.args;
+          return args !== undefined ? args : undefined;
+        },
+        allowTextFallback: true,
         signal: attemptSignal,
       });
-      const cleaned = cleanGeminiJsonText(res.text);
       let decoded: unknown;
-      try {
-        decoded = JSON.parse(cleaned);
-      } catch {
-        const objMatch = /\{[\s\S]*\}/.exec(cleaned);
-        const arrMatch = /\[[\s\S]*\]/.exec(cleaned);
-        const snippet = objMatch?.[0] ?? arrMatch?.[0];
-        if (!snippet) {
-          throw new Gemini4LiveError('LIVE_INVALID_OUTPUT', 502, 'Gemini 4 Live did not return JSON');
+      if (res.toolResult !== undefined) {
+        if (!useTypedObjectTool && res.toolResult && typeof res.toolResult === 'object' && 'json' in (res.toolResult as Record<string, unknown>)) {
+          const jsonStr = String((res.toolResult as { json?: unknown }).json ?? '');
+          decoded = JSON.parse(cleanGeminiJsonText(jsonStr));
+        } else {
+          decoded = res.toolResult;
         }
-        decoded = JSON.parse(snippet);
+      } else {
+        const cleaned = cleanGeminiJsonText(res.text);
+        try {
+          decoded = JSON.parse(cleaned);
+        } catch {
+          const objMatch = /\{[\s\S]*\}/.exec(cleaned);
+          const arrMatch = /\[[\s\S]*\]/.exec(cleaned);
+          const snippet = objMatch?.[0] ?? arrMatch?.[0];
+          if (!snippet) {
+            throw new Gemini4LiveError('LIVE_INVALID_OUTPUT', 502, 'Gemini 4 Live did not return JSON');
+          }
+          decoded = JSON.parse(snippet);
+        }
       }
       return opts.parse(decoded);
     },
@@ -394,7 +461,7 @@ export async function gemini4LiveTool<T>(
         parts: opts.parts,
         thinkingLevel: opts.thinkingLevel,
         maxOutputTokens: opts.maxOutputTokens ?? 3072,
-        responseModalities: opts.responseModalities ?? ['TEXT'],
+        responseModalities: opts.responseModalities ?? ['AUDIO'],
         tools: [{
           functionDeclarations: [{
             name: opts.toolName,

@@ -87,7 +87,7 @@ describe('named source-bound player story',()=>{
   const result=await understandPlayerStory(q,sources,{GEMINI_API_KEY:'test-only',GEMINI_SCENE_MODEL:'gemini-4-live'} as RecommendationEnv);
   expect(result.status).toBe('grounded');expect((result as {provider?:string}).provider).toBe('gemini-4-live');
   expect(capturedSetup.model).toBe('models/gemini-4-live');
-  expect(capturedSetup.generationConfig.responseModalities).toEqual(['TEXT']);
+  expect(capturedSetup.generationConfig.responseModalities).toEqual(['AUDIO']);
   expect(capturedSetup.generationConfig.thinkingConfig).toEqual({thinkingLevel:'low'});
   const data=JSON.parse(capturedClient.turns[0].parts[0].text);
   expect(data.independentResearch[0].id).toBe('wiki-rev-1');expect(capturedClient.turns[0].parts[2].inlineData.mimeType).toBe('image/jpeg');

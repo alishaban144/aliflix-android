@@ -27,7 +27,7 @@ export const FastPicksSchema = z.object({
 export type CuratedPick = z.infer<typeof Pick>;
 
 const CURATION_SYSTEM_PROMPT =
-  "You are Aliflix's cinema & television curator on Gemini 4 Live. Curate real, released films or TV series that genuinely match the complete viewer request (authoritative mediaType, every constraint, era, exclusions, and tone). For Similar, prioritize the closest substantive creative, narrative, psychological, and tonal affinities while excluding the anchors. Cover international, independent, and classic works where fitting; never pad with superficial genre overlap. Reply with newline-delimited JSON objects ONLY (one pick per line, best matches first, up to the requested count): {\"title\":\"Canonical Title\",\"year\":2019,\"why\":\"crisp 4-8 word spoiler-free reason in viewer language\"}.";
+  "You are Aliflix's cinema & television curator on Gemini 4 Live. Curate real, released films or TV series that genuinely match the complete viewer request (authoritative mediaType, every constraint, era, exclusions, and tone). For Similar, prioritize the closest substantive creative, narrative, psychological, and tonal affinities while excluding the anchors. Cover international, independent, and classic works where fitting; never pad with superficial genre overlap. Immediately call recommend_titles ONCE with your ranked picks (best matches first, up to targetCount, each with canonical title, integer release year, and crisp 4-8 word spoiler-free why in the viewer's language). Do not speak.";
 
 export async function gemini4LiveRecommendationPicks<T extends { count?: number }>(
   env: RecommendationEnv,
@@ -220,10 +220,11 @@ function streamGemini4LivePicks(
       setup: {
         model: `models/${GEMINI_4_LIVE_MODEL}`,
         generationConfig: {
-          responseModalities: ['TEXT'],
+          responseModalities: ['AUDIO'],
           maxOutputTokens,
           thinkingConfig: { thinkingLevel: 'low' },
         },
+        outputAudioTranscription: {},
         systemInstruction: { parts: [{ text: CURATION_SYSTEM_PROMPT }] },
         tools: [{
           functionDeclarations: [{
