@@ -353,7 +353,7 @@ describe("unified authenticated research", () => {
       pair[1].addEventListener('message',event=>{
         const data=JSON.parse(String(event.data));
         if(data.setup){expect(data.setup.model).toBe('models/gemini-4-live');pair[1].send(JSON.stringify({setupComplete:{}}));}
-        if(data.clientContent)pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'recommend_titles',args:{
+        if(data.realtimeInput)pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'recommend_titles',args:{
           candidates:[{title:'Local Hero',year:1983,why:'A remote village and its inn'}],
         }}]}}));
       });
@@ -404,7 +404,7 @@ describe("unified authenticated research", () => {
       pair[1].addEventListener('message',event=>{
         const message=JSON.parse(String(event.data));
         if(message.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
-        if(message.clientContent)pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:titles}}]}}));
+        if(message.realtimeInput)pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:titles}}]}}));
       });
       return new Response(null,{status:101,webSocket:pair[0]});
     });

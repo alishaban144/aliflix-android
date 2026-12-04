@@ -18,6 +18,13 @@ The APK is written to `app/build/outputs/apk/mobile/debug/app-mobile-debug.apk`.
 
 For development, start with the [code map](docs/ARCHITECTURE.md), then use the [development guide](docs/DEVELOPMENT.md) or the [release guide](docs/RELEASING.md). The [documentation index](docs/README.md) points to feature references and historical validation.
 
+## Downloads, Ask, and playback
+
+- **My Space → Downloads** shows each item's date. Open **Properties** from the item's menu for the full file name, size, format, and available media details. The Share action works with on-device videos and supported Aliflix downloads. Aliflix can package compatible offline HLS tracks as an MP4 for sharing.
+- **Ask Aliflix** and **Talk** use Gemini 4 Live for model-generated recommendations and conversations. The Worker verifies recommended titles against TMDB. Talk's text mode uses the Live transcript and keeps model audio muted.
+- **Sync With Audio** supports Arabic, English, and German dialogue and subtitles. It checks offset and timing drift against speech and subtitle cues before applying a correction. Sync depends on usable audio and subtitle evidence for the selected edition.
+- **Settings → Update → Share APK** opens the Android share sheet with the installed Aliflix APK.
+
 ## Ratings & Metadata Resolution
 
 - **Rotten Tomatoes** (`RottenTomatoesClient`, `RottenTomatoesSearchIndex`): Resolves canonical titles via Rotten Tomatoes' `content_rt` Algolia index (using bundled search-only credentials immediately, refreshing from `/search` only on HTTP 401/403) with year-window (`±2` years), `aka`/`originalTitle`, hyphen/compound normalization, and cast/crew disambiguation, then verifies the single canonical RT page without `Cache-Control: no-cache`. If `www.rottentomatoes.com` blocks, throttles, or times out on mobile, an authoritative verified Algolia `criticsScore` keeps Tomatometer ratings available instead of showing `N/A`.

@@ -7,8 +7,8 @@ it('curates a request in one Gemini Live call and accepts binary server messages
  const send=(value:unknown)=>pair[1].send(new TextEncoder().encode(JSON.stringify(value)));
  pair[1].addEventListener('message',event=>{
   const message=JSON.parse(String(event.data));
-  if(message.setup){expect(message.setup.model).toBe('models/gemini-4-live');expect(message.setup.generationConfig.responseModalities).toEqual(['AUDIO']);expect(message.setup.generationConfig.thinkingConfig).toEqual({thinkingLevel:'low'});send({setupComplete:{}});}
-  if(message.clientContent)send({toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:[{title:'The Gentlemen',year:2019},{title:'To Catch a Thief',year:1955}]}}]}});
+  if(message.setup){expect(message.setup.model).toBe('models/gemini-4-live');expect(message.setup.generationConfig.responseModalities).toEqual(['AUDIO']);expect(message.setup.generationConfig.thinkingConfig).toBeUndefined();expect(message.setup.tools[0].functionDeclarations[0].behavior).toBe('BLOCKING');send({setupComplete:{}});}
+  if(message.realtimeInput)send({toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:[{title:'The Gentlemen',year:2019},{title:'To Catch a Thief',year:1955}]}}]}});
  });
  const fetch=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(null,{status:101,webSocket:pair[0]}));
  const picks:string[]=[];
@@ -24,7 +24,7 @@ it('moves a rejected Live turn through all three projects after successful upgra
   pair[1].addEventListener('message',event=>{
    const message=JSON.parse(String(event.data));
    if(message.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
-   if(message.clientContent)pair[1].send(JSON.stringify(slot<2
+   if(message.realtimeInput)pair[1].send(JSON.stringify(slot<2
     ? {error:{code:slot===0?429:503}}
     : {toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:[{title:'The Conversation',year:1974}]}}]}}));
   });
@@ -34,6 +34,27 @@ it('moves a rejected Live turn through all three projects after successful upgra
  const input={query:'Suggest three more spy films',excludeTitles:['The Lives of Others']};
  await expect(liveRecommendationPicks(credentials,input,AbortSignal.timeout(3000))).resolves.toEqual([{title:'The Conversation',year:1974}]);
  expect(fetcher.mock.calls.map(([,init])=>new Headers(init?.headers).get('x-goog-api-key'))).toEqual(keys);
+});
+it('recovers a spoken turn without counting discarded audio against the structured result budget',async()=>{
+ const pair=new WebSocketPair();
+ pair[1].accept();
+ const send=(value:unknown)=>pair[1].send(JSON.stringify(value));
+ const prompts:string[]=[];
+ pair[1].addEventListener('message',event=>{
+  const message=JSON.parse(String(event.data));
+  if(message.setup)send({setupComplete:{}});
+  if(!message.realtimeInput)return;
+  prompts.push(message.realtimeInput.text);
+  if(prompts.length===1){
+   for(let i=0;i<4;i++)send({serverContent:{modelTurn:{parts:[{inlineData:{mimeType:'audio/pcm;rate=24000',data:'A'.repeat(60_000)}}]}}});
+   send({serverContent:{outputTranscription:{text:'I have several recommendations.'},turnComplete:true}});
+  }else send({toolCall:{functionCalls:[{name:'recommend_titles',args:{candidates:[{title:'Das Experiment',year:2001,why:'Psychologischer Druck in einem Gefängnisexperiment'}]}}]}});
+ });
+ vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(null,{status:101,webSocket:pair[0]}));
+ const result=await liveRecommendationPicks({...env,GEMINI_API_KEY:'test',CURSOR_SIGNING_SECRET:'test'},{query:'Deutsche Psychothriller'},AbortSignal.timeout(3000));
+ expect(result).toEqual([{title:'Das Experiment',year:2001,why:'Psychologischer Druck in einem Gefängnisexperiment'}]);
+ expect(prompts).toHaveLength(2);
+ expect(prompts[1]).toContain('recommend_titles');
 });
 it('uses actual Tavily titles during capacity failures, including unknown years for TMDB lookup',()=>{
  const picks=tavilyCandidatePicks('1. **Kingsman: The Secret Service** (2014)\n2. To Catch a Thief (1955)\n- The Grand Budapest Hotel — a stylish comedy',[]);

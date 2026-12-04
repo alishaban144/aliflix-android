@@ -114,9 +114,9 @@ it('balances all 3 standard keys for Gemini 4 Live curation and ignores thought 
       if (msg.setup) {
         expect(msg.setup.model).toBe('models/gemini-4-live');
         expect(msg.setup.generationConfig.responseModalities).toEqual(['AUDIO']);
-        expect(msg.setup.generationConfig.thinkingConfig.thinkingLevel).toBe('low');
+        expect(msg.setup.tools[0].functionDeclarations[0].behavior).toBe('BLOCKING');
       }
-      if (msg.clientContent) {
+      if (msg.realtimeInput) {
         const pick = { title: 'The Assistant', year: 2019, why: 'A junior employee navigating workplace pressure '.repeat(6) };
         send({
           serverContent: {
