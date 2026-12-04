@@ -40,7 +40,9 @@ class NativeAudioSelectionDeviceTest {
                         .putExtra("requestFile", file.name), nativePhoneLaunchOptions()).use { scenario ->
                         await("Companion ready") { var ready = false; scenario.onActivity { ready = it.playbackController?.isPlaying == true }; ready }
                         NativePlaybackService.debugObserveSpeech { _, pcm -> frames.add(pcm) }
-                        await("Companion German PCM") { frequency(frames.takeLast(25)) in 820.0..940.0 }
+                        await("Companion German PCM and primary video frame") {
+                            NativePlaybackService.renderedStreamUrl == primary.url && frequency(frames.takeLast(25)) in 820.0..940.0
+                        }
                         scenario.onActivity {
                             assertEquals(primary.url, NativePlaybackService.renderedStreamUrl)
                             assertEquals(donor.url, NativePlaybackService.activeRequest?.companionAudio()?.url)
@@ -51,7 +53,9 @@ class NativeAudioSelectionDeviceTest {
                         compose.onNodeWithText("Audio & subtitles").performClick()
                         frames.clear()
                         compose.onNodeWithText("Audio from Ramoflix").performClick()
-                        await("Primary English PCM") { frequency(frames.takeLast(25)) in 400.0..480.0 }
+                        await("Primary English PCM and primary video frame") {
+                            NativePlaybackService.renderedStreamUrl == primary.url && frequency(frames.takeLast(25)) in 400.0..480.0
+                        }
                         scenario.onActivity {
                             assertEquals(primary.url, NativePlaybackService.renderedStreamUrl)
                             assertEquals("en", NativePlaybackService.selectedAudioLanguage())
