@@ -155,6 +155,7 @@ internal class NativeStreamResolver(
             ).also { close() }
         }
         if (selection.source.identity == MobilePlaybackProvider.FLIXER) {
+            if ("Flixer" in excluded) throw NoNativeServersException()
             onServers(listOf("Flixer")); onServer("Flixer")
             return resolveFlixer(selection, positionMs).also { close() }
         }

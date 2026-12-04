@@ -108,7 +108,8 @@ internal fun NativePlaybackRequest.sourceCaptionTracks(provider: String = ""): L
         val uri = runCatching { URI(referer).resolve(file) }.getOrNull() ?: return@mapNotNull null
         if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return@mapNotNull null
         SubtitleTrack("source:$index:${uri.host}:${uri.path}", language.code, language.displayName, provider.ifBlank { title },
-            uri.path.substringAfterLast('/'), false, if (uri.path.endsWith(".srt")) "srt" else "vtt", null, uri.toString(), hashMatched = true)
+            uri.path.substringAfterLast('/'), false, if (uri.path.endsWith(".srt", ignoreCase = true)) "srt" else "vtt", null,
+            uri.toString(), hashMatched = true, referer = referer.takeIf { isNativeStreamUrl(it) })
     }
 }.getOrDefault(emptyList())
 

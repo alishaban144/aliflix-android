@@ -18,9 +18,26 @@ internal class AutomaticSubtitleLoader(
     suspend fun load(selection: PlaybackSelection, language: String, durationMs: Long, frameRate: Float,
         stillCurrent: () -> Boolean, onTracks: (List<SubtitleTrack>) -> Unit = {},
         latestFrameRate: () -> Float = { frameRate }, latestDurationMs: () -> Long = { durationMs },
-        preferClosestMovieEdition: Boolean = true): AutomaticSubtitleResult? {
+        preferClosestMovieEdition: Boolean = true,
+        selectedTrack: SubtitleTrack? = null): AutomaticSubtitleResult? {
         val attempted = hashSetOf<String>()
         val limited = hashSetOf<String>()
+        suspend fun verifiedCues(track: SubtitleTrack, timeoutMs: Long): List<SubtitleCue> {
+            val origin = runCatching { java.net.URI(directSubtitleUrl(track.downloadToken).orEmpty()).host.orEmpty() }.getOrDefault("")
+            if (origin in limited || !attempted.add(track.downloadToken) || !stillCurrent()) return emptyList()
+            val cues = try { withTimeoutOrNull(timeoutMs) { download(track) }.orEmpty() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (error is SubtitleException && error.status == 429 && origin.isNotBlank()) limited += origin
+                emptyList()
+            }
+            currentCoroutineContext().ensureActive()
+            return cues.takeIf { stillCurrent() && subtitleLanguageIsPlausible(it, language) }.orEmpty()
+        }
+        if (selectedTrack != null) {
+            val cues = verifiedCues(selectedTrack, 4_500)
+            if (cues.isNotEmpty()) return AutomaticSubtitleResult(selectedTrack, cues, latestDurationMs())
+        }
         val compareEditions=preferClosestMovieEdition && selection.media.type==com.aliflix.app.model.MediaType.MOVIE
         var fallback:AutomaticSubtitleResult?=null
         var fallbackGap=Double.POSITIVE_INFINITY
@@ -45,16 +62,10 @@ internal class AutomaticSubtitleLoader(
                         while (latestFrameRate() <= 0 && stillCurrent()) delay(50)
                     }
                 }
-                for (track in rankCompleteSubtitleCandidates(candidates, latestFrameRate()).take(6)) {
-                    val origin=runCatching { java.net.URI(directSubtitleUrl(track.downloadToken).orEmpty()).host.orEmpty() }.getOrDefault("")
-                    if(origin.isNotBlank() && origin in limited)continue
-                    if (!attempted.add(track.downloadToken) || !stillCurrent()) continue
-                    val cues = try { withTimeoutOrNull(3_500) { download(track) }.orEmpty() }
-                        catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { if(error is SubtitleException && error.status==429 && origin.isNotBlank())limited+=origin;emptyList() }
-                    currentCoroutineContext().ensureActive()
+                for (track in rankCompleteSubtitleCandidates(candidates.filterNot { it.downloadToken in attempted }, latestFrameRate()).take(6)) {
+                    val cues = verifiedCues(track, 3_500)
                     if (!stillCurrent()) return@withTimeoutOrNull null
-                    if (cues.isNotEmpty() && subtitleLanguageIsPlausible(cues, language) &&
+                    if (cues.isNotEmpty() &&
                         automaticCaptionCoversMovie(cues, selection, latestDurationMs()))
                     {
                         val duration=latestDurationMs()/1000.0

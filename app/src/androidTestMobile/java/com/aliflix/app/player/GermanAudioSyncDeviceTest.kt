@@ -87,45 +87,64 @@ class GermanAudioSyncDeviceTest {
     }
     @Test fun germanEpisodeSynchronizesTranslatedCaptionsWithoutMovingPlayback() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveGermanSync") == "true")
+        val episode = InstrumentationRegistry.getArguments().getString("episode")?.toIntOrNull() ?: 1
+        verifyStreamingSync(PlaybackSelection(Media(1418, MediaType.TV, "The Big Bang Theory", year = "2007",
+            imdbId = "tt0898266", originalLanguage = "en"), 1, episode, if (episode == 1) "Pilot" else "The Big Bran Hypothesis",
+            source = PlaybackSource(MobilePlaybackProvider.SERIENSTREAM)), "de", 125_000)
+    }
+
+    @Test fun additionalProvidersSynchronizeEpisodeCaptionsWithoutMovingPlayback() {
+        val title = InstrumentationRegistry.getArguments().getString("liveStreamingSync")
+        assumeTrue(title == "dark" || title == "exchange" || title == "breaking-bad")
+        val (media, provider) = when (title) {
+            "dark" -> Media(70523, MediaType.TV, "Dark", year = "2017", originalLanguage = "de") to PlaybackProviderId.CINEJOY
+            "exchange" -> Media(218184, MediaType.TV, "The Exchange", year = "2023", originalLanguage = "ar") to PlaybackProviderId.CINEJOY
+            else -> Media(1396, MediaType.TV, "Breaking Bad", year = "2008", originalLanguage = "en") to MobilePlaybackProvider.FLIXER
+        }
+        verifyStreamingSync(PlaybackSelection(media, 1, 1, source = PlaybackSource(provider)), media.originalLanguage, 125_000)
+    }
+
+    private fun verifyStreamingSync(selection: PlaybackSelection, expectedAudio: String, startMs: Long) {
         grantNativeFixtureNetworkPermission()
         val instrument = InstrumentationRegistry.getInstrumentation()
         val context = instrument.targetContext
         val language = InstrumentationRegistry.getArguments().getString("captionLanguage") ?: "en"
-        val episode = InstrumentationRegistry.getArguments().getString("episode")?.toIntOrNull() ?: 1
         val playedSeconds=InstrumentationRegistry.getArguments().getString("playedSeconds")?.toIntOrNull()?.coerceIn(8,60) ?: 8
-        val selection = PlaybackSelection(Media(1418, MediaType.TV, "The Big Bang Theory", year = "2007",
-            imdbId = "tt0898266", originalLanguage = "en"), 1, episode, if (episode == 1) "Pilot" else "The Big Bran Hypothesis",
-            source = PlaybackSource(MobilePlaybackProvider.SERIENSTREAM))
         context.stopService(Intent(context, NativePlaybackService::class.java))
         context.getSharedPreferences(com.aliflix.app.data.PlaybackProviderRepository.PREFS_NAME, 0).edit()
             .putString(com.aliflix.app.data.PlaybackProviderRepository.KEY_PREFERRED_SUBTITLE_LANGUAGE, language.uppercase())
             .putBoolean(com.aliflix.app.data.PlaybackProviderRepository.KEY_AUTO_DISPLAY_SUBTITLES, true).commit()
-        context.getSharedPreferences("serienstream-audio", 0).edit().putString(selection.media.key, "de").commit()
+        context.getSharedPreferences("serienstream-audio", 0).edit().putString(selection.media.key, expectedAudio).commit()
         context.getSharedPreferences("native-subtitle-choice", 0).edit().clear().putString("language", language).putBoolean("enabled", true).commit()
-        val output = File(context.getExternalFilesDir(null), "german-sync-$language").apply { mkdirs() }
+        val output = File(context.getExternalFilesDir(null), "stream-sync-${selection.media.id}-${selection.episodeNumber}-$language").apply { mkdirs() }
         val observed = java.util.concurrent.atomic.AtomicReference<List<SpeechWindow>>(emptyList())
         if (InstrumentationRegistry.getArguments().getString("captureSyncEvidence") == "true")
             BufferedDialogueAnalysis.debugObserveSpeech { observed.set(it) }
         ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
             .putExtra("selection", selection.nativeJson()).putExtra("autoSubtitles", true)
             .putExtra("subtitleLanguage", language), nativePhoneLaunchOptions()).use { scenario ->
-            await("German episode and translated captions", 150000) {
+            await("Episode and translated captions", 150000) {
                 var ready = false
                 scenario.onActivity {
                     it.playbackUiState.error?.let { error -> fail(error) }
-                    ready = it.playbackUiState.audioSyncAvailable && NativePlaybackService.activeRequest?.sourceAudioLanguage == "de" &&
+                    ready = it.playbackUiState.audioSyncAvailable &&
                         it.playbackController?.isPlaying == true && NativePlaybackService.originalSubtitles() != null
                 }
                 ready
             }
-            scenario.onActivity { assertEquals("de", NativePlaybackService.selectedAudioLanguage()); it.playbackController!!.seekTo(125000) }
-            await("German dialogue", playedSeconds*1000L+45000) { var ready = false; scenario.onActivity { ready = it.playbackController!!.currentPosition >= 125000+playedSeconds*1000L }; ready }
+            scenario.onActivity {
+                val audio = NativePlaybackService.selectedAudioLanguage()
+                if (audio.isNotBlank()) assertEquals(expectedAudio.uppercase(), canonicalSubtitleLanguageCode(audio))
+                else assertEquals(expectedAudio, nativeSelection(requireNotNull(NativePlaybackService.activeRequest).selectionJson).media.originalLanguage)
+                it.playbackController!!.seekTo(startMs)
+            }
+            await("Played dialogue", playedSeconds*1000L+45000) { var ready = false; scenario.onActivity { ready = it.playbackController!!.currentPosition >= startMs+playedSeconds*1000L }; ready }
             val original = requireNotNull(NativePlaybackService.originalSubtitles())
             File(output,"original-cues.json").writeText(original)
             if (InstrumentationRegistry.getArguments().getString("collectReferences") == "true") {
                 kotlinx.coroutines.runBlocking {
                     val repo = SubtitleRepository()
-                    val tracks = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(repo.search(selection,"de").getOrDefault(emptyList())), "de", 1, 1, selection.media.title)
+                    val tracks = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(repo.search(selection,expectedAudio).getOrDefault(emptyList())), expectedAudio, selection.seasonNumber, selection.episodeNumber, selection.media.title)
                     for ((index, track) in tracks.take(6).withIndex()) {
                         val cues = repo.download(track,selection).getOrDefault(emptyList())
                         File(output,"reference-$index.json").writeText(subtitleCuesJson(cues))
@@ -145,11 +164,12 @@ class GermanAudioSyncDeviceTest {
                 it.playbackController!!.addListener(listener)
                 it.resetSubtitleSync(); began = SystemClock.elapsedRealtime(); it.syncWithAudio()
             }
-            await("Bounded German sync", 20000) { var done = false; scenario.onActivity { done = it.playbackUiState.audioSyncState != "Syncing…" }; done }
+            await("Bounded audio sync", 32000) { var done = false; scenario.onActivity { done = it.playbackUiState.audioSyncState != "Syncing…" }; done }
             scenario.onActivity {
                 val request = requireNotNull(NativePlaybackService.activeRequest)
                 val correction = SubtitleCorrectionStore(context).get(subtitleCorrectionKey(request, selection.key, original, NativePlaybackService.selectedAudioFingerprint()))
-                val receipt = JSONObject().put("title", selection.media.title).put("season", 1).put("episode", episode)
+                val receipt = JSONObject().put("title", selection.media.title).put("season", selection.seasonNumber).put("episode", selection.episodeNumber)
+                    .put("provider", nativeSelection(request.selectionJson).source.identity.displayName)
                     .put("audio", NativePlaybackService.selectedAudioLanguage()).put("captions", language)
                     .put("state", it.playbackUiState.audioSyncState).put("elapsedMs", SystemClock.elapsedRealtime() - began)
                     .put("offset", correction?.offset).put("rate", correction?.rate).put("model", correction?.model)

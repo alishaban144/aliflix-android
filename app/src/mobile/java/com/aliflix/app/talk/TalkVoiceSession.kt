@@ -135,6 +135,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if(inputText.isNotBlank())commitQuestion()
         speechToolJobs.values.toList().forEach{it.cancel()};speechToolJobs.clear()
         speechInputTurn=-1L;microphoneTurn=-1L;speechInputText="";lastSpeechInputAt=0L;remoteSpeechActive=false;joinSpeechInput=false
+        playerVoicePcm = null
         comparisonPreparation?.cancel();comparisonPreparation=null;comparisonTurn=-1L
         awaitingInterrupt=false
         markStoppedTurn()
@@ -355,8 +356,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal suspend fun debugQuotaRecovery(){check(BuildConfig.DEBUG);disconnected(epoch,true)}
     private fun sendTurnContext(userOwned:Boolean=false,sceneParts:JSONArray?=null) {
         if(!socketReady||!userOwned&&(speaking||generationOpen))return
-        // Attach the scene once the spoken question is complete, not again at
-        // microphone onset. This also keeps images beside the actual question.
+        // Client content must be staged outside an open realtime audio activity.
         if(remoteSpeechActive)return
         val host=TalkPlayerConnection.current()
         val playerVoiceTurn=userOwned&&sceneParts==null&&host!=null&&!state.value.textMode&&conversationContext.optInt("companionVersion")>=18
@@ -372,7 +372,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 .put("parts",JSONArray().put(JSONObject().put("text","Native Aliflix state at this turn (data, not a new request): $payload"))))).put("turnComplete",false)))
         }
         TalkPlayerConnection.current()?.talkScene()?.let { scene ->
-            val question = spokenQuestion.ifBlank { lastQuestion }
+            val question = spokenQuestion.ifBlank { if (playerVoiceTurn) "current scene" else lastQuestion }
             val visualNow=(playerVoiceTurn||sceneParts!=null)&&talkUsesPausedImageOnly(spokenQuestion)
             if(!visualNow)storyContext.attach(scene)
             if(!visualNow)host?.talkRecall(if(conversationContext.optInt("companionVersion")>=16)storyContext.recallQuery(scene,question.ifBlank{"current scene"})else question.ifBlank{"current scene"})?.let { recall ->
@@ -669,6 +669,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             else if(!state.value.textMode&&recommendationPool.isNotEmpty()&&recommendationLookup) {
                 commitSynthesizedVoicePresentation(userTurn.get(),epoch)
             }
+            else if(retryUnheardPlayerSpeech())answerDeadline.awaiting(8_000)
             else if(silentReplyNudges++<1){continueSilentReply();answerDeadline.awaiting(12000)}
             else if(stalledRecoveries++<1){debugStallRecoveries++;commitQuestion();continueAfterReconnect=true;scope.launch{disconnected(epoch,false)}}
             else {suspendSession();update{it.copy(phase="Reconnect",level=0f)}}
@@ -692,6 +693,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     // utterance must survive output/turn-complete messages and late fragments.
     private var speechInputTurn=-1L
     private var microphoneTurn=-1L
+    private var playerVoicePcm: java.io.ByteArrayOutputStream? = null
     private var speechInputText=""
     private var lastSpeechInputAt=0L
     private var remoteSpeechActive=false
@@ -953,7 +955,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     startLiveAudio(ticket)
                 } catch(cancelled: CancellationException) {
                     throw cancelled
-                } catch(_: Exception) {
+                } catch(error: Exception) {
+                    android.util.Log.w("AliflixTalk", "Audio setup failed: ${error.javaClass.simpleName}")
                     suspendSession()
                     update{it.copy(phase="Audio unavailable")}
                 }
@@ -1335,7 +1338,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         commitQuestion()
         update{it.copy(phase="Reconnecting",level=0f)}
         socketReady=false
-        readyWatchdog?.cancel();stopAudio(cancelTools=false);cancelSocket(ws);ws=null;inputText="";outputText="";assistantLine=-1;finalReferences=emptyList()
+        readyWatchdog?.cancel();stopAudio(cancelTools=false);releaseAudioLease();cancelSocket(ws);ws=null;inputText="";outputText="";assistantLine=-1;finalReferences=emptyList()
         if(talkCanRotateQuotaProject(limited||providerUnavailable,projectFailovers,backendSession!=null)) {
             projectFailovers++
             val rotationTicket=++epoch // Stale close callbacks cannot mint another token.
@@ -1453,7 +1456,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 }
             }
             catch(cancelled:CancellationException){throw cancelled}
-            catch(_:Exception){if(ticket==epoch&&permitted){suspendSession();update{it.copy(phase="Audio unavailable")}}}
+            catch(error:Exception){if(ticket==epoch&&permitted){
+                android.util.Log.w("AliflixTalk", "Audio reconnect setup failed: ${error.javaClass.simpleName}")
+                suspendSession();update{it.copy(phase="Audio unavailable")}
+            }}
         } }
         message.optJSONObject("voiceActivity")?.optString("type")?.takeIf{!localActivityMode}?.let { activity ->
             if(activity=="ACTIVITY_START"&&!remoteSpeechActive){
@@ -1892,6 +1898,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
             val inputTranscription=content.optJSONObject("inputTranscription")
             inputTranscription?.optString("text")?.takeIf{it.isNotBlank()&&(!localActivityMode||microphoneTurn==userTurn.get())}?.let { fragment->
+                playerVoicePcm = null
                 val now=SystemClock.elapsedRealtime()
                 val newSpeech=!localActivityMode&&(speechInputTurn!=userTurn.get()||(!remoteActivitySeen&&state.value.answerComplete&&lastSpeechInputAt>0&&now-lastSpeechInputAt>1500))
                 if(newSpeech){beginUserTurn();speechInputTurn=userTurn.get()}
@@ -2414,23 +2421,30 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     update{value->val index=value.lines.indexOfLast{it.role=="user"};value.copy(lines=value.lines.mapIndexed{at,line->if(at==index)line.copy(stopped=false)else line})}
                 }
                 discardInterruptedGeneration=oldGeneration
-                remoteSpeechActive=true;remoteActivitySeen=true;speechInputTurn=userTurn.get()
                 microphoneTurn=userTurn.get()
+                if (TalkPlayerConnection.current() != null) {
+                    playerVoicePcm = java.io.ByteArrayOutputStream()
+                }
+                sendTurnContext(userOwned = true)
+                remoteSpeechActive=true;remoteActivitySeen=true;speechInputTurn=userTurn.get()
                 update{it.copy(phase="Listening")}
                 if(interrupted)debugLocalBarges++
                 if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("start",SystemClock.elapsedRealtime()).put("barge",interrupted).put("probability",probability))
                 emit(JSONObject().put("realtimeInput",JSONObject().put("activityStart",JSONObject())))
-                preloadAttentionFrame()
             }
-            for(bytes in decision.frames)emitPcm(bytes)
+            for(bytes in decision.frames) {
+                playerVoicePcm?.let { saved ->
+                    if (saved.size() + bytes.size <= 384_000) saved.write(bytes) else playerVoicePcm = null
+                }
+                emitPcm(bytes)
+            }
             if(decision.end&&remoteSpeechActive){
                 remoteSpeechActive=false;remoteSpeechEndedAt=SystemClock.elapsedRealtime()
                 update{it.copy(phase="Thinking")}
                 commitQuestion()
-                sendTurnContext(userOwned=true)
                 emit(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
                 queueStandaloneSpokenDiscovery()
-                answerDeadline.awaiting(45000)
+                answerDeadline.awaiting(if (TalkPlayerConnection.current() == null) 45_000 else 6_000)
                 if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("end",SystemClock.elapsedRealtime()))
             }
     }
@@ -2438,6 +2452,19 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal fun debugApplyPhysicalDecision(start:Boolean,end:Boolean,generation:Long){check(BuildConfig.DEBUG);applyMicrophoneDecision(TalkInputTurnGate.Decision(start=start,end=end),1f,epoch,captureTicket=generation)}
     private fun emitPcm(bytes:ByteArray){
         emit(JSONObject().put("realtimeInput",JSONObject().put("audio",JSONObject().put("mimeType","audio/pcm;rate=16000").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP)))))
+    }
+
+    private fun retryUnheardPlayerSpeech(): Boolean {
+        val saved = playerVoicePcm ?: return false
+        playerVoicePcm = null
+        if (!socketReady || TalkPlayerConnection.current() == null || microphoneTurn != userTurn.get() ||
+            !inputTurnActive || speechInputText.isNotBlank() || turnHasAudio || saved.size() == 0) return false
+        val pcm = saved.toByteArray()
+        emit(JSONObject().put("realtimeInput", JSONObject().put("activityStart", JSONObject())))
+        for (start in pcm.indices step 3200) emitPcm(pcm.copyOfRange(start, minOf(start + 3200, pcm.size)))
+        emit(JSONObject().put("realtimeInput", JSONObject().put("activityEnd", JSONObject())))
+        if (BuildConfig.DEBUG) debugToolCalls.merge("spoken_activity_replayed", 1, Int::plus)
+        return true
     }
     private fun sendPcm(bytes:ByteArray,ownedFixture:Boolean=false,captureTicket:Long=captureGeneration){
         check(!ownedFixture||BuildConfig.DEBUG)
@@ -2687,13 +2714,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 if(readGeneration!=captureGeneration)continue
                 if(!speaking&&SystemClock.elapsedRealtime()-meterAt>=50){meterAt=SystemClock.elapsedRealtime();update{it.copy(level=((if(muted)0.0 else energy)*12).toFloat().coerceIn(0f,1f))}}
                 if(muted)continue
-                if((ws?.queueSize()?:0)>128000)throw IllegalStateException("Backpressure")
+                // The socket queue also carries scene JPEGs. Its transport limit
+                // already bounds buffering without stopping microphone capture.
                 val bytes=processed?:ByteArray(count*2).also{for(i in 0 until count){it[i*2]=samples[i].toByte();it[i*2+1]=(samples[i].toInt() shr 8).toByte()}}
                 // AEC removes far-end speech; the local neural gate is the sole
                 // owner of explicit input activity and retained audio prefixes.
                 sendPcm(bytes,captureTicket=readGeneration)
             } }catch(cancelled:CancellationException){throw cancelled}
-            catch(_:Exception){if(ticket==epoch)withContext(Dispatchers.Main){disconnected(ticket,false)}}
+            catch(error:Exception){if(ticket==epoch)withContext(Dispatchers.Main){
+                android.util.Log.w("AliflixTalk", "Microphone capture failed: ${error.javaClass.simpleName}")
+                disconnected(ticket,false)
+            }}
         }
         update { it.copy(microphoneReady=true) }
     }
@@ -2800,6 +2831,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         clearFrameAttention()
         speechToolJobs.values.toList().forEach{it.cancel()};speechToolJobs.clear()
         remoteSpeechActive=false;remoteActivitySeen=false;remoteSpeechEndedAt=0L;speechInputTurn=-1L;microphoneTurn=-1L;speechInputText="";joinSpeechInput=false
+        playerVoicePcm = null
         comparisonPreparation?.cancel();comparisonPreparation=null
         synchronized(microphoneOwnership){captureGeneration++;inputTurns.reset();duplexGate.reset()}
         speechMonitor?.close();speechMonitor=null;generationOpen=false;discardInterruptedGeneration=false

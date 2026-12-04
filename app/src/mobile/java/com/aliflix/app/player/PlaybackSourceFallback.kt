@@ -6,6 +6,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY)
+
 internal fun filmoStartupLanguage(media: Media): String =
     if (canonicalSubtitleLanguageCode(media.originalLanguage) == "DE") "de" else "en"
 

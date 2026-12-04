@@ -36,6 +36,53 @@ class NativeSubtitleRenderingTest {
         if(previousAuto==null) editor.remove(autoKey) else editor.putBoolean(autoKey,previousAuto!!)
         editor.commit()
     }
+
+    @Test fun failedCoralineGermanSelectionKeepsSameLanguageCaptionsAndSync() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveCoralineCaptions") == "true")
+        val context = instrumentation.targetContext
+        grantNativeFixtureNetworkPermission()
+        val selection = com.aliflix.app.model.PlaybackSelection(
+            com.aliflix.app.model.Media(14836, com.aliflix.app.model.MediaType.MOVIE, "Coraline", year = "2009", originalLanguage = "en"),
+            source = com.aliflix.app.model.PlaybackSource(com.aliflix.app.model.PlaybackProviderId.CINEJOY),
+        )
+        val flixerGerman = kotlinx.coroutines.runBlocking {
+            FlixerSubtitleRepository.tracks(selection, refresh = true).first { it.languageCode == "DE" }
+        }
+        val intent = Intent(context, NativePlayerActivity::class.java).putExtra("selection", selection.nativeJson())
+        context.stopService(Intent(context, NativePlaybackService::class.java))
+        try {
+            ActivityScenario.launch<NativePlayerActivity>(intent, nativePhoneLaunchOptions()).use { scenario ->
+                await("Coraline video decoded") { NativePlaybackService.renderedStreamUrl != null }
+                val active = requireNotNull(NativePlaybackService.activeRequest)
+                val cineJoyGerman = active.sourceCaptionTracks("CineJoy").firstOrNull { it.languageCode == "DE" }
+                val selectedTracks = listOfNotNull(cineJoyGerman, flixerGerman, flixerGerman.copy(
+                    downloadToken = "${com.aliflix.app.BuildConfig.RECOMMENDATION_AI_BASE_URL}/v3/missing-caption.vtt",
+                ))
+                val receipt = org.json.JSONArray()
+                for ((index, track) in selectedTracks.withIndex()) {
+                    scenario.onActivity { it.applySubtitle(track) }
+                    await("German captions remained available after selection ${index + 1}") {
+                        var ready = false
+                        scenario.onActivity {
+                            val state = it.playbackUiState
+                            assertNull(state.subtitleError)
+                            ready = !state.subtitleLoading && state.activeSubtitleTrack?.languageCode == "DE" && state.audioSyncAvailable
+                            if (ready) {
+                                val broken = index == selectedTracks.lastIndex
+                                if (broken) assertNotEquals(track.downloadToken, state.activeSubtitleTrack?.downloadToken)
+                                receipt.put(org.json.JSONObject().put("requested", track.releaseName)
+                                    .put("case", if (broken) "http_404" else "live")
+                                    .put("loaded", state.activeSubtitleTrack?.releaseName).put("syncEnabled", state.audioSyncAvailable))
+                            }
+                        }
+                        ready
+                    }
+                }
+                File(context.getExternalFilesDir(null), "coraline-german-captions.json").writeText(receipt.toString())
+            }
+        } finally { context.stopService(Intent(context, NativePlaybackService::class.java)) }
+    }
     @Test fun firstFrameAndLateCaptionsNeverReprepareTheStream() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

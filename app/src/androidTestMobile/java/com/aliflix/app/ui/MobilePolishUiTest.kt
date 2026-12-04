@@ -242,6 +242,19 @@ class MobilePolishUiTest {
         capture("sync-retry.png")
     }
 
+    @Test fun toolbarSubtitlesSheetExposesEnabledSyncWithoutAProgressBar() {
+        var attempts = 0
+        compose.setContent { AliflixMobileTheme {
+            NativePlayerScreen(NativePlayerUi(title = "Fixture", ready = true, audioSyncAvailable = true,
+                playbackSelection = PlaybackSelection(Media(1, MediaType.MOVIE, "Fixture"))), null,
+                onSyncWithAudio = { attempts++ })
+        } }
+        compose.onNodeWithContentDescription("Subtitles").performClick()
+        compose.onNodeWithText("SUBTITLE SYNC").assertIsDisplayed()
+        compose.onNodeWithText("Sync with Audio").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, attempts) }
+    }
+
     @Test fun downloadQualityChoicesMigrateInlineAndPreserveStreamingQuality() {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         val preferences=context.getSharedPreferences("offline-downloads",android.content.Context.MODE_PRIVATE)

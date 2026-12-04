@@ -10,6 +10,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal suspend fun readMobileSubtitleBytes(url: String,
+    referer: String? = null,
     connectionFactory: (String) -> HttpURLConnection = { URL(it).openConnection() as HttpURLConnection },
 ): ByteArray = suspendCancellableCoroutine { continuation ->
     val active = AtomicReference<HttpURLConnection?>()
@@ -30,6 +31,11 @@ internal suspend fun readMobileSubtitleBytes(url: String,
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
                     setRequestProperty("Accept", "application/json, application/zip, text/plain, text/vtt, application/octet-stream, */*")
                     setRequestProperty("Accept-Encoding", "identity")
+                    referer?.let {
+                        setRequestProperty("Referer", it)
+                        val page = URL(it)
+                        setRequestProperty("Origin", "${page.protocol}://${page.authority}")
+                    }
                 }
                 active.set(connection)
                 try {

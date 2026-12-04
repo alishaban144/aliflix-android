@@ -195,6 +195,12 @@ internal object CineJoyNativeCatalog {
         parsePlaylists(dec).map { Playlist(it,parseCaptionOptions(dec,it)) }
     }
 
+    suspend fun refreshCaptions(selection: PlaybackSelection, serverLabel: String, request: NativePlaybackRequest): List<SubtitleTrack> {
+        val server = serverFromLabel(serverLabel) ?: return emptyList()
+        return playlistsForServer(selection, server, request.userAgent)
+            .flatMap { request.copy(sourceSubtitleOptions = it.captions).sourceCaptionTracks(selection.source.identity.displayName) }
+    }
+
     suspend fun resolve(
         selection: PlaybackSelection,
         positionMs: Long,

@@ -194,7 +194,10 @@ class Talk190SceneDeviceTest {
                     androidx.core.view.WindowCompat.getInsetsController(player.window,player.window.decorView)
                         .hide(androidx.core.view.WindowInsetsCompat.Type.ime())
                 }
-                else launch(Dispatchers.Main){ player.talkVoice.debugInjectMicrophonePcm(talkValidationFixture(speech).readBytes()) }
+                else if (speech == "microphone") {
+                    withTimeout(10_000) { while (!player.talkVoice.state.value.microphoneReady) delay(50) }
+                    File(context.getExternalFilesDir(null), "talk190-mic-$titleCase-$index.ready").writeText(receipt.getString("question"))
+                } else launch(Dispatchers.Main){ player.talkVoice.debugInjectMicrophonePcm(talkValidationFixture(speech).readBytes()) }
                 var first=0L
                 val answer=withTimeout(65000) {
                     while(true) {
@@ -235,7 +238,15 @@ class Talk190SceneDeviceTest {
                 assertFalse(answer,Regex("(?i)trouble.{0,45}retriev|unable to (?:access|see)|cannot (?:access|see)|can't (?:access|see)|don't have.{0,20}(?:scene|details)").containsMatchIn(answer))
                 val timely=first in 1..if(speech==null)12000 else 25000
                 receipt.put("latencyWithinBudget",timely)
-                if(speech!=null){assertTrue("Missing rendered spoken scene answer",player.talkVoice.debugRenderedSamples>10000);receipt.put("speechInput",true).put("renderedSamples",player.talkVoice.debugRenderedSamples).put("recognizedQuestion",player.talkVoice.state.value.lines.lastOrNull{it.role=="user"}?.text)}
+                if(speech!=null){
+                    assertTrue("Missing rendered spoken scene answer",player.talkVoice.debugRenderedSamples>10000)
+                    val recognized = player.talkVoice.state.value.lines.drop(baseline).lastOrNull { it.role == "user" }?.text.orEmpty()
+                    receipt.put("speechInput", true).put("renderedSamples", player.talkVoice.debugRenderedSamples).put("recognizedQuestion", recognized)
+                    assertTrue("Spoken input was not transcribed", recognized.isNotBlank())
+                    args.getString("sceneExpectedSpeech")?.let {
+                        assertTrue("Unexpected speech transcript: $recognized", Regex(it, RegexOption.IGNORE_CASE).containsMatchIn(recognized))
+                    }
+                }
                 else assertEquals("Text mode must stay silent", 0L, player.talkVoice.debugRenderedSamples)
                 assertTrue(player.talkVoice.debugSceneFrames>0)
                 if(args.getString("sceneSubtitles")=="off") {

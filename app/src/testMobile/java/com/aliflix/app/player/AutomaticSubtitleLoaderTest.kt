@@ -127,6 +127,27 @@ class AutomaticSubtitleLoaderTest {
             { if (it.id == "empty") emptyList() else english }).load(movie, "EN", 0, 24f, { true })
         assertEquals("valid", result?.track?.id)
     }
+    @Test fun manualSelectionTriesSameLanguageAlternativesAfter404EmptyAndMislabeledFiles() = runTest {
+        val selected = track("selected", "deu")
+        val requests = mutableListOf<String>()
+        val german = listOf(SubtitleCue(1.0, 4.0, "Ich bin hier, aber wir haben dich nicht gesehen."))
+        val result = AutomaticSubtitleLoader(
+            sourceTracks = { listOf(selected, track("empty", "DE"), track("mislabeled", "de"), track("other-language", "AR")) },
+            searchTracks = { listOf(track("working", "ger")) },
+            download = {
+                requests += it.id
+                when (it.id) {
+                    "selected" -> throw SubtitleException("Not found", 404)
+                    "empty" -> emptyList()
+                    "working" -> german
+                    else -> arabic
+                }
+            },
+        ).load(movie, "DE", 0, 24f, { true }, preferClosestMovieEdition = false, selectedTrack = selected)
+        assertEquals(listOf("selected", "empty", "mislabeled", "working"), requests)
+        assertEquals("working", result?.track?.id)
+        assertEquals(german, result?.cues)
+    }
     @Test fun manualOffOrDisabledAutoNeverStartsLookup() = runTest {
         var calls = 0
         val result = AutomaticSubtitleLoader({ calls++; emptyList() }, { calls++; emptyList() }, { calls++; english })

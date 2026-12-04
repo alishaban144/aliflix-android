@@ -166,6 +166,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+internal const val ONLINE_SOURCES_UNAVAILABLE = "No playable streaming source"
+
 internal data class NativePlayerUi(
     val videoBottomPx: Int = 0,
     val captionBottomPx: Int = 0,
@@ -607,6 +609,7 @@ internal fun NativePlayerScreen(
 
         // In-Player Failure / Error Card (Keeping user inside player)
         if (state.error != null && !preparing) {
+            val chooseSource = state.error == ONLINE_SOURCES_UNAVAILABLE
             Surface(
                 modifier = Modifier.align(Alignment.Center).padding(24.dp).widthIn(max = 440.dp),
                 shape = RoundedCornerShape(20.dp),
@@ -618,10 +621,12 @@ internal fun NativePlayerScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Icon(if (state.verificationRequired) Icons.Rounded.VerifiedUser else Icons.Default.CloudOff, contentDescription = null,
-                        tint = if (state.verificationRequired) AliflixAccentSecondary else AliflixError, modifier = Modifier.size(42.dp))
-                    Text(if (state.verificationRequired) "Verify streaming source" else "Playback Problem", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                    Text(state.error, color = Color.White.copy(alpha = 0.75f), textAlign = TextAlign.Center, fontSize = 13.sp)
+                    if (!chooseSource) {
+                        Icon(if (state.verificationRequired) Icons.Rounded.VerifiedUser else Icons.Default.CloudOff, contentDescription = null,
+                            tint = if (state.verificationRequired) AliflixAccentSecondary else AliflixError, modifier = Modifier.size(42.dp))
+                        Text(if (state.verificationRequired) "Verify streaming source" else "Playback Problem", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text(state.error, color = Color.White.copy(alpha = 0.75f), textAlign = TextAlign.Center, fontSize = 13.sp)
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1091,8 +1096,6 @@ internal fun NativePlayerScreen(
                         } else TrackOptions(player, C.TRACK_TYPE_AUDIO, trackRevision, pendingAudio = audioSelection.pending, confirmedAudio = audioSelection.selected.takeUnless { state.external }, onTrackSelected = onAudioSelected) { _, _ -> }
                         Spacer(Modifier.height(4.dp))
                         }
-                        if (sheet == "Audio & subtitles") {
-                        // Subtitle Sync / Delay
                         Text("SUBTITLE SYNC", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         val syncing = state.audioSyncState == "Syncing…"
                         val synced = state.audioSyncState == "Synced" && state.audioSyncApplied
@@ -1176,17 +1179,18 @@ internal fun NativePlayerScreen(
                                 }
                             }
                         }
-                        AliflixSubtitleOffsetCard(
-                            tenths = settings.subtitleDelayTenths,
-                            onStep = onSubtitleDelayStep,
-                            onReset = { onSubtitleDelayChange(0) },
-                            onTogglePreview = {
-                                sheet = null
-                                controls = false
-                                previewOffset = true
-                            }.takeIf { state.ready && !state.external },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        if (sheet == "Audio & subtitles") {
+                            AliflixSubtitleOffsetCard(
+                                tenths = settings.subtitleDelayTenths,
+                                onStep = onSubtitleDelayStep,
+                                onReset = { onSubtitleDelayChange(0) },
+                                onTogglePreview = {
+                                    sheet = null
+                                    controls = false
+                                    previewOffset = true
+                                }.takeIf { state.ready && !state.external },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
 
                         // Subtitle Size & Live Preview (exposed in both direct [CC] and More → Audio & subtitles)

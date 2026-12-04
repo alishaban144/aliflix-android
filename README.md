@@ -21,8 +21,9 @@ For development, start with the [code map](docs/ARCHITECTURE.md), then use the [
 ## Downloads, Ask, and playback
 
 - **My Space → Downloads** counts only Aliflix-downloaded items in the Downloads header, shows each item's date, and offers **Properties** in the overflow menu with file name, size, format, and media details. Share works with on-device videos and supported Aliflix downloads (packaging compatible offline HLS tracks as MP4). On-device local videos can also search, download, and save online TMDB subtitles for offline playback.
-- **Ask Aliflix** and **Talk** use Gemini 4 Live for model-generated recommendations and conversations. The Worker verifies recommended titles against TMDB. Talk's text mode uses the Live transcript and keeps model audio muted.
-- **Sync With Audio** runs without a blocking progress bar and supports Arabic, English, and German audio and subtitles — including silent/choir intros via dialogue-aware audio probing, parallel Whisper ASR fuzzy matching, acoustic + lexical reference bridging for dubbed/cross-lingual editions and 24/23.976/25 fps drift, and automatic same-language candidate switching when an active track is broken or forced.
+- **Ask Aliflix** and **Talk** use Gemini 4 Live for model-generated recommendations and conversations. The Worker verifies recommended titles against TMDB. In-player Talk opens the microphone while the orb animates into place, stages scene evidence before the spoken turn, and can retry the audio once if the service sends neither a transcript nor a reply. Text mode uses the Live transcript and keeps model audio muted.
+- **Sync with Audio** is available in both the toolbar **Subtitles** sheet and **More → Audio & subtitles**. It supports Arabic, English, and German audio and subtitles, using speech anchors and reference captions to match timing and frame-rate drift. If a selected subtitle download fails or its cues are unusable, the player tries another verified track in the same language.
+- **Streaming sources** fall back to another server or provider for the same title or episode when a stream fails and an alternate is playable. Recovery keeps the playback position.
 - **Settings → Update → Share APK** opens the Android share sheet with the installed Aliflix APK.
 
 ## Ratings & Metadata Resolution

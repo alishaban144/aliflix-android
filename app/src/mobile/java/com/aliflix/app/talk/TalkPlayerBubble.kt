@@ -81,7 +81,9 @@ import kotlin.math.roundToInt
     val composerFocus = remember { FocusRequester() }
     val motion = !settledClosed && com.aliflix.app.ui.common.rememberMobileMotionEnabled() && com.aliflix.app.ui.common.rememberMobileResumed() &&
         android.animation.ValueAnimator.areAnimatorsEnabled()
-    val activity = talkOrbActivity(state, typing && !state.sending)
+    val capturing = !typing && state.microphoneReady && !state.muted
+    val observedActivity = talkOrbActivity(state, typing && !state.sending)
+    val activity = if (capturing && observedActivity == TalkOrbActivity.CONNECT) TalkOrbActivity.LISTEN else observedActivity
     val appearance = remember(activity) { talkOrbAppearance(activity) }
     val openingLine = remember(state.conversationId, opened) { state.lines.size }
     val lastUser = state.lines.indexOfLast { it.role == "user" }
@@ -280,8 +282,8 @@ import kotlin.math.roundToInt
             TalkLiveOrb(state.phase,{session.state.value.level},motion,Modifier.fillMaxSize().testTag("talk-player-orb"),activity=activity,tracker=tracker,
                 attention=target?.center?.plus(overlayRootOrigin),
                 sceneFocus=target!=null,faceFloat=false,
-                compactHalo=true, haloReady=!typing && (connected && talkVoiceHaloReady(state) || !connected && state.microphoneReady && !state.muted),
-                eyesClosed=!state.textMode && !connected,blinkOnConnect=!state.textMode && connected,
+                compactHalo=true, haloReady=!typing && (connected && talkVoiceHaloReady(state) || capturing),
+                eyesClosed=!opened,blinkOnConnect=capturing,
                 playerThinking=thinking)
         }
     }

@@ -11,9 +11,9 @@ internal object FlixerSubtitleRepository {
     private data class Cached(val at: Long, val tracks: List<SubtitleTrack>)
     private val cache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
 
-    suspend fun tracks(selection: PlaybackSelection): List<SubtitleTrack> = coroutineScope {
+    suspend fun tracks(selection: PlaybackSelection, refresh: Boolean = false): List<SubtitleTrack> = coroutineScope {
         val key = subtitleContentKey(selection)
-        cache[key]?.takeIf { System.currentTimeMillis() - it.at < 15 * 60_000 }?.let { return@coroutineScope it.tracks }
+        if (!refresh) cache[key]?.takeIf { System.currentTimeMillis() - it.at < 15 * 60_000 }?.let { return@coroutineScope it.tracks }
         val route = if (selection.media.type == MediaType.TV)
             "tv/${selection.media.id}/${selection.seasonNumber ?: 1}/${selection.episodeNumber ?: 1}"
         else "movie/${selection.media.id}"
@@ -44,7 +44,8 @@ internal object FlixerSubtitleRepository {
             val url = item.optString("file").replace(" ", "%20")
             if (language == null || !url.startsWith("https://")) null else
                 SubtitleTrack("flixer:$url", language.code, language.displayName, "Flixer · $label", "$label.vtt",
-                    Regex("\\sHi\\d*$", RegexOption.IGNORE_CASE).containsMatchIn(label), "vtt", null, url)
+                    Regex("\\sHi\\d*$", RegexOption.IGNORE_CASE).containsMatchIn(label), "vtt", null, url,
+                    referer = PlaybackSource(MobilePlaybackProvider.FLIXER).baseUrl)
         }
     }
 }

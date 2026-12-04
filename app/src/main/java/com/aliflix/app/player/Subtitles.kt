@@ -27,6 +27,7 @@ data class SubtitleTrack(
     val downloadToken: String,
     val hashMatched: Boolean = false,
     val timingOffsetMs: Long = 0,
+    val referer: String? = null,
 )
 
 data class SubtitleCue(
@@ -107,7 +108,7 @@ class SubtitleRepository(
                 val item = tracks.optJSONObject(index) ?: return@mapNotNull null
                 val id = item.optString("id").trim()
                 val token = item.optString("downloadToken").trim()
-                if (id.isBlank() || !token.matches(Regex("[A-Za-z0-9_-]{8,900}"))) return@mapNotNull null
+                if (id.isBlank() || !token.matches(WORKER_SUBTITLE_TOKEN)) return@mapNotNull null
                 SubtitleTrack(
                     id = id,
                     languageCode = item.optString("languageCode", "SUB").trim().uppercase(),
@@ -135,13 +136,9 @@ class SubtitleRepository(
         withContext(Dispatchers.IO) {
             val directUrl = directSubtitleUrl(track.downloadToken)
             val workerUrl = "$baseUrl/v3/subtitles/download/${track.downloadToken}"
-            val response = if (directUrl != null && !directUrl.contains("dl.subdl.com")) {
-                try {
-                    readBytes(directUrl)
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    readBytes(workerUrl)
-                }
+            val isWorkerToken = track.downloadToken.matches(WORKER_SUBTITLE_TOKEN)
+            val response = if (!isWorkerToken && directUrl != null) {
+                readMobileSubtitleBytes(directUrl, track.referer)
             } else {
                 try {
                     readBytes(workerUrl)
@@ -150,7 +147,7 @@ class SubtitleRepository(
                     if(e is SubtitleException && e.status==429)throw e
                     if (directUrl != null) {
                         try {
-                            readBytes(directUrl)
+                            readMobileSubtitleBytes(directUrl, track.referer)
                         } catch (error: Exception) {
                             if (error is CancellationException) throw error
                             throw e
@@ -197,6 +194,8 @@ class SubtitleRepository(
         readMobileSubtitleBytes(url)
 
 }
+
+private val WORKER_SUBTITLE_TOKEN = Regex("[A-Za-z0-9_-]{8,900}")
 
 internal fun directSubtitleUrl(token: String): String? {
     if (token.startsWith("https://") || token.startsWith("http://")) return token
