@@ -4,7 +4,7 @@ import { gemini4LiveRecommendationPicks } from '../src/fastRecommendations';
 import { EDITORIAL_RECOMMENDATIONS_PROMPT } from '../src/prompts';
 
 function liveJsonSocketResponse(
-  onPayload: (payload: { setup?: any; clientContent?: any }, send: (v: unknown) => void) => void,
+  onPayload: (payload: { setup?: any; clientContent?: any; realtimeInput?: { text: string } }, send: (v: unknown) => void) => void,
 ) {
   const pair = new WebSocketPair();
   pair[1].accept();

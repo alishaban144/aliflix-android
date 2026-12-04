@@ -9,6 +9,20 @@ import org.junit.Test
 /** Replays the provider ordering captured in the physical Annihilation failure. */
 class TalkWireReplayDeviceTest {
     @get:Rule val compose=freshTalkValidationRule(localAudio=true)
+    @Test fun textModeIgnoresLiveAudioAndWaitsForTranscription() {
+        val session = compose.activity.voice
+        compose.runOnUiThread {
+            session.setTextMode(true)
+            session.debugPreviewUserQuestion("Why is the sky blue?")
+            session.debugReplayServerMessage(JSONObject("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]},"generationComplete":true}}"""))
+            assertFalse(session.state.value.answerComplete)
+            assertEquals(0L, session.debugPlayedSamples)
+            session.debugReplayServerMessage(JSONObject("""{"serverContent":{"outputTranscription":{"text":"Air scatters blue light."},"generationComplete":true,"turnComplete":true}}"""))
+            assertTrue(session.state.value.answerComplete)
+            assertEquals("Air scatters blue light.", session.state.value.lines.last().text)
+            assertEquals(0L, session.debugRenderedSamples)
+        }
+    }
     @Test fun aCompletedTypedAnswerKeepsItsSocketForTheFollowUpBeforeLateTurnComplete(){
         val session=compose.activity.voice
         compose.runOnUiThread{

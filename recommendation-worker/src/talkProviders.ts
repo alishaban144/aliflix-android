@@ -122,12 +122,9 @@ export function liveSetup(context: TalkContext) {
   if((context.companionVersion||0)>=12&&upgraded.parameters.properties.bridge)upgraded.parameters.properties={bridge:upgraded.parameters.properties.bridge,...upgraded.parameters.properties};
   return upgraded;
  });
- const thinkingConfig = (context.textMode && (context.companionVersion || 0) >= 20) || context.activePlayer?.id
-   ? { thinkingConfig: { thinkingLevel: 'low' } }
-   : {};
+ // Talk sends scheduled tool responses, which Gemini 4 Live supports in its default thinking mode.
  return { model: 'models/'+TALK_MODEL,
   generationConfig: { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
-      ...thinkingConfig,
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
   // Legacy installed clients cannot answer the new local topic/history tools.

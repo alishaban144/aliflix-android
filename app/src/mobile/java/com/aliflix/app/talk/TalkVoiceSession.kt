@@ -1449,7 +1449,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     emitContinuation("The viewer has just opened a fresh voice conversation. Offer a brief, naturally voiced welcome in the established response language ("+(responseLanguage?:"en")+"). Compose it for this moment; use relaxed, warm prosody. One short greeting, no pitch, feature list, lookup, question or canned catchphrase. Never greet again after a reconnect or a voice change. If the viewer starts speaking, yield immediately.")
                 }
             }
-            catch(_:Exception){suspendSession();update{it.copy(phase="Audio unavailable")}}
+            catch(cancelled:CancellationException){throw cancelled}
+            catch(_:Exception){if(ticket==epoch&&permitted){suspendSession();update{it.copy(phase="Audio unavailable")}}}
         } }
         message.optJSONObject("voiceActivity")?.optString("type")?.takeIf{!localActivityMode}?.let { activity ->
             if(activity=="ACTIVITY_START"&&!remoteSpeechActive){
@@ -1951,7 +1952,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     v.copy(lines=lines.takeLast(64))
                 }
             }
-            content.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts->
+            content.optJSONObject("modelTurn")?.optJSONArray("parts")?.takeUnless { state.value.textMode }?.let { parts->
                 generationOpen=true
                 val hasAudioPart = (0 until parts.length()).any { parts.getJSONObject(it).optJSONObject("inlineData") != null }
                 if(parts.length()>0){if(hasAudioPart) endOfAudio=false; commitQuestion()}
