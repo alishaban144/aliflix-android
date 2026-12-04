@@ -138,7 +138,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         comparisonPreparation?.cancel();comparisonPreparation=null;comparisonTurn=-1L
         awaitingInterrupt=false
         markStoppedTurn()
-        userTurn.incrementAndGet();responseTurn=-1L;turnHasAudio=false;inputTurnActive=true;continueAfterReconnect=false
+        userTurn.incrementAndGet();responseTurn=-1L;turnHasAudio=false;nativeTextInTurn=false;inputTurnActive=true;continueAfterReconnect=false
         pendingTitles=emptyList();awaitingToolAnswer=false;pendingAnswerNeedsTitle=false;pendingToolReply=null;toolAnswerNudges=0;recommendationDelivery.clear();deliveryCorrections=0;recommendationLookup=false;recommendationPool=emptyList();recommendationRequestTurn=-1L;recommendationReply=null;cardsCommittedTurn=-1L;presentationRetries=0
         pendingNativeNavigation=null
         researchNote=null;researchNoteUsedTurn=-1L;chatCollectionCommittedTurn=-1L;chatReply.reset()
@@ -491,20 +491,26 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val directDiscovery=TalkPlayerConnection.current()==null&&talkDiscoveryQuestion(question,state.value.cards.group.isNotEmpty())
             try {
                 if(directDiscovery) {
-                    // Start Hydrogen + TMDB discovery immediately without waiting for
+                    // Start Gemini 4 Live + TMDB discovery immediately without waiting for
                     // Live WebSocket handshake + model tool-dispatch latency.
                     recommendationLookup=true
-                    val connectJob=scope.launch { if(!permitted)runCatching { connect() } }
-                    val sessionId=backendSession?:withTimeoutOrNull(6000) {
-                        while(backendSession==null&&turnTicket==userTurn.get()&&!closed) {
-                            if(!connectJob.isActive&&!permitted)break
-                            delay(25)
-                        }
-                        backendSession
-                    }?:run {
-                        val minted=mintLiveSession(buildConversationContext(17))
+                    val sessionId = if (state.value.textMode && backendSession == null) {
+                        val minted=mintLiveSession(buildConversationContext(20))
                         if(turnTicket==userTurn.get()&&!closed){ephemeral=minted;backendSession=minted.getString("session")}
                         minted.getString("session")
+                    } else {
+                        val connectJob=scope.launch { if(!permitted)runCatching { connect() } }
+                        backendSession?:withTimeoutOrNull(6000) {
+                            while(backendSession==null&&turnTicket==userTurn.get()&&!closed) {
+                                if(!connectJob.isActive&&!permitted)break
+                                delay(25)
+                            }
+                            backendSession
+                        }?:run {
+                            val minted=mintLiveSession(buildConversationContext(20))
+                            if(turnTicket==userTurn.get()&&!closed){ephemeral=minted;backendSession=minted.getString("session")}
+                            minted.getString("session")
+                        }
                     }
                     if(turnTicket==userTurn.get()&&!closed&&sessionId.isNotBlank()&&startNativeRecommendations(allowDirectChat=true)) {
                         return@launch
@@ -874,6 +880,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private var stalledRecoveries=0
     private var continueAfterReconnect=false
     private var turnHasAudio=false
+    private var nativeTextInTurn=false
     private var startedAt = 0L
     @Volatile private var awaitingInterrupt = false
     private val outputLock = Any()
@@ -934,7 +941,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
         if(closed||sessionOwner!=account||attempt!=connectAttempt)return
         reconnects = 0; projectFailovers=0; permitted = true; startedAt = SystemClock.elapsedRealtime()
-        conversationContext = buildConversationContext(if(player) 19 else 17)
+        conversationContext = buildConversationContext(20)
         val ticket = ++epoch
         if(player && !state.value.textMode) {
             initialAudio = scope.launch(Dispatchers.Main, start=CoroutineStart.LAZY) {
@@ -987,7 +994,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
 
     private suspend fun resumeParkedPlayer(): Boolean {
-        val key = playerConnectionKey(buildConversationContext(19))
+        val key = playerConnectionKey(buildConversationContext(20))
         val owned = runCatching { accountTicket() }.isSuccess
         if(!owned || key!=parkedPlayerKey || state.value.textMode || !socketReady) {
             suspendSession()
@@ -1084,7 +1091,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if(closed || permitted || playerPreparation?.isActive==true || state.value.textMode ||
             debugOfflineConnection || BuildConfig.DEBUG && debugSkipPlayerPreparation)return
         runCatching { accountTicket() }.getOrNull() ?: return
-        val current = buildConversationContext(19)
+        val current = buildConversationContext(20)
         val key = playerConnectionKey(current) ?: return
         if(playerPreparationKey==key)return
         val now = SystemClock.elapsedRealtime()
@@ -1131,7 +1138,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if(prepared.key!=playerConnectionKey(conversationContext) ||
             prepared.credential.optString("inputActivity")!="manual" ||
             prepared.credential.optString("voice")!=state.value.voice ||
-            prepared.credential.optString("model")!="gemini-3.8-live")return false
+            prepared.credential.optString("model")!="gemini-4-live")return false
         val claimed=prepared.claim(
             receive={ message ->
                 if(ticket==epoch&&permitted)scope.launch {
@@ -1268,7 +1275,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 ephemeral=minted;backendSession=minted.getString("session");resumeHandle=null
             }
             val live=checkNotNull(ephemeral)
-            require(live.getString("model")=="gemini-3.8-live" && live.getString("voice")==state.value.voice)
+            require(live.getString("model")=="gemini-4-live" && live.getString("voice")==state.value.voice)
             localActivityMode=live.optString("inputActivity")=="manual"
             check(localActivityMode){"This client requires explicit microphone activity ownership"}
             if(ticket!=epoch || !permitted) return
@@ -1431,7 +1438,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     remoteSpeechActive -> "Listening"
                     pending -> "Thinking"
                     else -> "Listening"
-                },provider="gemini-3.8-live · ${it.voice}",connectionDetail="")}
+                },provider="gemini-4-live · ${it.voice}",connectionDetail="")}
                 if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)12000 else 45000)
                 val changedVoice=pendingVoiceAcknowledgement
                 if(changedVoice!=null){
@@ -1902,7 +1909,21 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             // duplicate tool acknowledgements cannot append errors, alternate
             // suggestions or a second narration after its verified delivery.
             if(presentationDelivered&&!awaitingToolAnswer&&tools.isEmpty())return
-            content.optJSONObject("outputTranscription")?.optString("text")?.let { text->
+            val nativeModelText = buildString {
+                val arr = content.optJSONObject("modelTurn")?.optJSONArray("parts")
+                if (arr != null) for (idx in 0 until arr.length()) {
+                    val p = arr.optJSONObject(idx) ?: continue
+                    if (!p.optBoolean("thought", false)) {
+                        val t = p.optString("text")
+                        if (t.isNotEmpty()) append(t)
+                    }
+                }
+            }
+            if (nativeModelText.isNotEmpty()) nativeTextInTurn = true
+            val incomingText = nativeModelText.ifEmpty {
+                if (nativeTextInTurn) "" else content.optJSONObject("outputTranscription")?.optString("text").orEmpty()
+            }
+            incomingText.takeIf { it.isNotEmpty() }?.let { text->
                 if(text.isNotBlank())reconnects=0
                 generationOpen=true
                 val newChatSegment=responseTurn!=userTurn.get()
@@ -1932,7 +1953,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
             content.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts->
                 generationOpen=true
-                if(parts.length()>0){endOfAudio=false;commitQuestion()}
+                val hasAudioPart = (0 until parts.length()).any { parts.getJSONObject(it).optJSONObject("inlineData") != null }
+                if(parts.length()>0){if(hasAudioPart) endOfAudio=false; commitQuestion()}
                 for(i in 0 until parts.length()) {
                 val data=parts.getJSONObject(i).optJSONObject("inlineData")?:continue
                 if(!data.optString("mimeType").startsWith("audio/pcm"))continue

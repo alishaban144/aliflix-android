@@ -13,12 +13,41 @@ import java.util.concurrent.atomic.AtomicLong
  * and two 128-value recurrent states. Context is audio, not zero padding.
  * ONNX allocations and inference never run on the audible renderer thread.
  */
-internal class SileroSpeechSession(model: ByteArray) : AutoCloseable {
-    private val environment = OrtEnvironment.getEnvironment()
-    private val session = OrtSession.SessionOptions().use { options ->
-        options.setIntraOpNumThreads(1); options.setInterOpNumThreads(1)
-        environment.createSession(model, options)
+internal class SileroSpeechSession private constructor(
+    private val environment: OrtEnvironment,
+    private val session: OrtSession,
+    private val ownsSession: Boolean,
+) : AutoCloseable {
+    constructor(model: ByteArray) : this(
+        environment = OrtEnvironment.getEnvironment(),
+        session = OrtSession.SessionOptions().use { options ->
+            options.setIntraOpNumThreads(1); options.setInterOpNumThreads(1)
+            OrtEnvironment.getEnvironment().createSession(model, options)
+        },
+        ownsSession = true,
+    )
+
+    companion object {
+        private val lock = Any()
+        @Volatile private var cachedSession: OrtSession? = null
+
+        fun shared(context: Context): SileroSpeechSession {
+            val env = OrtEnvironment.getEnvironment()
+            val existing = cachedSession
+            if (existing != null) return SileroSpeechSession(env, existing, ownsSession = false)
+            val created = synchronized(lock) {
+                cachedSession ?: context.applicationContext.assets.open("silero-vad-8k.onnx").use { input ->
+                    val model = input.readBytes()
+                    OrtSession.SessionOptions().use { options ->
+                        options.setIntraOpNumThreads(1); options.setInterOpNumThreads(1)
+                        env.createSession(model, options)
+                    }
+                }.also { cachedSession = it }
+            }
+            return SileroSpeechSession(env, created, ownsSession = false)
+        }
     }
+
     private var state = FloatArray(256)
     private val context = FloatArray(32)
     private var quietChunks = 0
@@ -45,7 +74,7 @@ internal class SileroSpeechSession(model: ByteArray) : AutoCloseable {
             }
         }
     }
-    override fun close() = session.close()
+    override fun close() { if (ownsSession) session.close() }
 }
 
 /** Bounded transient PCM queue (320 KiB, ~20 s burst cushion). Overflow leaves evidence unknown;
@@ -91,8 +120,7 @@ internal class NeuralSpeechWorker(context: Context,
     private fun run() {
         try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-            val model = appContext.assets.open("silero-vad-8k.onnx").use { it.readBytes() }
-            SileroSpeechSession(model).use { detector ->
+            SileroSpeechSession.shared(appContext).use { detector ->
                 ready = true
                 val samples = FloatArray(256)
                 var count = 0; var start = 0.0; var expected = Double.NaN

@@ -72,27 +72,33 @@ describe('named source-bound player story',()=>{
   expect(result.mentionedCharacters.map(c=>c.name)).toEqual(['Daniel Kellner','Jane Blankenship']);
   expect(JSON.stringify(result)).not.toContain('Future Identity');
  });
- it('sends independent story, credits and much more than the Live transcript page, returning only bounded analysed facts',async()=>{
-  const q=request();q.dialogue=Array.from({length:200},(_,i)=>[i*4,i*4+2,`Earlier exchange ${i}: `+'evidence '.repeat(12)]);
-  const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValue(Response.json({candidates:[{content:{parts:[{text:JSON.stringify(answer())}]}}]}));
-  const result=await understandPlayerStory(q,sources,{GEMINI_API_KEY:'test-only',GEMINI_SCENE_MODEL:'gemini-4-hydrogen'} as RecommendationEnv);
-  expect(result.status).toBe('grounded');
-  const body=JSON.parse(String(fetcher.mock.calls[0][1]?.body));expect(body.generationConfig.thinkingConfig.thinkingLevel).toBe('low');const data=JSON.parse(body.contents[0].parts[0].text);
-  expect(JSON.stringify(body.generationConfig.responseJsonSchema)).not.toContain('maxItems');expect(data.dialogue).toHaveLength(200);expect(JSON.stringify(data.dialogue).length).toBeGreaterThan(12000);
-  expect(data.independentResearch[0].id).toBe('wiki-rev-1');expect(body.contents[0].parts[2].inlineData.mimeType).toBe('image/jpeg');
-  expect(JSON.stringify(result)).not.toContain('quarantined background');expect(body.systemInstruction.parts[0].text).toContain('past event revealed later');
+ it('compiles grounded scene memory exclusively via Gemini 4 Live across keys',async()=>{
+  const q=request();q.dialogue=Array.from({length:40},(_,i)=>[i*4,i*4+2,`Earlier exchange ${i}: `+'evidence '.repeat(4)]);
+  let capturedSetup:any;let capturedClient:any;
+  const fetcher=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>{
+   const pair=new WebSocketPair();pair[1].accept();
+   pair[1].addEventListener('message',event=>{
+    const msg=JSON.parse(String(event.data));
+    if(msg.setup){capturedSetup=msg.setup;pair[1].send(JSON.stringify({setupComplete:{}}));}
+    if(msg.clientContent){capturedClient=msg.clientContent;pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'compile_scene_memory',args:answer()}]}}));}
+   });
+   return new Response(null,{status:101,webSocket:pair[0]});
+  });
+  const result=await understandPlayerStory(q,sources,{GEMINI_API_KEY:'test-only',GEMINI_SCENE_MODEL:'gemini-4-live'} as RecommendationEnv);
+  expect(result.status).toBe('grounded');expect((result as {provider?:string}).provider).toBe('gemini-4-live');
+  expect(capturedSetup.model).toBe('models/gemini-4-live');
+  expect(capturedSetup.generationConfig.responseModalities).toEqual(['TEXT']);
+  expect(capturedSetup.generationConfig.thinkingConfig).toEqual({thinkingLevel:'low'});
+  const data=JSON.parse(capturedClient.turns[0].parts[0].text);
+  expect(data.independentResearch[0].id).toBe('wiki-rev-1');expect(capturedClient.turns[0].parts[2].inlineData.mimeType).toBe('image/jpeg');
+  expect(JSON.stringify(result)).not.toContain('quarantined background');expect(capturedSetup.systemInstruction.parts[0].text).toContain('past event revealed later');
+  expect(fetcher).toHaveBeenCalledTimes(1);
  });
- it('separates focused fast extraction from the Hydrogen conversation and supports either configured model',async()=>{
-  const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValue(Response.json({candidates:[{content:{parts:[{text:JSON.stringify(answer())}]}}]}));
-  expect((await understandPlayerStory(request(),sources,{GEMINI_API_KEY:'test-only',GEMINI_GENERATION_MODEL:'gemini-4-hydrogen'} as RecommendationEnv)).status).toBe('grounded');
-  expect(String(fetcher.mock.calls[0][0])).toContain('gemini-3.6-flash:generateContent');
-  expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).generationConfig.thinkingConfig.thinkingLevel).toBe('low');
-  await understandPlayerStory(request(),sources,{GEMINI_API_KEY:'test-only',GEMINI_SCENE_MODEL:'gemini-4-hydrogen'} as RecommendationEnv);
-  expect(String(fetcher.mock.calls[1][0])).toContain('gemini-4-hydrogen:generateContent');
-  expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).generationConfig.thinkingConfig.thinkingLevel).toBe('low');
-  await understandPlayerStory(request(),sources,{GEMINI_API_KEY:'test-only',GEMINI_SCENE_MODEL:'gemini-3.5-flash-lite'} as RecommendationEnv);
-  expect(String(fetcher.mock.calls[2][0])).toContain('gemini-3.5-flash-lite:generateContent');
-  expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body)).generationConfig.thinkingConfig.thinkingLevel).toBe('minimal');
+ it('defers compilation on a greeting without spending model inference',async()=>{
+  const fetcher=vi.spyOn(globalThis,'fetch');
+  const q=request();q.question='Hi';
+  const result=await understandPlayerStory(q,sources,{GEMINI_API_KEY:'test-only'} as RecommendationEnv);
+  expect(result.status).toBe('research_ready');expect((result as any).deferred).toBe(true);expect(fetcher).not.toHaveBeenCalled();
  });
  it('requires evidence for a premise correction and retains a specifically unresolved premise',()=>{
   const value={...answer(),premiseChecks:[{claim:'Jane is responsible',verdict:'contradicted',correction:'The reassurance denies her responsibility.',cueIds:[2],frameIds:[]}]};
@@ -112,17 +118,11 @@ describe('named source-bound player story',()=>{
   expect(result).toMatchObject({status:'limited',preferredFailure:'timeout'});
   expect(JSON.stringify(result)).not.toContain('quarantined background');
  });
- it('uses current Cloudflare vision with the same evidence gates and bounded temporal images',async()=>{
-  const run=vi.fn().mockResolvedValue({choices:[{message:{content:JSON.stringify(answer())}}]});
+ it('never invokes legacy Cloudflare vision even when AI binding is passed without Gemini keys',async()=>{
+  const run=vi.fn();
   const q=request();q.frames=Array.from({length:4},(_,i)=>({seconds:1190+i,data:'/9j/AA=='}));
   const result=await understandPlayerStory(q,sources,{AI:{run}} as unknown as RecommendationEnv);
-  expect(result.status).toBe('grounded');const body=run.mock.calls[0][1];
-  expect(run.mock.calls[0][0]).toBe('@cf/qwen/qwen3.8-27b');expect(body.messages[1].content.filter((p:{type:string})=>p.type==='image_url')).toHaveLength(3);
-  expect(body.reasoning_effort).toBe('low');expect(body.store).toBe(false);
-  const invalid=answer();invalid.characters[0].name='Invented Person';run.mockResolvedValue({choices:[{message:{content:JSON.stringify(invalid)}}]});
-  const retained=await understandPlayerStory(request(),sources,{AI:{run}} as unknown as RecommendationEnv);
-  expect(retained).toMatchObject({status:'grounded',characters:[],explanation:''});
-  expect(JSON.stringify(retained)).not.toContain('Invented Person');
+  expect(result.status).toBe('limited');expect(run).not.toHaveBeenCalled();
  });
  it('versions the new read-only capability without breaking the installed client contract',()=>{
   const setup=(version:number)=>liveSetup(TalkContextSchema.parse({companionVersion:version,recentProgress:[],stickyLanguage:true}));

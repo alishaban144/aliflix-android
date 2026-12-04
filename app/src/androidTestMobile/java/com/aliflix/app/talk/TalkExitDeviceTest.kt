@@ -37,7 +37,7 @@ class TalkExitDeviceTest {
     val began=android.os.SystemClock.elapsedRealtime()
     withContext(Dispatchers.Main){session.debugInjectText(prompt)}
     withTimeout(30000){while(session.debugFirstAudioAt==0L||session.debugTurnCompleteAt<session.debugFirstAudioAt||session.state.value.phase=="Speaking")delay(50)}
-    assertEquals("Aoede",session.debugVoice);assertEquals("gemini-3.8-live",session.debugModel)
+    assertEquals("Aoede",session.debugVoice);assertEquals("gemini-4-live",session.debugModel)
     assertNotEquals("ALIFLIX",session.state.value.words)
     assertEquals(if(index==3)"de" else "en",session.debugResponseLanguage)
     if(index>=2)assertTrue("New named subject must replace old topic",session.state.value.words.contains("DARK"))

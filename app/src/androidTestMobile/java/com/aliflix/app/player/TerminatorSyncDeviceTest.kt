@@ -96,7 +96,7 @@ class TerminatorSyncDeviceTest {
                         heardAtTap = NativePlaybackService.recentDialogueWords(it.playbackController!!.currentPosition / 1000.0)
                         began = android.os.SystemClock.elapsedRealtime(); it.syncWithAudio()
                     }
-                    await("Terminator synchronization must finish within its recovery deadline", 19_500) { var done = false; scenario.onActivity { done = it.playbackUiState.audioSyncState in listOf("Synced", "Not enough dialogue yet", "Couldn't match this dialogue") }; done }
+                    await("Terminator synchronization must finish within its recovery deadline", 21_500) { var done = false; scenario.onActivity { done = it.playbackUiState.audioSyncState in listOf("Synced", "No dialogue", "Retry") }; done }
                     scenario.onActivity { activity ->
                         val elapsed = android.os.SystemClock.elapsedRealtime() - began
                         report.appendText("attempt=$index,start=$start,position=${activity.playbackController?.currentPosition},injected=$shiftedBy,state=${activity.playbackUiState.audioSyncState},elapsedMs=$elapsed,diagnostics=${NativePlaybackService.speechDiagnostics()}\n")

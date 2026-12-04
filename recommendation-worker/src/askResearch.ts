@@ -1,4 +1,4 @@
-import { hydrogenRecommendationPicks, liveRecommendationPicks } from './fastRecommendations';
+import { gemini4LiveRecommendationPicks, liveRecommendationPicks } from './fastRecommendations';
 import { candidateEvidence } from "./askEvidence";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
@@ -57,7 +57,7 @@ type AskRequest = z.infer<typeof AskRequestSchema>;
 // Equivalent legacy provider aliases share research. The actual Hydrogen
 // pipeline has its own result identity so older cached results cannot win.
 export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined});
-const usesHydrogen=(request:AskRequest)=>(request.aiModel||request.geminiModel)==='gemini-4-hydrogen'&&!request.candidateHints?.length;
+const usesGemini4Live=(request:AskRequest)=>!request.candidateHints?.length;
 export function catalogueDiscoveryPlan(query: string) {
   const runtime = /\b(?:under|less than|at most|max(?:imum)?|no longer than)\s+\d{1,3}\s*(?:minutes?|mins?|hours?|hrs?|h)\b/gi;
   const mood = /\b(feel[- ]good|uplifting|mind[- ]bending|hidden gems?)\b/i;
@@ -74,7 +74,7 @@ export function catalogueDiscoveryPlan(query: string) {
 }
 const generationIdentity=(request:AskRequest)=>({
   ...researchCacheIdentity(request),
-  ...(usesHydrogen(request)?{generationModel:'gemini-4-hydrogen'}:{}),
+  generationModel:'gemini-4-live',
 });
 
 export type WebFinding = {
@@ -536,23 +536,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   private async recoverQuotaCircuit() {
     return this.single('quota-recovery',async()=>{
       const day=new Date().toISOString().slice(0,10),key='quota:provider-blocked:'+day;
-      if(!this.read<boolean>(key)||!this.env.AI||Date.now()-(this.read<number>(key+':checkedAt')||0)<3600000)return;
-      const ledger='quota:neurons:'+day,held=this.read<number>(ledger)||0;
-      if(held+10>9000)return;
-      this.put(key+':checkedAt',Date.now(),2*DAY);this.put(ledger,held+10,2*DAY);
-      const run=this.env.AI.run('@cf/openai/gpt-oss-120b',{messages:[{role:'user',content:'Reply OK.'}],max_tokens:16,reasoning_effort:'low'});
-      const settle=run.then(result=>{
-        const n=(result as {usage?:{neurons?:number}})?.usage?.neurons;
-        this.put(ledger,Math.max(0,(this.read<number>(ledger)||0)-10)+(typeof n==='number'&&Number.isFinite(n)?n:10),2*DAY);
-      },()=>{this.put(ledger,Math.max(0,(this.read<number>(ledger)||0)-10),2*DAY);});
-      this.ctx.waitUntil(settle);
-      try {
-        await boundedInference(run,new AbortController().signal,8000);
+      if(this.read<boolean>(key)){
         this.ctx.storage.sql.exec('DELETE FROM ask_cache WHERE key IN (?,?)',key,key+':retryAt');
-        console.log(JSON.stringify({event:'ask_quota_circuit_reopened'}));
-      }catch{
-        const retryAt=Math.min(this.nextResearchDay(),Date.now()+3600000);
-        this.put(key+':retryAt',retryAt,2*DAY);
       }
     });
   }
@@ -980,8 +965,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   private async recommendationPage(owner:string,raw:unknown,onProgress?:(value:ResearchResult)=>void,signal?:AbortSignal):Promise<ResearchResult> {
     const request=AskRequestSchema.parse(raw);
     const fingerprint=await digest({...generationIdentity(request),library:undefined});
-    const sessionId=await digest(usesHydrogen(request)
-      ? ['ask-page-hydrogen',owner,request.requestId,fingerprint]
+    const sessionId=await digest(usesGemini4Live(request)
+      ? ['ask-page-4live',owner,request.requestId,fingerprint]
       : ['ask-page-v1',owner,request.requestId]);
     let seen:number[]=[],offset=0;
     if(request.cursor){
@@ -1013,7 +998,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   async recommend(owner:string,raw:unknown):Promise<ResearchResult>{return this.recommendationPage(owner,raw);}
   async recommendHydrogen(owner:string,raw:unknown,stream:boolean):Promise<ResearchResult|ReadableStream<Uint8Array>> {
     const request=AskRequestSchema.parse(raw);
-    request.aiModel='gemini-4-hydrogen';
+    request.aiModel='gemini-4-live';
     delete request.candidateHints;
     return stream?this.recommendStream(owner,request):this.recommendationPage(owner,request);
   }
@@ -1056,7 +1041,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       (this.recommendationWaiters.get(key) || 0) + 1,
     );
     this.controllers.set(job, controller);
-    const progressKey='stable-results-v14:'+key;
+    const progressKey='stable-results-v15:'+key;
     if(onProgress){const listeners=this.progressListeners.get(progressKey)||new Set();listeners.add(onProgress);this.progressListeners.set(progressKey,listeners);const latest=this.latestProgress.get(progressKey);if(latest)onProgress(latest);}
     try {
       if(externalSignal)remaining(externalSignal);
@@ -1097,7 +1082,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   }
   private async build(request: AskRequest, signal: AbortSignal, _editorial=false):Promise<ResearchResult> {
     const started=Date.now();
-    const key='stable-results-v14:'+await digest(generationIdentity(request));
+    const key='stable-results-v15:'+await digest(generationIdentity(request));
     const cached=this.read<ResearchResult>(key);
     if(cached?.results.length)return {...cached,cached:true};
     return this.single(key,async()=>{
@@ -1127,25 +1112,32 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const relatedPromise=request.mode==='similar'?Promise.all(anchors.map(async a=>{
         try{return await this.env.ASK_RESEARCH.getByName(`anchor:${a.mediaType}:${a.tmdbId}`).relatedPicks(a.mediaType,a.tmdbId);}catch{return [] as RelatedPick[];}
       })).then(rows=>rows.flat().sort((a,b)=>Number(!!b.sharedCreator)-Number(!!a.sharedCreator)).slice(0,16)):Promise.resolve([] as RelatedPick[]);
-      const canonicalAnchors=await anchorPromise;
-      const searchQuery=[anchors.length?'Best '+(request.mediaType==='tv'?'TV series':'films')+' similar to '+canonicalAnchors.map(a=>'"'+a.title+'" '+a.year+(a.originalTitle!==a.title?' '+a.originalTitle:'')+' '+(a.creators||[]).join(' ')).join(' and '):query||'Excellent distinctive films and series',anchors.length?query:'',anchors.length?'same creator tone atmosphere strongest related recommendations with release years':request.mediaType==='tv'?'released TV series recommendations with release years':'released film recommendations titles and release years',!request.filters.minimumYear&&!request.filters.maximumYear?'best matches across decades, not upcoming releases':'',request.filters.includedGenres.join(' '),request.filters.minimumYear?'since '+request.filters.minimumYear:'',request.filters.maximumYear?'before '+request.filters.maximumYear:'',...request.filters.excludedTitles.slice(0,3).map(t=>'-"'+t+'"')].filter(Boolean).join(' ').slice(0,600);
-      const tastePromise=Promise.all(researchTaste(request.library).filter(v=>v.kind==='favorite').slice(0,4).map(v=>this.env.ASK_RESEARCH.getByName('taste:'+v.type+':'+v.id).identity(v.type,'',0,v.id,started+6500).catch(()=>null)));
-      let research:Research={evidence:[],cached:false,credits:0,retrievedAt:Date.now()};
+      const tastePromise=Promise.all(researchTaste(request.library).filter(v=>v.kind==='favorite').slice(0,4).map(v=>this.env.ASK_RESEARCH.getByName('taste:'+v.type+':'+v.id).identity(v.type,'',0,v.id,started+4000).catch(()=>null)));
       const recentRequested=(effectiveFilters.minimumYear??0)>=new Date().getUTCFullYear()-1||/\b(?:recent|latest|new|current|this year|2025|2026)\b|حديث|جديد|aktuell/i.test(query);
-      const searchSignal=usesHydrogen(request)?AbortSignal.any([signal,AbortSignal.timeout(recentRequested?2200:1200)]):signal;
-      try{research=await this.web({query:searchQuery,recent:false},searchSignal);}
-      catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));}
+      const needsWebGrounding=recentRequested||request.mode==='similar'||Boolean(request.candidateHints?.length)||/\b(?:award|oscar|cannes|sundance|emmy|box office|true story|based on)\b/i.test(query);
+      const [canonicalAnchors,tasteRows,relatedRows]=await Promise.all([
+        boundedInference(anchorPromise,signal,600).catch(()=>anchors.map(a=>({...a,year:'',creators:[] as string[],originalTitle:a.title}))),
+        boundedInference(tastePromise,signal,550).catch(()=>[]),
+        boundedInference(relatedPromise,signal,550).catch(()=>[] as RelatedPick[]),
+      ]);
+      remaining(signal);
+      let research:Research={evidence:[],cached:false,credits:0,retrievedAt:Date.now()};
+      if(needsWebGrounding&&this.env.TAVILY_API_KEY){
+        const searchQuery=[anchors.length?'Best '+(request.mediaType==='tv'?'TV series':'films')+' similar to '+canonicalAnchors.map(a=>'"'+a.title+'" '+a.year+(a.originalTitle!==a.title?' '+a.originalTitle:'')+' '+(a.creators||[]).join(' ')).join(' and '):query||'Excellent distinctive films and series',anchors.length?query:'',anchors.length?'same creator tone atmosphere strongest related recommendations with release years':request.mediaType==='tv'?'released TV series recommendations with release years':'released film recommendations titles and release years',!request.filters.minimumYear&&!request.filters.maximumYear?'best matches across decades, not upcoming releases':'',request.filters.includedGenres.join(' '),request.filters.minimumYear?'since '+request.filters.minimumYear:'',request.filters.maximumYear?'before '+request.filters.maximumYear:'',...request.filters.excludedTitles.slice(0,3).map(t=>'-"'+t+'"')].filter(Boolean).join(' ').slice(0,600);
+        const searchSignal=AbortSignal.any([signal,AbortSignal.timeout(recentRequested?1800:1000)]);
+        try{research=await this.web({query:searchQuery,recent:false},searchSignal);}
+        catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));}
+      }
       remaining(signal);
       const filmFindings=research.evidence.filter(e=>!/complaints|reportfraud|robocalls/i.test(e.url)&&/\b(?:films?|movies?|cinema|director|television|series|thriller|comedy|drama|sci.fi)\b|أفلام|فيلم|مسلسل|Filme/i.test(e.title+' '+e.text));
       if(!filmFindings.length)research.answer=undefined;
       research.evidence=filmFindings;
       usage.tavilyCredits=research.credits;usage.researchCached=research.cached;
-      const tasteRows=usesHydrogen(request)?await boundedInference(tastePromise,signal,650).catch(()=>[]):await tastePromise;
-      const favorites=tasteRows.filter(v=>!!v).map(v=>({title:v.title,year:v.releaseDate?.slice(0,4)}));
+      const favorites=tasteRows.flatMap(v=>v?[{title:v.title,year:v.releaseDate?.slice(0,4)}]:[]);
       usage.geminiCalls=1;
       const filters=effectiveFilters;
       const needsDetails=Boolean(filters.minimumRuntimeMinutes||filters.maximumRuntimeMinutes||filters.seriesStatus||filters.productionCompanyIds.length||(request.mediaType==='movie'&&filters.originCountries.length));
-      const fastResolve=usesHydrogen(request)&&!needsDetails;
+      const fastResolve=!needsDetails;
       // Similar is a comparison catalogue: watching/liking a strong match does
       // not make it dissimilar. Explicit dislikes and filters still exclude it.
       const matched=new Map<number,RecommendationResult>();
@@ -1187,44 +1179,35 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         if(pick.id)catalogueSources.set(index,`https://www.themoviedb.org/${request.mediaType}/${pick.id}`);
         pending.push({pick,index});if(!scheduled){scheduled=true;queueMicrotask(flush);}
       };
-      const hydrogen=usesHydrogen(request);
-      const related=hydrogen?[]:await relatedPromise;
-      related.forEach((pick,index)=>enqueue(pick,pick.sharedCreator&&!query.trim()?-1000+index:100+index));
-      let picks:Array<{title:string;year:number;why?:string}>;
+      let picks:Array<{title:string;year:number;why?:string}>=[];
+      let streamedAny=false;
       try {
         if(request.candidateHints?.length){
           picks=request.candidateHints;
           usage.geminiCalls=0;
-          usage.pipeline='tavily-gemini-live-tmdb';
+          usage.generationModel='gemini-4-live';
+          usage.pipeline=research.evidence.length?'tavily-gemini-live-tmdb':'gemini-4-live-tmdb';
+          picks.forEach(enqueue);
         } else {
           const input={query,mode:request.mode,mediaType:request.mediaType,anchors:canonicalAnchors,filters:effectiveFilters,
-            favorites,count:Math.min(24,request.pageSize),searchAnswer:research.answer,
-            sources:research.evidence.map(e=>({...e,text:e.text.slice(0,1200)}))};
-          if(hydrogen){
-            usage.pipeline='tavily-hydrogen-tmdb';
-            const hydrogenSignal=AbortSignal.any([signal,AbortSignal.timeout(14000)]);
-            const generation=await boundedInference(
-              hydrogenRecommendationPicks(this.env,{...input,searchAnswer:input.searchAnswer?.slice(0,900),
-                sources:input.sources.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
-                catalogueConnections:(await boundedInference(relatedPromise,signal,600).catch(()=>[]))
-                  .slice(0,8).map(({title,year,why})=>({title,year,why}))},hydrogenSignal,
-                pending=>this.ctx.waitUntil(pending)),
-              signal,
-              14000,
-            );
-            picks=generation.picks;
-            usage.generationModel=generation.model;
-            usage.generationProject=generation.keySlot;
-            usage.geminiCalls=1;
-          } else {
-            picks=await liveRecommendationPicks(this.env,input,signal);
-          }
+            favorites,count:Math.min(24,request.pageSize),searchAnswer:research.answer?.slice(0,900),
+            sources:research.evidence.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
+            catalogueConnections:relatedRows.slice(0,8).map(({title,year,why})=>({title,year,why}))};
+          usage.pipeline=research.evidence.length?'tavily-gemini-4-live-tmdb':'gemini-4-live-tmdb';
+          const generation=await gemini4LiveRecommendationPicks(this.env,input,signal,(pick,index)=>{
+            streamedAny=true;
+            enqueue(pick,index);
+          });
+          picks=generation.picks;
+          usage.generationModel=generation.model;
+          usage.generationProject=generation.keySlot;
+          usage.geminiCalls=1;
+          if(!streamedAny)picks.forEach(enqueue);
         }
-        picks.forEach(enqueue);
       }
       catch(error){
         remaining(signal);
-        const relationships = hydrogen ? await boundedInference(relatedPromise, signal, 800).catch(() => []) : related;
+        const relationships = relatedRows;
         if (!relationships.length) {
           const results = await catalogue;
           if (!results?.length) throw error;
@@ -1232,8 +1215,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           return { results, cached: false, metrics: { ...usage, pipeline: 'tmdb-catalogue', elapsedMs, verified: results.length, accepted: results.length } };
         }
         picks=[];
-        usage.pipeline='tavily-tmdb';
-        if (hydrogen) relationships.forEach((pick, index) => enqueue(pick, index));
+        usage.pipeline=research.evidence.length?'tavily-tmdb':'tmdb-related';
+        relationships.forEach((pick, index) => enqueue(pick, index));
         console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:relationships.length}));
       }
       usage.generated=picks.length;
@@ -1410,11 +1393,9 @@ export async function askRoute(
     if (url.pathname.endsWith("/recommendations")) {
       const b = AskRequestSchema.parse(raw);
       const stream=url.searchParams.get('stream')==='1';
-      const hydrogen=env.GEMINI_GENERATION_MODEL==='gemini-4-hydrogen'||usesHydrogen(b);
+      const useLive=usesGemini4Live(b);
       // An older object cannot answer this RPC with legacy recommendations.
-      const result=hydrogen
-        ? await service.recommendHydrogen(owner.sub,b,stream)
-        : stream?await service.recommendStream(owner.sub,b):await service.recommend(owner.sub,b);
+      const result=stream?await service.recommendStream(owner.sub,b):await service.recommend(owner.sub,b);
       if(result instanceof ReadableStream)return new Response(result,{headers:{'content-type':'application/x-ndjson; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
       return Response.json(
         {

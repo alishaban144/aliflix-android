@@ -80,8 +80,8 @@ describe('independent scene observation',()=>{
   const body=sceneObservationBody(packet);const serialized=JSON.stringify(body);
   expect(serialized).not.toContain('Dark');expect(serialized).not.toContain('Jonas');
   expect(body.contents[0].parts).toContainEqual({inlineData:{mimeType:'image/jpeg',data:'/9j/AA=='}});
-  expect(sceneObserverSetup(packet).model).toBe('models/gemini-3.8-live');
-  expect(sceneObserverSetup(packet).generationConfig).not.toHaveProperty('thinkingConfig');
+  expect(sceneObserverSetup(packet).model).toBe('models/gemini-4-live');
+  expect(sceneObserverSetup(packet).generationConfig.thinkingConfig).toEqual({thinkingLevel:'low'});
  });
  it('rejects future or unbounded scene evidence before any inference',()=>{
   expect(ScenePacketSchema.safeParse({...scene(),frames:[{seconds:81,data:'/9j/AA=='}]}).success).toBe(false);
@@ -119,7 +119,7 @@ describe('independent scene observation',()=>{
   const result=await observePlayerScene(scene(),config,0);
   expect(result).toMatchObject({status:'observed',titleBlind:true,anchorSeconds:80});
   expect(JSON.stringify(result)).not.toContain('/9j/AA==');
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(1);
  });
  it('keeps decoded film audio out of the conversation channel and uses quality-filtered played speech',async()=>{
   const packet=ScenePacketSchema.parse({...scene(),audio:{startSeconds:70,endSeconds:80,mimeType:'audio/wav',data:base64(sceneWav())}});
@@ -134,31 +134,22 @@ describe('independent scene observation',()=>{
   const body=JSON.stringify(sceneObservationBody({...packet,heardDialogue:text}));
   expect(body).toContain('Bleib hier.');expect(body).not.toContain(packet.audio!.data);
  });
- it('uses structured observation without opening an unnecessary Live session',async()=>{
-  const fetch=vi.spyOn(globalThis,'fetch').mockImplementation(async(input,init)=>{
-   expect(String(input)).toContain('gemini-3.6-flash:generateContent');
-   expect(JSON.parse(String(init!.body)).generationConfig.thinkingConfig.thinkingLevel).toBe('low');
-   return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(observation())}]}}]});
+ it('fails over across Gemini keys and accepts structured JSON text from Gemini 4 Live',async()=>{
+  const k1='scene-k1-'+crypto.randomUUID(),k2='scene-k2-'+crypto.randomUUID();
+  vi.spyOn(Math,'random').mockReturnValue(0);
+  const fetch=vi.spyOn(globalThis,'fetch').mockImplementation(async(_input,init)=>{
+   const key=new Headers(init?.headers).get('x-goog-api-key');
+   if(key===k1)return new Response(null,{status:429});
+   const pair=new WebSocketPair();pair[1].accept();
+   pair[1].addEventListener('message',event=>{
+    const msg=JSON.parse(String(event.data));
+    if(msg.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
+    if(msg.clientContent)pair[1].send(JSON.stringify({serverContent:{modelTurn:{parts:[{text:JSON.stringify(observation())}]},turnComplete:true}}));
+   });
+   return new Response(null,{status:101,webSocket:pair[0]});
   });
-  expect(await observePlayerScene(scene(),config)).toMatchObject({status:'observed',titleBlind:true});
-  expect(fetch).toHaveBeenCalledTimes(1);
- });
- it('closes a losing Live hedge when structured observation completes',async()=>{
-  const pair=new WebSocketPair();pair[1].accept();let closed=false;
-  pair[1].addEventListener('close',()=>{closed=true;});
-  pair[1].addEventListener('message',event=>{if(JSON.parse(String(event.data)).setup)pair[1].send(JSON.stringify({setupComplete:{}}));});
-  const fetch=vi.spyOn(globalThis,'fetch').mockImplementation(async(input,init)=>{
-   if(String(input).includes('/ws/'))return new Response(null,{status:101,webSocket:pair[0]});
-   expect(String(input)).toContain('gemini-3.6-flash:generateContent');
-   const body=JSON.parse(String(init!.body));expect(body.generationConfig.responseMimeType).toBe('application/json');
-   expect(JSON.stringify(body)).not.toContain('Dark');
-   await new Promise(resolve=>setTimeout(resolve,10));
-   return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(observation())}]}}]});
-  });
-  const result=await observePlayerScene(scene(),config,0);
-  expect(result).toMatchObject({status:'observed',titleBlind:true});
+  expect(await observePlayerScene(scene(),{...config,GEMINI_API_KEY:k1,GEMINI_API_KEY_SECONDARY:k2})).toMatchObject({status:'observed',titleBlind:true});
   expect(fetch).toHaveBeenCalledTimes(2);
-  await new Promise(resolve=>setTimeout(resolve,10));expect(closed).toBe(true);
  });
  it('retains image and caption evidence when independent speech recognition is unavailable',async()=>{
   const packet=ScenePacketSchema.parse({...scene(),audio:{startSeconds:70,endSeconds:80,mimeType:'audio/wav',data:base64(sceneWav())}});

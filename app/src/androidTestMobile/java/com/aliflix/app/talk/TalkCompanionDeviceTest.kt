@@ -39,7 +39,7 @@ class TalkCompanionDeviceTest {
     }
     withTimeout(60000){while(session.debugFirstAudioAt==0L||session.debugTurnCompleteAt<session.debugFirstAudioAt||session.state.value.phase=="Speaking")delay(50)}
     File(context.getExternalFilesDir(null),"talk-companion-progress-174.json").writeText(JSONObject().put("turn",name).put("topic",session.state.value.words).put("lines",JSONArray(session.state.value.lines.map{JSONObject().put("role",it.role).put("text",it.text)})).toString(2))
-    assertEquals("Aoede",session.debugVoice);assertEquals("gemini-3.8-live",session.debugModel)
+    assertEquals("Aoede",session.debugVoice);assertEquals("gemini-4-live",session.debugModel)
     assertNotEquals("ALIFLIX",session.state.value.words);assertEquals("en",session.debugResponseLanguage)
     if(name=="shining")assertTrue(session.state.value.words,session.state.value.words.contains("SHINING"))
     if(name=="follow-up")assertEquals(receipt.getJSONObject(0).getString("topic"),session.state.value.words)

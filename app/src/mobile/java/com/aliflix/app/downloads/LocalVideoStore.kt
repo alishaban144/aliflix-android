@@ -38,6 +38,8 @@ internal data class ScannedMediaStoreVideo(
     val width: Int,
     val height: Int,
     val dateModifiedSeconds: Long,
+    val dateAddedSeconds: Long = 0L,
+    val bitrateBps: Long = 0L,
 )
 
 internal fun interface MediaStoreVideoScanner {
@@ -133,6 +135,8 @@ internal class LocalVideoStore internal constructor(
                             width = item.width,
                             height = item.height,
                             dateModifiedSeconds = item.dateModifiedSeconds,
+                            dateAddedSeconds = item.dateAddedSeconds,
+                            bitrateBps = item.bitrateBps,
                             addedAtMs = existing?.addedAtMs?.takeIf { it > 0L } ?: now,
                             source = LocalMediaSource.MEDIA_STORE,
                             parsed = parsed,
@@ -193,7 +197,9 @@ internal class LocalVideoStore internal constructor(
                         durationMs = existing?.durationMs ?: 0L,
                         width = existing?.width ?: 0,
                         height = existing?.height ?: 0,
-                        dateModifiedSeconds = now / 1000L,
+                        dateModifiedSeconds = if (meta.lastModifiedMs > 0L) meta.lastModifiedMs / 1000L else (now / 1000L),
+                        dateAddedSeconds = existing?.dateAddedSeconds?.takeIf { it > 0L } ?: (now / 1000L),
+                        bitrateBps = existing?.bitrateBps ?: 0L,
                         addedAtMs = now,
                         source = LocalMediaSource.SAF_IMPORTED,
                         parsed = parsed,
@@ -385,6 +391,8 @@ internal class LocalVideoStore internal constructor(
         width: Int,
         height: Int,
         dateModifiedSeconds: Long,
+        dateAddedSeconds: Long,
+        bitrateBps: Long,
         addedAtMs: Long,
         source: LocalMediaSource,
         parsed: ParsedLocalFilename,
@@ -401,6 +409,8 @@ internal class LocalVideoStore internal constructor(
         width = if (width > 0) width else existing?.width ?: 0,
         height = if (height > 0) height else existing?.height ?: 0,
         dateModifiedSeconds = maxOf(dateModifiedSeconds, existing?.dateModifiedSeconds ?: 0L),
+        dateAddedSeconds = if (dateAddedSeconds > 0L) dateAddedSeconds else existing?.dateAddedSeconds ?: 0L,
+        bitrateBps = if (bitrateBps > 0L) bitrateBps else existing?.bitrateBps ?: 0L,
         addedAtMs = addedAtMs,
         source = source,
         cleanTitle = parsed.cleanTitle,
@@ -418,15 +428,20 @@ internal class LocalVideoStore internal constructor(
         available = available,
     )
 
-    private data class SafVideoMeta(val displayName: String, val sizeBytes: Long, val mimeType: String)
+    private data class SafVideoMeta(val displayName: String, val sizeBytes: Long, val mimeType: String, val lastModifiedMs: Long = 0L)
 
     private fun querySafVideoMeta(context: Context, uri: Uri): SafVideoMeta {
         var displayName: String? = null
         var sizeBytes = 0L
+        var lastModifiedMs = 0L
         runCatching {
             context.contentResolver.query(
                 uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME,
+                    OpenableColumns.SIZE,
+                    android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                ),
                 null,
                 null,
                 null,
@@ -434,8 +449,10 @@ internal class LocalVideoStore internal constructor(
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                     if (nameIdx >= 0) displayName = cursor.getString(nameIdx)
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) lastModifiedMs = cursor.getLong(modIdx).coerceAtLeast(0L)
                 }
             }
         }
@@ -443,7 +460,7 @@ internal class LocalVideoStore internal constructor(
         val cleanName = displayName?.takeIf(String::isNotBlank)
             ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')?.takeIf(String::isNotBlank)
             ?: "Video"
-        return SafVideoMeta(cleanName, sizeBytes, mimeType)
+        return SafVideoMeta(cleanName, sizeBytes, mimeType, lastModifiedMs)
     }
 
     private data class PersistedState(
@@ -631,9 +648,13 @@ private class AndroidMediaStoreVideoScanner(private val context: Context) : Medi
             add(MediaStore.Video.Media.HEIGHT)
             add(MediaStore.Video.Media.MIME_TYPE)
             add(MediaStore.Video.Media.DATE_MODIFIED)
+            add(MediaStore.Video.Media.DATE_ADDED)
             add(MediaStore.Video.Media.RELATIVE_PATH)
             add(MediaStore.Video.Media.IS_PENDING)
-            if (Build.VERSION.SDK_INT >= 30) add(MediaStore.Video.Media.IS_TRASHED)
+            if (Build.VERSION.SDK_INT >= 30) {
+                add(MediaStore.Video.Media.IS_TRASHED)
+                add(MediaStore.Video.Media.BITRATE)
+            }
         }.toTypedArray()
 
         val results = mutableListOf<ScannedMediaStoreVideo>()
@@ -652,9 +673,11 @@ private class AndroidMediaStoreVideoScanner(private val context: Context) : Medi
             val heightIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
             val mimeIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
             val modIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+            val addIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
             val relIdx = cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
             val pendingIdx = cursor.getColumnIndex(MediaStore.Video.Media.IS_PENDING)
             val trashedIdx = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Video.Media.IS_TRASHED) else -1
+            val bitrateIdx = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Video.Media.BITRATE) else -1
 
             while (cursor.moveToNext()) {
                 if (pendingIdx >= 0 && cursor.getInt(pendingIdx) != 0) continue
@@ -676,6 +699,8 @@ private class AndroidMediaStoreVideoScanner(private val context: Context) : Medi
                     width = cursor.getInt(widthIdx).coerceAtLeast(0),
                     height = cursor.getInt(heightIdx).coerceAtLeast(0),
                     dateModifiedSeconds = cursor.getLong(modIdx).coerceAtLeast(0L),
+                    dateAddedSeconds = if (addIdx >= 0 && !cursor.isNull(addIdx)) cursor.getLong(addIdx).coerceAtLeast(0L) else 0L,
+                    bitrateBps = if (bitrateIdx >= 0 && !cursor.isNull(bitrateIdx)) cursor.getLong(bitrateIdx).coerceAtLeast(0L) else 0L,
                 )
             }
         }

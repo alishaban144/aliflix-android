@@ -554,6 +554,75 @@ internal interface DownloadUiDependencies {
     }
     var deleting by remember { mutableStateOf<SavedDownload?>(null) }
     var retrying by remember { mutableStateOf<SavedDownload?>(null) }
+    var menuSaved by remember { mutableStateOf<SavedDownload?>(null) }
+    var propertiesSaved by remember { mutableStateOf<SavedDownload?>(null) }
+    val exportingJobs = remember { mutableStateMapOf<String, Job>() }
+    val exportingProgress = remember { mutableStateMapOf<String, Float>() }
+
+    fun shareOffline(saved: SavedDownload) {
+        val id = saved.id
+        val existing = exportingJobs[id]
+        if (existing?.isActive == true) {
+            existing.cancel()
+            exportingJobs.remove(id)
+            exportingProgress.remove(id)
+            return
+        }
+        val job = scope.launch {
+            try {
+                DownloadShareHelper.exportAndShareOfflineDownload(activity, store, saved) { fraction ->
+                    if (fraction != null) exportingProgress[id] = fraction
+                }.onFailure { err ->
+                    localStatus = err.message?.takeIf(String::isNotBlank) ?: "Unavailable"
+                }
+            } finally {
+                exportingJobs.remove(id)
+                exportingProgress.remove(id)
+            }
+        }
+        exportingJobs[id] = job
+    }
+
+    propertiesSaved?.let { target ->
+        val freshTarget = entries.firstOrNull { it.id == target.id } ?: target
+        var model by remember(freshTarget.id) {
+            mutableStateOf(MediaPropertiesInspector.initialOfflineProperties(freshTarget))
+        }
+        LaunchedEffect(freshTarget.id) {
+            model = MediaPropertiesInspector.inspectOfflineDownload(store, freshTarget)
+        }
+        MediaPropertiesSheet(
+            model = model,
+            onDismiss = { propertiesSaved = null },
+        )
+    }
+
+    menuSaved?.let { target ->
+        val freshTarget = entries.firstOrNull { it.id == target.id } ?: target
+        AliflixDownloadActionSheet(
+            saved = freshTarget,
+            onPlay = {
+                menuSaved = null
+                val app = activity.application as AliflixApplication
+                val position = app.playbackProgressStore.progressFor(freshTarget.selection)?.takeIf { it.resumeEligible }?.positionSeconds ?: 0.0
+                app.libraryStore.markPlayed(freshTarget.selection.media)
+                NativePlaybackLauncher.launch(activity, freshTarget.playback.copy(positionMs = (position * 1000).toLong(), playing = true))
+            },
+            onShare = {
+                menuSaved = null
+                shareOffline(freshTarget)
+            },
+            onProperties = {
+                menuSaved = null
+                propertiesSaved = freshTarget
+            },
+            onDelete = {
+                menuSaved = null
+                deleting = freshTarget
+            },
+            onDismiss = { menuSaved = null },
+        )
+    }
     retrying?.let { saved ->
         val s = saved.selection
         DownloadPicker(s.media, if (s.media.type == MediaType.TV) Episode(s.seasonNumber ?: 1, s.episodeNumber ?: 1, s.episodeTitle.orEmpty()) else null) { retrying = null }
@@ -695,27 +764,33 @@ internal interface DownloadUiDependencies {
         } else LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(AliflixSpacing.Content), verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium)) {
             items(entries, key = { it.id }) { saved ->
                 val d = saved.download
-                AliflixSurface(shape = AliflixCorners.Panel) {
-                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Small)) {
+                val dateLabel = remember(d.updateTimeMs, d.startTimeMs) {
+                    formatCompactFileDate(d.updateTimeMs.takeIf { it > 0L } ?: d.startTimeMs)
+                }
+                val isExporting = exportingJobs[saved.id]?.isActive == true
+                AliflixSurface(shape = AliflixCorners.Panel, modifier = Modifier.testTag("offline-download-card-${saved.id}")) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium)) {
                             coil.compose.AsyncImage(saved.selection.media.posterUrl, null,
-                                modifier = Modifier.size(width = 68.dp, height = 102.dp).clip(AliflixCorners.Card),
+                                modifier = Modifier.size(width = 56.dp, height = 84.dp).clip(AliflixCorners.Card),
                                 contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AliflixSpacing.Tiny)) {
                                 Text(saved.selection.media.title, maxLines = 2, overflow = TextOverflow.Ellipsis, color = AliflixContentPrimary, style = MaterialTheme.typography.titleSmall)
-                                if (saved.selection.media.type == MediaType.TV) Text("S${saved.selection.seasonNumber} E${saved.selection.episodeNumber}", color = AliflixContentSecondary)
-                                Text("${saved.quality} · ${downloadSize(saved.downloadedBytes)}", color = AliflixContentSecondary)
+                                if (saved.selection.media.type == MediaType.TV) Text("S${saved.selection.seasonNumber} E${saved.selection.episodeNumber}", color = AliflixContentSecondary, fontSize = 12.sp)
+                                Text(
+                                    text = "${saved.quality} · ${downloadSize(saved.downloadedBytes)}",
+                                    color = AliflixContentSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
-                            if (d.state == Download.STATE_COMPLETED) FilledIconButton(modifier = Modifier.size(52.dp), shape = AliflixCorners.Card, colors = IconButtonDefaults.filledIconButtonColors(containerColor = AliflixAccentPrimary, contentColor = Color.White), onClick = {
-                                val app = activity.application as AliflixApplication
-                                val position = app.playbackProgressStore.progressFor(saved.selection)?.takeIf { it.resumeEligible }?.positionSeconds ?: 0.0
-                                (activity.application as com.aliflix.app.AliflixApplication).libraryStore.markPlayed(saved.selection.media)
-                                NativePlaybackLauncher.launch(activity, saved.playback.copy(positionMs = (position * 1000).toLong(), playing = true))
-                            }) { Icon(Icons.Rounded.PlayArrow, "Play download", modifier = Modifier.size(30.dp)) }
-                            else if (d.state !in setOf(Download.STATE_REMOVING, Download.STATE_RESTARTING)) DownloadButton(
-                                saved.selection.media, if (saved.selection.media.type == MediaType.TV)
-                                    Episode(saved.selection.seasonNumber ?: 1, saved.selection.episodeNumber ?: 1, saved.selection.episodeTitle.orEmpty()) else null, compact = true)
-                            AliflixIconButton(onClick = { deleting = saved }) { Icon(Icons.Rounded.DeleteOutline, "Delete download", tint = AliflixContentSecondary) }
+                            AliflixIconButton(
+                                onClick = { menuSaved = saved },
+                                modifier = Modifier.size(36.dp).testTag("offline-menu-${saved.id}"),
+                            ) {
+                                Icon(Icons.Rounded.MoreVert, "Options", tint = AliflixContentSecondary, modifier = Modifier.size(20.dp))
+                            }
                         }
                         if (d.state == Download.STATE_DOWNLOADING) {
                             val fraction = if (saved.percent >= 0) saved.percent / 100f else if (saved.estimate > 0) saved.downloadedBytes.toFloat() / saved.estimate else -1f
@@ -730,10 +805,184 @@ internal interface DownloadUiDependencies {
                             Download.STATE_QUEUED -> if (store.manager.notMetRequirements != 0) "Waiting for connection" else "Queued"
                             Download.STATE_REMOVING -> "Deleting"
                             else -> "Downloading"
-                        }, color = AliflixContentSecondary)
+                        }, color = AliflixContentSecondary, fontSize = 12.sp)
+                        HorizontalDivider(color = AliflixBorderSubtle)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (dateLabel.isNotBlank()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = AliflixContentTertiary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = dateLabel,
+                                    color = AliflixContentTertiary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (d.state == Download.STATE_COMPLETED) {
+                                    AliflixIconButton(
+                                        onClick = { shareOffline(saved) },
+                                        modifier = Modifier.size(38.dp).testTag("offline-share-${saved.id}"),
+                                    ) {
+                                        if (isExporting) {
+                                            val prog = exportingProgress[saved.id]
+                                            if (prog != null) {
+                                                CircularProgressIndicator(
+                                                    progress = { prog.coerceIn(0f, 1f) },
+                                                    modifier = Modifier.size(18.dp),
+                                                    color = AliflixAccentSecondary,
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            } else {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(18.dp),
+                                                    color = AliflixAccentSecondary,
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            }
+                                        } else {
+                                            Icon(Icons.Rounded.Share, "Share download", tint = AliflixContentSecondary, modifier = Modifier.size(19.dp))
+                                        }
+                                    }
+                                    FilledIconButton(
+                                        modifier = Modifier.size(40.dp),
+                                        shape = AliflixCorners.Card,
+                                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = AliflixAccentPrimary, contentColor = Color.White),
+                                        onClick = {
+                                            val app = activity.application as AliflixApplication
+                                            val position = app.playbackProgressStore.progressFor(saved.selection)?.takeIf { it.resumeEligible }?.positionSeconds ?: 0.0
+                                            (activity.application as com.aliflix.app.AliflixApplication).libraryStore.markPlayed(saved.selection.media)
+                                            NativePlaybackLauncher.launch(activity, saved.playback.copy(positionMs = (position * 1000).toLong(), playing = true))
+                                        },
+                                    ) { Icon(Icons.Rounded.PlayArrow, "Play download", modifier = Modifier.size(24.dp)) }
+                                } else if (d.state !in setOf(Download.STATE_REMOVING, Download.STATE_RESTARTING)) {
+                                    DownloadButton(
+                                        saved.selection.media,
+                                        if (saved.selection.media.type == MediaType.TV)
+                                            Episode(saved.selection.seasonNumber ?: 1, saved.selection.episodeNumber ?: 1, saved.selection.episodeTitle.orEmpty())
+                                        else null,
+                                        compact = true,
+                                    )
+                                }
+                                AliflixIconButton(
+                                    onClick = { deleting = saved },
+                                    modifier = Modifier.size(38.dp).testTag("offline-delete-${saved.id}"),
+                                ) { Icon(Icons.Rounded.DeleteOutline, "Delete download", tint = AliflixContentSecondary, modifier = Modifier.size(19.dp)) }
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AliflixDownloadActionSheet(
+    saved: SavedDownload,
+    onPlay: () -> Unit,
+    onShare: () -> Unit,
+    onProperties: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val d = saved.download
+    val dateLabel = remember(d.updateTimeMs, d.startTimeMs) {
+        formatCompactFileDate(d.updateTimeMs.takeIf { it > 0L } ?: d.startTimeMs)
+    }
+    val metaLine = buildList {
+        if (saved.selection.media.type == MediaType.TV && saved.selection.seasonNumber != null && saved.selection.episodeNumber != null) {
+            add("S${saved.selection.seasonNumber} E${saved.selection.episodeNumber}")
+        }
+        if (saved.quality.isNotBlank()) add(saved.quality)
+        if (saved.downloadedBytes > 0L) add(downloadSize(saved.downloadedBytes))
+        if (dateLabel.isNotBlank()) add(dateLabel)
+    }.joinToString(" · ")
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = AliflixCorners.Chrome,
+        containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated).copy(alpha = 1f),
+        contentColor = AliflixContentPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AliflixSpacing.Panel)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(bottom = 6.dp),
+            ) {
+                coil.compose.AsyncImage(
+                    saved.selection.media.posterUrl,
+                    null,
+                    modifier = Modifier.size(width = 48.dp, height = 72.dp).clip(AliflixCorners.Card),
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = saved.selection.media.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (metaLine.isNotBlank()) {
+                        Text(
+                            text = metaLine,
+                            color = AliflixContentSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                AliflixIconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, "Close")
+                }
+            }
+
+            if (d.state == Download.STATE_COMPLETED) {
+                SheetActionRow(
+                    icon = Icons.Rounded.PlayArrow,
+                    label = "Play",
+                    accent = true,
+                    onClick = onPlay,
+                )
+                SheetActionRow(
+                    icon = Icons.Rounded.Share,
+                    label = "Share",
+                    onClick = onShare,
+                )
+            }
+            SheetActionRow(
+                icon = Icons.Rounded.Info,
+                label = "Properties",
+                onClick = onProperties,
+            )
+            SheetActionRow(
+                icon = Icons.Rounded.DeleteOutline,
+                label = "Delete",
+                destructive = true,
+                onClick = onDelete,
+            )
         }
     }
 }

@@ -946,7 +946,7 @@ private fun DocumentSnapshot.toSettingsSnapshot(): AccountSettingsSnapshot = Acc
         ?: PlaybackProviderId.DORABY.defaultBaseUrl,
     askAliflixEnabled = getBoolean("askAliflixEnabled") ?: true,
     recommendationAiModel = getString("recommendationAiModel")
-        ?: RecommendationAiModel.GROQ_GPT_OSS_120B.workerValue,
+        ?: RecommendationAiModel.GEMINI_4_LIVE.workerValue,
     preferredSubtitleLanguage = getString("preferredSubtitleLanguage") ?: "EN",
     autoDisplaySubtitles = getBoolean("autoDisplaySubtitles") ?: false,
     updatedAtMillis = getLong("updatedAtMillis")

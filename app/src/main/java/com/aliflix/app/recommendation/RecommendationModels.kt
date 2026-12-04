@@ -50,34 +50,23 @@ enum class RecommendationAiModel(
     val workerValue: String,
     val supportingText: String,
 ) {
-    CLOUDFLARE_GPT_OSS_120B(
-        label = "Cloudflare",
-        workerValue = "cloudflare-gpt-oss-120b",
-        supportingText = "Recommended · GPT-OSS 120B",
-    ),
-    GROQ_GPT_OSS_120B(
-        label = "Groq",
-        workerValue = "groq-gpt-oss-120b",
-        supportingText = "GPT-OSS 120B",
-    ),
-    GEMINI_4_HYDROGEN(
-        label = "Gemini 4 Hydrogen",
-        workerValue = "gemini-4-hydrogen",
+    GEMINI_4_LIVE(
+        label = "Gemini 4 Live",
+        workerValue = "gemini-4-live",
         supportingText = "",
     );
 
     companion object {
-        private const val LEGACY_GROQ_QWEN_3_8_27B = "groq-qwen-3.8-27b"
-        private const val LEGACY_GEMINI_3_8_FLASH = "gemini-3.8-flash"
-
         fun fromWorkerValue(value: String?): RecommendationAiModel = when (value) {
-            CLOUDFLARE_GPT_OSS_120B.workerValue -> CLOUDFLARE_GPT_OSS_120B
-            // Preserve explicit legacy provider choices while making Cloudflare
-            // the default for fresh or unknown settings. Gemini 3.8 Flash was
-            // replaced by 4 Hydrogen, so migrate the persisted id in place.
-            GROQ_GPT_OSS_120B.workerValue, LEGACY_GROQ_QWEN_3_8_27B -> GROQ_GPT_OSS_120B
-            GEMINI_4_HYDROGEN.workerValue, LEGACY_GEMINI_3_8_FLASH -> GEMINI_4_HYDROGEN
-            else -> CLOUDFLARE_GPT_OSS_120B
+            GEMINI_4_LIVE.workerValue,
+            "cloudflare-gpt-oss-120b",
+            "groq-gpt-oss-120b",
+            "groq-qwen-3.8-27b",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.8-live",
+            -> GEMINI_4_LIVE
+            else -> GEMINI_4_LIVE
         }
     }
 }

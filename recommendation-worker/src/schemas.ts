@@ -3,19 +3,18 @@ import { z } from 'zod';
 const mediaType = z.enum(['movie', 'tv']);
 const trimmed = z.string().trim();
 export const RecommendationAiModelSchema = z.preprocess(
-  // Older Android builds persisted the retired Qwen id. Normalize it so every
-  // Groq request runs on GPT-OSS 120B instead of failing or switching provider.
-  // Released clients still send the older Flash selection.
-  value => value === 'groq-qwen-3.8-27b'
-    ? 'groq-gpt-oss-120b'
-    : value === 'gemini-3.8-flash'
-      ? 'gemini-4-hydrogen'
-      : value,
-  z.enum([
+  value => typeof value === 'string' && [
     'cloudflare-gpt-oss-120b',
-    'gemini-4-hydrogen',
     'groq-gpt-oss-120b',
-  ]),
+    'groq-qwen-3.8-27b',
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.8-live',
+    'gemini-4-live',
+  ].includes(value)
+    ? 'gemini-4-live'
+    : value,
+  z.enum(['gemini-4-live']),
 );
 
 const RecommendationFiltersObjectSchema = z.object({
@@ -181,7 +180,7 @@ export const GeminiPremiseAssessmentResponseSchema = z.object({
     index: z.number().int().min(0),
     relevanceScore: z.number().min(0).max(1),
     matchedGroupIndexes: z.array(z.number().int().min(0)).max(8).default([]),
-    reason: trimmed.min(1).max(180),
+    reason: trimmed.min(1).transform(value => value.slice(0, 180)),
   })).max(64),
 });
 

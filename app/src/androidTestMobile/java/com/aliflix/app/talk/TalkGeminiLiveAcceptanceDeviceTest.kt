@@ -36,7 +36,7 @@ class TalkGeminiLiveAcceptanceDeviceTest {
      else session.debugInjectText(prompt)
     }
     withTimeout(40000){while(session.debugFirstAudioAt==0L)delay(20)}
-    assertEquals("gemini-3.8-live",session.debugModel);assertEquals("Aoede",session.debugVoice)
+    assertEquals("gemini-4-live",session.debugModel);assertEquals("Aoede",session.debugVoice)
     val item=JSONObject().put("turn",index+1).put("prompt",prompt).put("model",session.debugModel).put("voice",session.debugVoice)
       .put("firstRenderedAudioMs",session.debugFirstAudioAt-began)
     if(index==4){

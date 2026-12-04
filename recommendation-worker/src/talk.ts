@@ -355,7 +355,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   reserved.recommendationQuery=query;reserved.recommendationAnchors=anchors;
   this.put('live:'+session,reserved,reserved.expires);
   let retained=!!narrowed?.length;
-  const useHydrogen=Boolean(this.env.GEMINI_API_KEY_HYDROGEN_A||this.env.GEMINI_API_KEY_HYDROGEN_B||(this.env.GEMINI_GENERATION_MODEL==='gemini-4-hydrogen'&&hasGeminiCredentials(this.env)));
+  const useGemini4Live = hasGeminiCredentials(this.env);
   const excluded=new Set([...state.context.library.filter(v=>v.type===q.mediaType&&v.kind!=='saved').map(v=>v.id),
    ...(state.context.rejected||[]).filter(v=>v.type===q.mediaType).map(v=>v.id)].filter((value):value is number=>!!value));
   const match=(collection:Awaited<ReturnType<typeof service.daily>>)=>cachedTalkDiscovery(query,collection,q.mediaType,excluded,excludedTitles,new Date(),chat?q.count:3);
@@ -379,7 +379,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
    // time to receive it. Start both for mechanically checkable chat requests.
    const simple=chat&&!anchors?.length&&simpleTalkDiscoveryGenres(query)!==null;
    const backup=simple?catalogue().catch(()=>[]):undefined;
-   const researched=service.recommend(session,AskRequestSchema.parse({requestId:id,mode:anchors?.length?'similar':'describe',anchors,mediaType:q.mediaType,aiModel:useHydrogen?'gemini-4-hydrogen':undefined,candidateHints:useHydrogen||chat||policy.filters.minimumYear?undefined:q.candidates,query:policy.query.slice(0,2000),filters:{...policy.filters,...(seriesStatus?{seriesStatus}:{}),excludedTitles},pageSize:chat?q.count:(state.context.companionVersion||0)>=6?8:3,library:[...state.context.library.filter(v=>!!v.id).map(v=>({id:v.id,type:v.type,kind:v.kind})),...(state.context.rejected||[]).map(v=>({...v,kind:"dislike"}))]}));
+   const researched=service.recommend(session,AskRequestSchema.parse({requestId:id,mode:anchors?.length?'similar':'describe',anchors,mediaType:q.mediaType,aiModel:'gemini-4-live',candidateHints:useGemini4Live||chat||policy.filters.minimumYear?undefined:q.candidates,query:policy.query.slice(0,2000),filters:{...policy.filters,...(seriesStatus?{seriesStatus}:{}),excludedTitles},pageSize:chat?q.count:(state.context.companionVersion||0)>=6?8:3,library:[...state.context.library.filter(v=>!!v.id).map(v=>({id:v.id,type:v.type,kind:v.kind})),...(state.context.rejected||[]).map(v=>({...v,kind:"dislike"}))]}));
    let delay:ReturnType<typeof setTimeout>|undefined;
    try {
     const available=backup&&await Promise.race([researched.then(()=>undefined,()=>undefined),

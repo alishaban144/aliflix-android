@@ -1,5 +1,5 @@
 package com.aliflix.app.talk
 
-/** One original project and at most two alternatives per user turn. */
+/** One original project and up to three total Gemini key attempts per user turn. */
 internal fun talkCanRotateQuotaProject(limited:Boolean,attempts:Int,hasSession:Boolean)=
-    limited && hasSession && attempts in 0..1
+    limited && hasSession && attempts in 0..2

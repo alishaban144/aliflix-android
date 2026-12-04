@@ -136,7 +136,7 @@ class NativePlaybackService : MediaSessionService() {
     private var externalCaptionCues: List<SubtitleCue> = emptyList()
     private var appliedCaptionDelaySeconds = 0.0
     private var originalCaptionJson: String? = null
-    private val speechCapture = PlaybackSpeechBuffer()
+    private val speechCapture = PlaybackSpeechBuffer(enableSpectralFallback = true)
     private val videoClock = PlaybackVideoClock()
     private var dialogueRecognition: RecentDialogueRecognition? = null
     private var dialogueRecognitionIdentity: String? = null

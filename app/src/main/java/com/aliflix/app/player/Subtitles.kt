@@ -328,7 +328,8 @@ internal fun parseTimedTextSubtitleCues(raw: String): List<SubtitleCue> {
 internal fun parseAssSubtitleCues(raw: String): List<SubtitleCue> {
     var inEvents = false
     var columns = listOf("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text")
-    val cues = mutableListOf<SubtitleCue>()
+    val dialogueCues = mutableListOf<SubtitleCue>()
+    val allCues = mutableListOf<SubtitleCue>()
     raw.lineSequence().forEach { original ->
         val line = original.trim()
         if (line.startsWith('[')) {
@@ -345,16 +346,28 @@ internal fun parseAssSubtitleCues(raw: String): List<SubtitleCue> {
         if (values.size < columns.size) return@forEach
         val start = parseAssTimestamp(values.getOrNull(columns.indexOf("start")).orEmpty()) ?: return@forEach
         val end = parseAssTimestamp(values.getOrNull(columns.indexOf("end")).orEmpty()) ?: return@forEach
+        val style = values.getOrNull(columns.indexOf("style")).orEmpty().trim().lowercase()
         val textIndex = columns.indexOf("text")
         val rawText = values.getOrNull(textIndex).orEmpty()
         if (ASS_DRAWING_TAG.containsMatchIn(rawText)) return@forEach
         val text = sanitizeSubtitleText(
             rawText.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " "),
         )
-        if (end > start && text.isNotBlank()) cues += SubtitleCue(start, end, text)
+        if (end > start && text.isNotBlank()) {
+            val cue = SubtitleCue(start, end, text)
+            allCues += cue
+            val isNonDialogueStyle = style in ASS_NON_DIALOGUE_STYLES ||
+                style.startsWith("sign") || style.contains("karaoke") || style.contains("credit")
+            if (!isNonDialogueStyle) dialogueCues += cue
+        }
     }
-    return cues.sortedBy(SubtitleCue::startSeconds).take(MAX_SUBTITLE_CUES)
+    val preferred = if (dialogueCues.size >= 4) dialogueCues else allCues
+    return preferred.sortedBy(SubtitleCue::startSeconds).take(MAX_SUBTITLE_CUES)
 }
+
+private val ASS_NON_DIALOGUE_STYLES = setOf(
+    "sign", "signs", "title", "titles", "credits", "op", "ed", "karaoke", "romaji", "watermark", "note", "notes", "typeset",
+)
 
 internal fun parseSubtitleTimestamp(value: String): Double? {
     val cleaned = value.substringBefore(' ').replace(',', '.')

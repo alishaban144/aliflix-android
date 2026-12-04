@@ -42,7 +42,7 @@ it('renews the same owner session with pinned voice, original expiry and unchang
   state.storage.sql.exec('INSERT INTO memory VALUES(?,?,?)','live:'+session,JSON.stringify({context:TalkContextSchema.parse({voice:'Aoede',responseLanguage:'en'}),expires,calls:9,searches:2,grants:['film-1980']}),expires);
   const spy=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json({name:'auth_tokens/test-ephemeral'}));
   try{
-   expect(await service.renew(session,'de')).toMatchObject({session,expires,voice:'Aoede',model:'gemini-3.8-live'});
+   expect(await service.renew(session,'de')).toMatchObject({session,expires,voice:'Aoede',model:'gemini-4-live'});
    const stored=JSON.parse(state.storage.sql.exec<{value:string}>('SELECT value FROM memory WHERE key=?','live:'+session).one().value);
    expect(stored).toMatchObject({expires,calls:9,searches:2,grants:['film-1980'],renewals:1,context:{voice:'Aoede',responseLanguage:'de'}});
    for(let i=0;i<5;i++)await service.renew(session);
@@ -90,8 +90,8 @@ it('recovers cooled keys after 60s and automatically fails over when a pinned re
   expect(fetcher.mock.calls.map(c=>new Headers(c[1]?.headers).get('x-goog-api-key'))).toEqual([keys[0],keys[1]]);
  });
 });
-it('routes Talk recommendations to gemini-4-hydrogen when GEMINI_GENERATION_MODEL is gemini-4-hydrogen with standard 3 keys',async()=>{
- await runInDurableObject(env.TALK_SESSIONS.getByName('talk-hydrogen-routing-'+crypto.randomUUID()),async(_,state)=>{
+it('routes Talk recommendations exclusively to gemini-4-live with standard 3 keys',async()=>{
+ await runInDurableObject(env.TALK_SESSIONS.getByName('talk-4live-routing-'+crypto.randomUUID()),async(_,state)=>{
   let capturedInput:any;
   const fakeAsk={
    recommend:vi.fn(async(_session:string,raw:any)=>{
@@ -103,16 +103,16 @@ it('routes Talk recommendations to gemini-4-hydrogen when GEMINI_GENERATION_MODE
    tmdbFallback:vi.fn(async()=>[]),
   };
   const service=new TalkSession(state,{
-   ...env,CURSOR_SIGNING_SECRET:'test-only',GEMINI_GENERATION_MODEL:'gemini-4-hydrogen',
+   ...env,CURSOR_SIGNING_SECRET:'test-only',GEMINI_GENERATION_MODEL:'gemini-4-live',
    GEMINI_API_KEY:'k1-'+crypto.randomUUID(),GEMINI_API_KEY_SECONDARY:'k2-'+crypto.randomUUID(),GEMINI_API_KEY_TERTIARY:'k3-'+crypto.randomUUID(),
    ASK_RESEARCH:{getByName:()=>fakeAsk} as any,
   } as RecommendationEnv);
   const id=crypto.randomUUID(),expires=Date.now()+600000;
   state.storage.sql.exec('INSERT INTO memory VALUES(?,?,?)','live:'+id,JSON.stringify({
-   keySlot:'primary',context:TalkContextSchema.parse({companionVersion:19,textMode:true,voice:'Aoede',responseLanguage:'en'}),expires,calls:0,searches:0,grants:[],
+   keySlot:'primary',context:TalkContextSchema.parse({companionVersion:20,textMode:true,voice:'Aoede',responseLanguage:'en'}),expires,calls:0,searches:0,grants:[],
   }),expires);
   const res=await service.research(id,crypto.randomUUID(),'recommendations',{query:'mind-bending sci-fi movies',mediaType:'movie'},'Recommend mind-bending sci-fi movies') as any;
-  expect(capturedInput.aiModel).toBe('gemini-4-hydrogen');
+  expect(capturedInput.aiModel).toBe('gemini-4-live');
   expect(res.results).toHaveLength(1);
   expect(res.summary).toContain('Inception');
  });

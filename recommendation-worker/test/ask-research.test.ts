@@ -43,10 +43,10 @@ describe("unified authenticated research", () => {
         .filter((t) => ["web_research", "recommendations"].includes(t.name))
         .map((t) => t.behavior),
     ).toEqual(["NON_BLOCKING", "NON_BLOCKING"]);
-    expect(current.model).toBe("models/gemini-3.8-live");
+    expect(current.model).toBe("models/gemini-4-live");
     expect(
-      current.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig
-        .voiceName,
+      (current.generationConfig as {speechConfig?:{voiceConfig:{prebuiltVoiceConfig:{voiceName:string}}}}).speechConfig?.voiceConfig
+        .prebuiltVoiceConfig.voiceName,
     ).toBe("Aoede");
     expect(
       liveInstructions(
@@ -79,8 +79,9 @@ describe("unified authenticated research", () => {
       companionVersion, activePlayer:{id:1,type:'movie'},
     })).tools[0].functionDeclarations.find(declaration=>declaration.name==='scene_attention');
     expect(tool(18)?.behavior).toBe('NON_BLOCKING');
-    expect(tool(19)?.behavior).toBeUndefined();
-    expect(tool(19)?.description).toContain('immediately deliver the full spoken answer');
+    expect(tool(19)?.behavior).toBe('NON_BLOCKING');
+    expect(tool(20)?.behavior).toBe('NON_BLOCKING');
+    expect(tool(20)?.description).toContain('Continue smoothly without waiting for a result');
   });
   it.each([
     "http://example.com",
@@ -223,29 +224,19 @@ describe("unified authenticated research", () => {
     const early=Date.parse('2026-10-20T00:02:00Z');expect(researchQuotaRetryAt(early)).toBe(early+900000);
     expect(researchQuotaRetryAt(Date.parse('2026-10-20T12:00:00Z'))).toBe(Date.parse('2026-10-21T00:01:00Z'));
   });
-  it("a successful same-model probe removes only a stale circuit flag, preserving real quotas",async()=>{
+  it("clears stale legacy Cloudflare provider-blocked flags without touching real quotas or invoking Cloudflare AI",async()=>{
     await runInDurableObject(env.ASK_RESEARCH.getByName("stale-quota-reopens"),async(instance,state)=>{
       const service=instance as unknown as AskResearch,e=(instance as any).env,original=e.AI;
       const day=new Date().toISOString().slice(0,10),blocked='quota:provider-blocked:'+day;
       const put=(key:string,value:unknown)=>state.storage.sql.exec('INSERT OR REPLACE INTO ask_cache VALUES(?,?,?)',key,JSON.stringify(value),Date.now()+86400000);
       put(blocked,true);put('quota:ai:'+day,7);put('quota:search:'+day,4);put('quota:neurons:'+day,100);
-      const run=vi.fn(async()=>({response:'OK',usage:{neurons:3}}));e.AI={run};
+      const run=vi.fn();e.AI={run};
       try{
-        expect((await service.dailyForClient('movie')).state).toBe('warming');
-        await (service as any).recoverQuotaCircuit();await (service as any).recoverQuotaCircuit();
-        expect(run).toHaveBeenCalledTimes(1);expect(run.mock.calls[0]).toEqual(['@cf/openai/gpt-oss-120b',expect.objectContaining({max_tokens:16})]);
+        await (service as any).recoverQuotaCircuit();
+        expect(run).not.toHaveBeenCalled();
         expect(state.storage.sql.exec('SELECT value FROM ask_cache WHERE key=?',blocked).toArray()).toHaveLength(0);
-        for(const[key,value]of [['quota:ai:'+day,7],['quota:search:'+day,4],['quota:neurons:'+day,103]])expect(JSON.parse(state.storage.sql.exec<{value:string}>('SELECT value FROM ask_cache WHERE key=?',key).one().value)).toBe(value);
+        for(const[key,value]of [['quota:ai:'+day,7],['quota:search:'+day,4],['quota:neurons:'+day,100]])expect(JSON.parse(state.storage.sql.exec<{value:string}>('SELECT value FROM ask_cache WHERE key=?',key).one().value)).toBe(value);
       }finally{e.AI=original;}
-    });
-  });
-  it("an unavailable probe keeps the circuit closed and cannot repeat within an hour",async()=>{
-    await runInDurableObject(env.ASK_RESEARCH.getByName("stale-quota-still-unavailable"),async(instance,state)=>{
-      const service=instance as unknown as AskResearch,e=(instance as any).env,original=e.AI,key='quota:provider-blocked:'+new Date().toISOString().slice(0,10);
-      state.storage.sql.exec('INSERT INTO ask_cache VALUES(?,?,?)',key,'true',Date.now()+86400000);
-      const run=vi.fn(async()=>{throw Error('4006 daily free allocation');});e.AI={run};
-      try{await (service as any).recoverQuotaCircuit();await (service as any).recoverQuotaCircuit();expect(run).toHaveBeenCalledTimes(1);expect(state.storage.sql.exec('SELECT value FROM ask_cache WHERE key=?',key).toArray()).toHaveLength(1);}
-      finally{e.AI=original;}
     });
   });
   it("schedules one bounded empty bootstrap and serves its published result instantly",async()=>{
@@ -347,8 +338,8 @@ describe("unified authenticated research", () => {
       },
     );
   });
-  it('uses Hydrogen for a fresh mobile recommendation even if the legacy result is cached',async()=>{
-    const scope='hydrogen-test-'+crypto.randomUUID();
+  it("routes all Ask requests exclusively through Gemini 4 Live across 3 keys and streams NDJSON results",async()=>{
+    const scope='live4-routing-'+crypto.randomUUID();
     const generated=vi.fn();
     vi.spyOn(globalThis,'fetch').mockImplementation(async(url,init)=>{
       const headers=new Headers(init?.headers);
@@ -358,15 +349,12 @@ describe("unified authenticated research", () => {
       const key=headers.get('x-goog-api-key');
       if(!key?.startsWith(scope))return new Response(null,{status:503});
       generated(String(url));
-      if(String(url).includes(':generateContent'))return Response.json({candidates:[{content:{parts:[{
-        text:JSON.stringify({candidates:[{title:'Local Hero',year:1983,why:'A remote village and its inn'}]}),
-      }]}}]});
       const pair=new WebSocketPair();pair[1].accept();
       pair[1].addEventListener('message',event=>{
         const data=JSON.parse(String(event.data));
-        if(data.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
+        if(data.setup){expect(data.setup.model).toBe('models/gemini-4-live');pair[1].send(JSON.stringify({setupComplete:{}}));}
         if(data.clientContent)pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'recommend_titles',args:{
-          candidates:[{title:'Old Movie',year:1983}],
+          candidates:[{title:'Local Hero',year:1983,why:'A remote village and its inn'}],
         }}]}}));
       });
       return new Response(null,{status:101,webSocket:pair[0]});
@@ -374,34 +362,30 @@ describe("unified authenticated research", () => {
     await runInDurableObject(env.ASK_RESEARCH.getByName(scope),async instance=>{
       const service=instance as unknown as AskResearch,e=(instance as any).env;
       const old={ASK_RESEARCH:e.ASK_RESEARCH,TAVILY_API_KEY:e.TAVILY_API_KEY,GEMINI_API_KEY:e.GEMINI_API_KEY,
-        GEMINI_API_KEY_HYDROGEN_A:e.GEMINI_API_KEY_HYDROGEN_A,GEMINI_API_KEY_HYDROGEN_B:e.GEMINI_API_KEY_HYDROGEN_B};
-      Object.assign(e,{TAVILY_API_KEY:scope,GEMINI_API_KEY:scope,GEMINI_API_KEY_HYDROGEN_A:scope+'-a',GEMINI_API_KEY_HYDROGEN_B:scope+'-b',
+        GEMINI_API_KEY_SECONDARY:e.GEMINI_API_KEY_SECONDARY,GEMINI_API_KEY_TERTIARY:e.GEMINI_API_KEY_TERTIARY};
+      Object.assign(e,{TAVILY_API_KEY:scope,GEMINI_API_KEY:scope,GEMINI_API_KEY_SECONDARY:scope+'-s',GEMINI_API_KEY_TERTIARY:scope+'-t',
         ASK_RESEARCH:{getByName:()=>({resolveBatch:async(_type:string,items:Array<{title:string}>)=>items.map(p=>({
           tmdbId:p.title==='Local Hero'?1:2,title:p.title,mediaType:'movie',releaseDate:'1983-01-01',originCountries:['GB'],genres:['Comedy'],
         }))})}});
       try{
         const common=request({query:'Distinctive ensemble films set at a remote hotel',pageSize:1,aiModel:'cloudflare-gpt-oss-120b'});
-        const legacy=await service.recommend(scope,common);
-        expect(legacy.results.map(r=>r.title)).toEqual(['Old Movie']);
-        generated.mockClear();
-        const config={...e,GEMINI_GENERATION_MODEL:'gemini-4-hydrogen',ASK_RESEARCH:{getByName:()=>service},
+        const config={...e,GEMINI_GENERATION_MODEL:'gemini-4-live',ASK_RESEARCH:{getByName:()=>service},
           RECOMMENDATION_RATE_LIMITER:{limit:async()=>({success:true})}};
         const token=await issueIdentity({sub:scope,kind:'account',exp:Date.now()+60_000},e.CURSOR_SIGNING_SECRET);
         const call=(stream=false)=>askRoute(new Request('https://example.com/v4/ask/recommendations'+(stream?'?stream=1':''),{
           method:'POST',headers:{authorization:'Bearer '+token},
-          body:JSON.stringify({...common,candidateHints:[{title:'Old Movie',year:1983}]}),
+          body:JSON.stringify(common),
         }),config);
         const response=await call();
         expect(response?.status).toBe(200);
-        const hydrogen=await response!.json() as typeof legacy;
-        expect(hydrogen.results.map(r=>r.title)).toEqual(['Local Hero']);
-        expect(hydrogen.metrics).toMatchObject({pipeline:'tavily-hydrogen-tmdb',generationModel:'gemini-4-hydrogen'});
-        expect(['hydrogen-a','hydrogen-b']).toContain(hydrogen.metrics.generationProject);
-        expect(generated.mock.calls.every(([url])=>url.includes('gemini-4-hydrogen:generateContent'))).toBe(true);
-        expect(generated).toHaveBeenCalled();
+        const body=await response!.json() as {results:Array<{title:string}>;metrics:Record<string,unknown>};
+        expect(body.results.map(r=>r.title)).toEqual(['Local Hero']);
+        expect(body.metrics).toMatchObject({pipeline:'gemini-4-live-tmdb',generationModel:'gemini-4-live'});
+        expect(['primary','secondary','tertiary']).toContain(body.metrics.generationProject);
+        expect(generated).toHaveBeenCalledTimes(1);
         const streamed=await call(true);
         const event=JSON.parse((await streamed!.text()).trim().split('\n').at(-1)!);
-        expect(event).toMatchObject({type:'results',results:[{title:'Local Hero'}],metrics:{generationModel:'gemini-4-hydrogen'}});
+        expect(event).toMatchObject({type:'results',results:[{title:'Local Hero'}],metrics:{generationModel:'gemini-4-live'}});
       }finally{Object.assign(e,old);}
     });
   });
@@ -431,11 +415,11 @@ describe("unified authenticated research", () => {
       const identity=vi.fn(async(_type:string,title:string)=>({tmdbId:Number(title.split(' ')[1])+1,mediaType,title,releaseDate:'2025-01-01',genres:[mediaType==='tv'?'Sci-Fi & Fantasy':'Science Fiction'],originCountries:['US'],originalLanguage:'en',runtimeMinutes:110,matchLevel:'Relevant',finalScore:0,matchReasons:[],retrievalSources:[]}));
       e.ASK_RESEARCH={getByName:()=>({identity,anchorContext:async()=>({tmdbId:999,mediaType,title:'Anchor film',year:'2020',creators:['A director']}),resolveBatch:async(type:string,items:Array<{title:string}>)=>Promise.all(items.map(p=>identity(type,p.title)))})};
       try {
-        const snapshots:any[]=[];const raw=request({mediaType,filters:{minimumYear:2024,originalLanguage:'en',excludedTmdbIds:[1]}});
+        const snapshots:any[]=[];const raw=request({mediaType,filters:{minimumYear:2025,originalLanguage:'en',excludedTmdbIds:[1]}});
         const result=await (service as any).recommendInternal('owner',raw,(value:any)=>snapshots.push(value));
         expect(result.results).toHaveLength(24);expect(result.results.some((v:any)=>v.tmdbId===1)).toBe(false);
         expect(snapshots[0].results).toHaveLength(1);
-        expect(result.metrics).toMatchObject({geminiCalls:1,gptCalls:0,clefCalls:0,tavilyCredits:1,pipeline:'tavily-gemini-tmdb'});
+        expect(result.metrics).toMatchObject({geminiCalls:1,gptCalls:0,clefCalls:0,tavilyCredits:1,pipeline:'tavily-gemini-4-live-tmdb',generationModel:'gemini-4-live'});
         expect(run).not.toHaveBeenCalled();expect(calls).toHaveLength(2);
         const cached=await service.recommend('owner',raw);expect(cached.cached).toBe(true);expect(calls).toHaveLength(2);
         const similar=await service.recommend('owner',request({mediaType,mode:'similar',query:'',anchors:[{tmdbId:999,title:'Anchor film',mediaType}],library:[{id:1,type:mediaType,kind:'watched'},{id:2,type:mediaType,kind:'favorite'},{id:3,type:mediaType,kind:'dislike'}]}));
@@ -504,7 +488,7 @@ it("reports a Gemini quota failure without retrying or invoking Cloudflare model
  const fetch=vi.spyOn(globalThis,'fetch').mockImplementation(async u=>String(u).includes('tavily.com')?Response.json({results:[{title:'Research',url:'https://example.org/list',content:'Film recommendations'}]}):Response.json({error:{message:'Quota'}},{status:429}));
  await runInDurableObject(env.ASK_RESEARCH.getByName('fast-quota'),async instance=>{
   const service=instance as unknown as AskResearch,e=(instance as any).env,old={GEMINI_API_KEY:e.GEMINI_API_KEY,TAVILY_API_KEY:e.TAVILY_API_KEY};e.GEMINI_API_KEY='test';e.TAVILY_API_KEY='test';
-  try{await expect(service.recommend('owner',request())).rejects.toThrow('ASK_SERVICE:AI_QUOTA:429');expect(fetch).toHaveBeenCalledTimes(2);}finally{Object.assign(e,old);}
+  try{await expect(service.recommend('owner',request())).rejects.toThrow('ASK_SERVICE:AI_QUOTA:429');expect(fetch).toHaveBeenCalledTimes(1);}finally{Object.assign(e,old);}
  });
 });
 
@@ -582,8 +566,8 @@ describe('progressive research transport',()=>{
  it('transfers actual byte streams through Durable Object RPC',async()=>{
   const stub=env.ASK_RESEARCH.getByName('stream-rpc');
   const input=AskRequestSchema.parse(request());
-  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(researchCacheIdentity(input))));
-  const key='stable-results-v14:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify({...researchCacheIdentity(input),generationModel:'gemini-4-live'})));
+  const key='stable-results-v15:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
   await runInDurableObject(stub,async(_instance,state)=>{
    state.storage.sql.exec('INSERT INTO ask_cache VALUES(?,?,?)',key,JSON.stringify({...value(24),cachedAt:Date.now()}),Date.now()+86400000);
   });
@@ -594,11 +578,11 @@ describe('progressive research transport',()=>{
  it('streams authenticated Hydrogen results over the real Durable Object RPC',async()=>{
   const stub=env.ASK_RESEARCH.getByName('hydrogen-stream-rpc');
   const input=AskRequestSchema.parse(request());
-  const model='gemini-4-hydrogen';
-  const identity={...researchCacheIdentity(input),generationModel:model};
+  const model='gemini-4-live';
+  const identity={...researchCacheIdentity(input),generationModel:'gemini-4-live'};
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(identity)));
-  const key='stable-results-v14:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
-  const payload={...value(24),metrics:{generationModel:model,generationProject:'hydrogen-b'},cachedAt:Date.now()};
+  const key='stable-results-v15:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const payload={...value(24),metrics:{generationModel:model,generationProject:'tertiary'},cachedAt:Date.now()};
   await runInDurableObject(stub,async(_instance,state)=>{
    state.storage.sql.exec('INSERT INTO ask_cache VALUES(?,?,?)',key,JSON.stringify(payload),Date.now()+86400000);
   });
@@ -656,7 +640,7 @@ describe('progressive research transport',()=>{
    const reader=(await service.recommendStream('owner',request())).getReader();await reader.read();
    const result=decode((await reader.read()).value!);expect(result).toMatchObject({inProgress:false,incomplete:true,results:value(5).results});
    expect((await reader.read()).done).toBe(true);
-   const row=state.storage.sql.exec<{value:string;expires:number}>("SELECT value,expires FROM ask_cache WHERE key LIKE 'stable-results-v14:%'").one();
+   const row=state.storage.sql.exec<{value:string;expires:number}>("SELECT value,expires FROM ask_cache WHERE key LIKE 'stable-results-v15:%'").one();
    expect(JSON.parse(row.value).cachedAt).toBeGreaterThan(Date.now()-1000);expect(row.expires).toBeGreaterThan(Date.now()+86000000);
   });
  });

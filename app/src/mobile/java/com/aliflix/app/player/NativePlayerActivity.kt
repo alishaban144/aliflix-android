@@ -2664,9 +2664,6 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         val available = key != null && json != null && activeSubtitleCues.size >= 4 && hasController && !embedded && !isRemote
         val captionLanguage = ui.activeSubtitleTrack?.languageCode ?: request?.subtitleLanguage.orEmpty()
         val originalLanguage = selection?.media?.originalLanguage.orEmpty()
-        val recognitionKey = request?.let { listOf(stableAsset, selection?.key, stableTrack,
-            getSharedPreferences("player-account-scopes", MODE_PRIVATE).getString("active", "guest")).joinToString("|") }
-        NativePlaybackService.configureDialogueRecognition(recognitionKey.takeIf { available }, captionLanguage, originalLanguage)
         if (request?.isLocalMedia != true || (selection?.media?.id ?: -1) > 0) {
             prepareSyncReferences(key.takeIf { available }, captionLanguage, originalLanguage)
         }
@@ -2807,10 +2804,18 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             )
                         }
                     },
-                    budgetMs = 15_000L,
+                    budgetMs = 20_000L,
                 ) { deadlineCheck ->
-                    // Stage 1: Instant warm check on already-captured live soft speech (< 150 ms).
+                    val audioLang = NativePlaybackService.selectedAudioLanguage()
+                    val captionLang = ui.activeSubtitleTrack?.languageCode ?: scanRequest?.subtitleLanguage.orEmpty()
+                    val originalLang = selection?.media?.originalLanguage.orEmpty()
+                    val longMedia = knownDuration.isFinite() && knownDuration >= 180.0
+
+                    // Layer 1a: Instant warm check on already-captured live soft speech.
+                    // Require a wide multi-scene span on >= 180 s media so Anchor 0 cannot lock rate = 1.0 over FPS drift or cuts.
                     val liveWindows = NativePlaybackService.softSpeechEvidence()
+                    var latestWindows = liveWindows
+                    var latestPcmClips: List<PlayedDialoguePcm> = emptyList()
                     var latestResult = if (liveWindows.isNotEmpty()) {
                         withContext(Dispatchers.Default) {
                             val ctx = currentCoroutineContext()
@@ -2821,6 +2826,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     currentPositionSeconds = position,
                                     mediaDurationSeconds = knownDuration,
                                     completeReference = embeddedRef,
+                                    allowLocalSceneFallback = false,
+                                    requireWideSpan = longMedia,
                                 ),
                                 cancelled = { ctx.ensureActive(); deadlineCheck() },
                             )
@@ -2832,7 +2839,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     if (latestResult.status == SyncStatus.SYNCED && latestResult.correction != null) {
                         return@run latestResult
                     }
-                    // Stage 2: Event-driven silent multi-window audio probe with early exit on SYNCED.
+
+                    // Layer 1b: Silent multi-window acoustic probe across the media.
                     if (scanRequest != null) {
                         var solved: SyncResult? = null
                         MultiWindowAudioProbe.probe(
@@ -2843,14 +2851,19 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             positionSeconds = position,
                             knownDurationSeconds = knownDuration,
                             existingWindows = liveWindows,
-                            budgetMs = 12_000L,
+                            budgetMs = 11_000L,
                         ) { progress ->
                             deadlineCheck()
                             if (isFencedOut()) throw CancellationException("audio_sync_identity")
+                            latestWindows = progress.windows
+                            if (progress.pcmClips.isNotEmpty()) latestPcmClips = progress.pcmClips
                             val fraction = (progress.anchorsCompleted.toFloat() / progress.totalAnchors.coerceAtLeast(1))
-                                .coerceIn(0.10f, 0.95f)
+                                .coerceIn(0.10f, 0.85f)
                             ui = ui.copy(audioSyncProgress = fraction)
                             val currentPos = (controller?.currentPosition ?: 0L) / 1000.0
+                            val effectiveDur = progress.mediaDurationSeconds.takeIf { it.isFinite() && it > 0 } ?: knownDuration
+                            val awaitMoreAnchors = effectiveDur.isFinite() && effectiveDur >= 180.0 &&
+                                progress.anchorsCompleted < minOf(3, progress.totalAnchors.coerceAtLeast(1))
                             val attempt = withContext(Dispatchers.Default) {
                                 val ctx = currentCoroutineContext()
                                 SubtitleAudioSyncEngine.align(
@@ -2858,8 +2871,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         cues = originals,
                                         windows = progress.windows,
                                         currentPositionSeconds = currentPos,
-                                        mediaDurationSeconds = progress.mediaDurationSeconds,
+                                        mediaDurationSeconds = effectiveDur,
                                         completeReference = embeddedRef,
+                                        allowLocalSceneFallback = false,
+                                        requireWideSpan = awaitMoreAnchors,
                                     ),
                                     cancelled = { ctx.ensureActive(); deadlineCheck() },
                                 )
@@ -2873,6 +2888,90 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             }
                         }
                         if (solved != null) return@run solved
+                    }
+
+                    // Layer 1c: Post-probe relaxed global VAD check (handles media where only 2 of 4 regions had speech).
+                    if (latestWindows.isNotEmpty()) {
+                        val relaxed = withContext(Dispatchers.Default) {
+                            val ctx = currentCoroutineContext()
+                            SubtitleAudioSyncEngine.align(
+                                SyncRequest(
+                                    cues = originals,
+                                    windows = latestWindows,
+                                    currentPositionSeconds = (controller?.currentPosition ?: 0L) / 1000.0,
+                                    mediaDurationSeconds = knownDuration,
+                                    completeReference = embeddedRef,
+                                    allowLocalSceneFallback = false,
+                                    requireWideSpan = false,
+                                ),
+                                cancelled = { ctx.ensureActive(); deadlineCheck() },
+                            )
+                        }
+                        if (relaxed.status == SyncStatus.SYNCED && relaxed.correction != null) {
+                            return@run relaxed
+                        }
+                        latestResult = relaxed
+                    }
+
+                    // Layer 2: Multilingual Whisper ASR rescue + Cross-Lingual TranslatedSubtitleSync bridge (AR / EN / DE).
+                    if (isFencedOut()) throw CancellationException("audio_sync_identity")
+                    val livePcm = NativePlaybackService.playedDialoguePcm((controller?.currentPosition ?: 0L) / 1000.0)
+                    val clips = MultilingualSubtitleAsrSync.buildCandidateClips(livePcm, latestPcmClips, latestWindows)
+                    if (clips.isNotEmpty()) {
+                        ui = ui.copy(audioSyncProgress = 0.88f)
+                        val spokenHint = MultilingualSubtitleAsrSync.whisperLanguageHint(audioLang, captionLang, originalLang)
+                        if (syncReferences.isEmpty() && referencePreparation?.isActive == true &&
+                            spokenHint != null && captionLang.isNotBlank() &&
+                            !spokenHint.equals(captionLang.substringBefore('-'), ignoreCase = true)
+                        ) {
+                            withTimeoutOrNull(2_500) { referencePreparation?.join() }
+                        }
+                        val localFallbackLang = dialogueRecognitionLanguage(audioLang, captionLang, originalLang)
+                        val asrResult = MultilingualSubtitleAsrSync.rescueWithWords(
+                            cues = originals,
+                            speechWindows = latestWindows,
+                            clips = clips,
+                            positionSeconds = (controller?.currentPosition ?: 0L) / 1000.0,
+                            mediaDurationSeconds = knownDuration,
+                            syncReferences = syncReferences,
+                            cancelled = { deadlineCheck(); if (isFencedOut()) throw CancellationException("audio_sync_identity") },
+                        ) { clip ->
+                            val json = MultilingualSubtitleAsrSync.transcribeAudioTimingWav(
+                                wavBytes = dialogueWav(clip, normalizeQuietAudio = true),
+                                languageHint = spokenHint,
+                                baseUrl = com.aliflix.app.BuildConfig.RECOMMENDATION_AI_BASE_URL,
+                            )
+                            val workerWords = json?.let { parseGroqDialogue(it, clip) }.orEmpty()
+                            workerWords.ifEmpty {
+                                MultilingualSubtitleAsrSync.onDeviceFallbackWords(this@NativePlayerActivity, localFallbackLang, clip)
+                            }
+                        }
+                        if (asrResult != null && asrResult.status == SyncStatus.SYNCED && asrResult.correction != null) {
+                            return@run asrResult
+                        }
+                    }
+
+                    // Layer 3: Playhead-local scene fallback when distant broadcast acts diverge (e.g. commercial cuts).
+                    if (latestWindows.isNotEmpty()) {
+                        val localFallback = withContext(Dispatchers.Default) {
+                            val ctx = currentCoroutineContext()
+                            SubtitleAudioSyncEngine.align(
+                                SyncRequest(
+                                    cues = originals,
+                                    windows = latestWindows,
+                                    currentPositionSeconds = (controller?.currentPosition ?: 0L) / 1000.0,
+                                    mediaDurationSeconds = knownDuration,
+                                    completeReference = embeddedRef,
+                                    allowLocalSceneFallback = true,
+                                    requireWideSpan = false,
+                                ),
+                                cancelled = { ctx.ensureActive(); deadlineCheck() },
+                            )
+                        }
+                        if (localFallback.status == SyncStatus.SYNCED && localFallback.correction != null) {
+                            return@run localFallback
+                        }
+                        latestResult = localFallback
                     }
                     latestResult
                 }

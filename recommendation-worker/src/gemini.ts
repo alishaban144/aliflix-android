@@ -1,3 +1,4 @@
+import { gemini4LiveJson } from './gemini4Live';
 import { fetchGemini, hasGeminiCredentials, raceGeminiGeneration, redactGeminiKeys } from './geminiKeys';
 import { readGeminiError } from './geminiQuota';
 import { EDITORIAL_RECOMMENDATIONS_PROMPT } from './prompts';
@@ -29,7 +30,7 @@ import {
 } from './types';
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-export const GEMINI_GENERATION_MODEL_FALLBACK = 'gemini-4-hydrogen';
+export const GEMINI_GENERATION_MODEL_FALLBACK = 'gemini-4-live';
 export const GEMINI_GENERATION_TIMEOUT_MS = 45_000;
 export const GEMINI_DESCRIBE_TIMEOUT_MS = 45_000;
 export const GEMINI_VERIFICATION_TIMEOUT_MS = 20_000;
@@ -81,7 +82,7 @@ interface GeminiEmbeddingResponse {
   embeddings?: Array<{ values?: unknown }>;
 }
 
-type GeminiThinkingLevel = 'low' | 'medium' | 'high';
+type GeminiThinkingLevel = 'low' | 'medium' | 'high' | undefined;
 
 function editorialOutput(targetCount: number) {
   const count = Math.min(GEMINI_RECOMMENDATION_LIMIT, Math.max(1, targetCount));
@@ -322,7 +323,7 @@ export function fallbackIntentFromQuery(query: string): InterpretedIntent {
 
 async function geminiStructuredContent<T>(
   env: RecommendationEnv,
-  model: string,
+  _model: string,
   systemInstruction: string,
   input: unknown,
   schema: unknown,
@@ -332,25 +333,28 @@ async function geminiStructuredContent<T>(
   operation: string,
   maxOutputTokens = 8_192,
 ): Promise<T> {
-  const convertedSchema = responseJsonSchema(schema);
-  const structuredOutputConfig = { responseMimeType: 'application/json', responseJsonSchema: convertedSchema };
-  return geminiFetch(
-    env,
-    `${API_BASE}/${encodeURIComponent(model)}:generateContent`,
-    {
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
-      generationConfig: {
-        maxOutputTokens,
-        thinkingConfig: { thinkingLevel },
-        ...structuredOutputConfig,
-      },
-    },
-    timeoutMs,
-    operation,
-    GEMINI_STRUCTURED_MAX_ATTEMPTS,
-    async response => validate(await readStructuredAnswer(response, operation)),
-  );
+  if (!hasGeminiCredentials(env)) {
+    throw new ServiceError('GEMINI_UNAVAILABLE', 'Gemini is not configured', 503, true);
+  }
+  const startedAt = Date.now();
+  try {
+    const result = await gemini4LiveJson<T>(env, {
+      systemInstruction: `${systemInstruction}\nReturn valid JSON strictly matching this schema: ${JSON.stringify(responseJsonSchema(schema))}`,
+      parts: [{ text: JSON.stringify(input) }],
+      thinkingLevel,
+      maxOutputTokens,
+      timeoutMs,
+      signal: AbortSignal.timeout(timeoutMs),
+      parse: value => validate(value),
+    });
+    console.info(JSON.stringify({ event: 'gemini4_live_completed', operation, slot: result.keySlot, elapsedMs: Date.now() - startedAt }));
+    return result.data;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    const msg = error instanceof Error ? error.message : 'Gemini 4 Live request failed';
+    const quota = /429|quota/i.test(msg);
+    throw new ServiceError('GEMINI_UNAVAILABLE', `Gemini 4 Live ${operation} failed: ${msg}`, quota ? 429 : 503, true);
+  }
 }
 
 async function readStructuredAnswer(response: Response, operation: string): Promise<unknown> {

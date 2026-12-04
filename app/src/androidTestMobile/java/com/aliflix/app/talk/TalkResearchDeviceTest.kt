@@ -55,7 +55,7 @@ class TalkResearchDeviceTest {
     }
     withTimeout(90000){while(session.debugFirstAudioAt==0L||session.debugTurnCompleteAt<session.debugFirstAudioAt||session.state.value.phase=="Speaking")delay(50)}
     val answer=session.state.value.lines.lastOrNull{it.role=="assistant"}?.text.orEmpty()
-    assertTrue("Turn $n: $answer",answer.length>25);assertEquals("Aoede",session.debugVoice);assertEquals("gemini-3.8-live",session.debugModel)
+    assertTrue("Turn $n: $answer",answer.length>25);assertEquals("Aoede",session.debugVoice);assertEquals("gemini-4-live",session.debugModel)
     if(n==7)assertTrue("Arabic answer",answer.count{it in '\u0600'..'\u06ff'}>15)
     receipt.put(JSONObject().put("turn",n+1).put("firstAudioMs",session.debugFirstAudioAt-began).put("completeMs",SystemClock.elapsedRealtime()-began).put("underruns",session.debugUnderruns-underruns).put("voice",session.debugVoice).put("answer",answer).put("topic",session.state.value.words))
     File(context.getExternalFilesDir(null),"talk-research-176.json").writeText(JSONObject().put("turns",receipt).put("tools",JSONObject(session.debugToolCalls as Map<*,*>)).put("webEvidenceCount",session.debugWebEvidenceCount).put("recommendationCount",session.debugRecommendationCount).put("episodeEvidence",session.debugEpisodeEvidence).put("recommendationScenarioExercised",!continuityOnly).put("connectionIssue",session.debugConnectionIssue).put("knowledgeRequest",session.debugKnowledgeRequest).put("stallRecoveries",session.debugStallRecoveries).toString(2))

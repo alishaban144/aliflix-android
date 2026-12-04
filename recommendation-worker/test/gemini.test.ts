@@ -1,96 +1,150 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { embedForSearch, recommendDescribeTitles, recommendSimilarTitles } from '../src/gemini';
-import { hydrogenRecommendationPicks } from '../src/fastRecommendations';
+import { gemini4LiveRecommendationPicks } from '../src/fastRecommendations';
 import { EDITORIAL_RECOMMENDATIONS_PROMPT } from '../src/prompts';
 
-describe('Gemini editorial contract', () => {
-  afterEach(() => vi.unstubAllGlobals());
-  it.each(['describe', 'similar'])('uses only 4 Hydrogen and requests twenty rated titles for %s', async mode => {
-    const recommendations = Array.from({length: 20}, (_, i) => ({title: `Title ${i}`, releaseYear: 2025, rating: 10 - i / 10}));
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
-      candidates: [{content: {parts: [{text: JSON.stringify({recommendations})}]}}]}));
-    vi.stubGlobal('fetch', fetchMock);
-    const env = {GEMINI_API_KEY: 'fixture'} as any;
-    const result = mode === 'describe' ? await recommendDescribeTitles(env, 'Movies about aliens and AI. Recent', 'movie', {})
-      : await recommendSimilarTitles(env, [], 'movie', '', {});
-    expect(result).toHaveLength(20); expect(fetchMock).toHaveBeenCalledOnce();
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain('/gemini-4-hydrogen:generateContent');
-    const body = JSON.parse(String(init?.body));
-    expect(body.systemInstruction.parts[0].text).toBe(EDITORIAL_RECOMMENDATIONS_PROMPT);
-    expect(JSON.parse(body.contents[0].parts[0].text).targetCount).toBe(20);
-    expect(body.generationConfig.responseJsonSchema.properties.recommendations.maxItems).toBe(20);
-    expect(body.generationConfig.maxOutputTokens).toBe(8192);
+function liveJsonSocketResponse(
+  onPayload: (payload: { setup?: any; clientContent?: any }, send: (v: unknown) => void) => void,
+) {
+  const pair = new WebSocketPair();
+  pair[1].accept();
+  const send = (v: unknown) => pair[1].send(JSON.stringify(v));
+  pair[1].addEventListener('message', event => {
+    const msg = JSON.parse(String(event.data));
+    if (msg.setup) send({ setupComplete: {} });
+    onPayload(msg, send);
   });
-  it('does not silently retry with an older model after a quota failure', async () => {
-    const fetchMock = vi.fn(async () => Response.json({error: {message: 'Quota'}}, {status: 429}));
+  return new Response(null, { status: 101, webSocket: pair[0] });
+}
+
+describe('Gemini 4 Live editorial contract', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each(['describe', 'similar'])('uses only Gemini 4 Live and requests twenty rated titles for %s', async mode => {
+    const recommendations = Array.from({ length: 20 }, (_, i) => ({
+      title: `Title ${i}`,
+      releaseYear: 2025,
+      rating: 10 - i / 10,
+    }));
+    let capturedSetup: any;
+    let capturedContent: any;
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      liveJsonSocketResponse((msg, send) => {
+        if (msg.setup) capturedSetup = msg.setup;
+        if (msg.clientContent) {
+          capturedContent = msg.clientContent;
+          send({
+            serverContent: {
+              modelTurn: {
+                parts: [
+                  { thought: true, text: 'reasoning' },
+                  { text: JSON.stringify({ recommendations }) },
+                ],
+              },
+              turnComplete: true,
+            },
+          });
+        }
+      }),
+    );
     vi.stubGlobal('fetch', fetchMock);
-    await expect(recommendDescribeTitles({GEMINI_API_KEY: 'fixture'} as any, 'aliens', 'movie', {})).rejects.toMatchObject({code: 'GEMINI_UNAVAILABLE'});
+    const env = { GEMINI_API_KEY: 'fixture' } as any;
+    const result = mode === 'describe'
+      ? await recommendDescribeTitles(env, 'Movies about aliens and AI. Recent', 'movie', {})
+      : await recommendSimilarTitles(env, [], 'movie', '', {});
+    expect(result).toHaveLength(20);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0][0])).toContain('BidiGenerateContent');
+    expect(capturedSetup.model).toBe('models/gemini-4-live');
+    expect(capturedSetup.generationConfig.responseModalities).toEqual(['TEXT']);
+    expect(capturedSetup.generationConfig.maxOutputTokens).toBe(8192);
+    expect(capturedSetup.systemInstruction.parts[0].text).toContain(EDITORIAL_RECOMMENDATIONS_PROMPT);
+    expect(JSON.parse(capturedContent.turns[0].parts[0].text).targetCount).toBe(20);
+  });
+
+  it('does not invent results after a quota failure', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ error: { message: 'Quota' } }, { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(recommendDescribeTitles({ GEMINI_API_KEY: 'fixture' } as any, 'aliens', 'movie', {}))
+      .rejects.toMatchObject({ code: 'GEMINI_UNAVAILABLE' });
     expect(fetchMock).toHaveBeenCalledOnce();
   });
+
   it.each([
     ['malformed JSON', '{'],
     ['invalid schema', '{"recommendations":[{"title":"Missing year and rating"}]}'],
-  ])('ignores an early 200 with %s and uses the validated recommendation', async (_failure, invalid) => {
+  ])('ignores an early key failure with %s and uses the validated recommendation from the other key', async (_failure, invalid) => {
     const primary = 'primary-' + crypto.randomUUID();
     const secondary = 'secondary-' + crypto.randomUUID();
-    let markRejected!: () => void;
-    const rejected = new Promise<void>(resolve => {markRejected = resolve;});
-    const warn = vi.spyOn(console, 'warn').mockImplementation(message => {
-      if (String(message).includes('gemini_json_parse_failed') || String(message).includes('gemini_describe_schema_failed')) {
-        markRejected();
-      }
-    });
-    const recommendations = [{title: 'Arrival', releaseYear: 2016, rating: 9}];
-    const envelope = (text: string) => Response.json({candidates: [{content: {parts: [{text}]}}]});
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const recommendations = [{ title: 'Arrival', releaseYear: 2016, rating: 9 }];
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      if (new Headers(init?.headers).get('x-goog-api-key') === primary) return envelope(invalid);
-      await rejected;
-      return envelope(JSON.stringify({recommendations}));
+      const key = new Headers(init?.headers).get('x-goog-api-key');
+      return liveJsonSocketResponse((msg, send) => {
+        if (!msg.clientContent) return;
+        if (key === primary) {
+          send({ serverContent: { modelTurn: { parts: [{ text: invalid }] }, turnComplete: true } });
+        } else {
+          send({ serverContent: { modelTurn: { parts: [{ text: JSON.stringify({ recommendations }) }] }, turnComplete: true } });
+        }
+      });
     });
     vi.stubGlobal('fetch', fetchMock);
-    try {
-      const result = await recommendDescribeTitles({
-        GEMINI_API_KEY: primary, GEMINI_API_KEY_SECONDARY: secondary,
-      } as any, 'Films about first contact', 'movie', {}, [], 1);
-      expect(result).toMatchObject(recommendations);
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
-      expect(body.generationConfig.responseJsonSchema.properties.recommendations.maxItems).toBe(1);
-    } finally {
-      warn.mockRestore();
-    }
+    const result = await recommendDescribeTitles(
+      { GEMINI_API_KEY: primary, GEMINI_API_KEY_SECONDARY: secondary } as any,
+      'Films about first contact',
+      'movie',
+      {},
+      [],
+      1,
+    );
+    expect(result).toMatchObject(recommendations);
   });
 });
 
-it('uses the new key pool for bounded Hydrogen curation and ignores thought parts', async () => {
-  const a = 'fixture-a-' + crypto.randomUUID();
-  const b = 'fixture-b-' + crypto.randomUUID();
-  const keys: string[] = [];
-  let started!: () => void;
-  const both = new Promise<void>(resolve => {started = resolve;});
+it('balances all 3 standard keys for Gemini 4 Live curation and ignores thought parts', async () => {
+  const k1 = 'fixture-1-' + crypto.randomUUID();
+  const k2 = 'fixture-2-' + crypto.randomUUID();
+  const k3 = 'fixture-3-' + crypto.randomUUID();
+  const seenKeys: string[] = [];
+  vi.spyOn(Math, 'random').mockReturnValue(0.4);
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-    expect(String(input)).toContain('/gemini-4-hydrogen:generateContent');
-    const key = new Headers(init?.headers).get('x-goog-api-key')!;
-    keys.push(key);
-    if (keys.length === 2) started();
-    await both;
-    const request = JSON.parse(String(init?.body));
-    expect(request.generationConfig.thinkingConfig.thinkingLevel).toBe('low');
-    expect(request.generationConfig.responseJsonSchema.properties.candidates.maxItems).toBe(5);
-    const pick = {title: 'The Assistant', year: 2019, why: 'A junior employee navigating workplace pressure '.repeat(6)};
-    return Response.json({candidates: [{content: {parts: [
-      {thought: true, text: 'internal'}, {text: JSON.stringify({candidates: [pick]})},
-    ]}}]});
+    expect(String(input)).toContain('BidiGenerateContent');
+    seenKeys.push(new Headers(init?.headers).get('x-goog-api-key')!);
+    return liveJsonSocketResponse((msg, send) => {
+      if (msg.setup) {
+        expect(msg.setup.model).toBe('models/gemini-4-live');
+        expect(msg.setup.generationConfig.responseModalities).toEqual(['TEXT']);
+        expect(msg.setup.generationConfig.thinkingConfig.thinkingLevel).toBe('low');
+      }
+      if (msg.clientContent) {
+        const pick = { title: 'The Assistant', year: 2019, why: 'A junior employee navigating workplace pressure '.repeat(6) };
+        send({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                { thought: true, text: 'internal' },
+                { text: JSON.stringify(pick) },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+      }
+    });
   });
   try {
-    const picks = await hydrogenRecommendationPicks({
-      GEMINI_API_KEY: 'fixture-legacy', GEMINI_API_KEY_HYDROGEN_A: a, GEMINI_API_KEY_HYDROGEN_B: b,
-    } as any, {count: 1}, AbortSignal.timeout(1500));
-    expect(picks).toMatchObject({model:'gemini-4-hydrogen',picks:[{title: 'The Assistant', year: 2019, why:expect.stringMatching(/^A junior employee/)}]});
+    const picks = await gemini4LiveRecommendationPicks(
+      { GEMINI_API_KEY: k1, GEMINI_API_KEY_SECONDARY: k2, GEMINI_API_KEY_TERTIARY: k3 } as any,
+      { count: 1 },
+      AbortSignal.timeout(1500),
+    );
+    expect(picks).toMatchObject({
+      model: 'gemini-4-live',
+      picks: [{ title: 'The Assistant', year: 2019, why: expect.stringMatching(/^A junior employee/) }],
+    });
     expect(picks.picks[0].why).toHaveLength(180);
-    expect(['hydrogen-a','hydrogen-b']).toContain(picks.keySlot);
-    expect(new Set(keys)).toEqual(new Set([a, b]));
+    expect(['primary', 'secondary', 'tertiary']).toContain(picks.keySlot);
+    expect(seenKeys).toEqual([k2]);
   } finally {
     fetcher.mockRestore();
   }

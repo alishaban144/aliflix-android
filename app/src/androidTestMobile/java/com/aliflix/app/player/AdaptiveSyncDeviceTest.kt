@@ -40,7 +40,7 @@ class AdaptiveSyncDeviceTest {
                 ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java).putExtra("requestFile", payload.name), nativePhoneLaunchOptions()).use { player ->
                     await("Streaming decoder ready") { var ready = false; player.onActivity { ready = it.playbackUiState.audioSyncAvailable && it.playbackController?.isPlaying == true }; ready }
                     player.onActivity { it.resetSubtitleSync(); it.syncWithAudio() }
-                    await("Collecting begins without tapping during dialogue") { var collecting = false; player.onActivity { collecting = it.playbackUiState.audioSyncState == "Collecting Evidence" }; collecting }
+                    await("Collecting begins without tapping during dialogue") { var collecting = false; player.onActivity { collecting = it.playbackUiState.audioSyncState == "Syncing…" }; collecting }
                     player.onActivity {
                         it.syncWithAudio() // Active action is Cancel.
                         assertNull(it.playbackUiState.audioSyncState)
@@ -54,7 +54,7 @@ class AdaptiveSyncDeviceTest {
                     player.onActivity { it.syncWithAudio() }
                     await("One tap must independently verify buffered audio within twenty seconds", 20_000) {
                         var state: String? = null; player.onActivity { state = it.playbackUiState.audioSyncState }
-                        if (state == "Unable to Verify") fail("Streaming verification failed: ${NativePlaybackService.speechDiagnostics()}")
+                        if (state in listOf("Retry", "No dialogue")) fail("Streaming verification failed: ${NativePlaybackService.speechDiagnostics()}")
                         state == "Synced"
                     }
                     player.onActivity {
@@ -102,7 +102,7 @@ class AdaptiveSyncDeviceTest {
                     player.onActivity { it.resetSubtitleSync(); it.syncWithAudio() }
                     await("Independent buffered audio establishes the FPS model within twenty seconds", 20_000) {
                         var state: String? = null; player.onActivity { state = it.playbackUiState.audioSyncState }
-                        if (state == "Unable to Verify") fail("Cold drift failed: ${NativePlaybackService.speechDiagnostics()}")
+                        if (state in listOf("Retry", "No dialogue")) fail("Cold drift failed: ${NativePlaybackService.speechDiagnostics()}")
                         state == "Synced"
                     }
                     player.onActivity {
@@ -185,8 +185,8 @@ class AdaptiveSyncDeviceTest {
                     }
                     await("$mode sync must verify within twenty seconds", 20_000) {
                         var state: String? = null; player.onActivity { state = it.playbackUiState.audioSyncState }
-                        if (state == "Unable to Verify" && mode != "ambiguous") fail("$mode unable to verify; ${NativePlaybackService.speechDiagnostics()}")
-                        state == if (mode == "ambiguous") "Unable to Verify" else "Synced"
+                        if (state in listOf("Retry", "No dialogue") && mode != "ambiguous") fail("$mode unable to verify; ${NativePlaybackService.speechDiagnostics()}")
+                        if (mode == "ambiguous") state in listOf("Retry", "No dialogue") else state == "Synced"
                     }
                     player.onActivity {
                         assertTrue("$mode exceeded twenty seconds", android.os.SystemClock.elapsedRealtime() - began < 20_000)

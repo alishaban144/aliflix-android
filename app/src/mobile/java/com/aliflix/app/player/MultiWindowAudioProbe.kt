@@ -33,6 +33,7 @@ internal data class ProbeProgress(
     val anchorsCompleted: Int,
     val totalAnchors: Int,
     val mediaDurationSeconds: Double,
+    val pcmClips: List<PlayedDialoguePcm> = emptyList(),
 )
 
 /**
@@ -151,6 +152,8 @@ internal object MultiWindowProbePlanner {
             failed.startSeconds + 35.0,
             failed.startSeconds - 35.0,
             failed.startSeconds + 75.0,
+            failed.startSeconds - 75.0,
+            failed.startSeconds + 120.0,
         )
         for (start in candidates) {
             if (start < 0.0 || start > maxStart) continue
@@ -374,6 +377,7 @@ internal object MultiWindowAudioProbe {
                     } else initialAnchors
                 )
                 val visited = mutableListOf<ProbeAnchor>()
+                val pcmClips = mutableListOf<PlayedDialoguePcm>()
                 var silenceSkips = 0
                 var completed = 0
                 val totalPlanned = queue.size
@@ -386,12 +390,13 @@ internal object MultiWindowAudioProbe {
                 while (isActive && queue.isNotEmpty()) {
                     val anchor = queue.removeFirst()
                     visited.add(anchor)
-                    scanSink.resetDecodedHorizon(anchor.endSeconds)
+                    val preSeekFloor = (anchor.startSeconds - 2.0).coerceAtLeast(0.0)
+                    scanSink.resetDecodedHorizon(anchor.endSeconds, preSeekFloor)
                     if (!firstSeekDone || abs(anchor.startSeconds - firstAnchor.startSeconds) > 1.0) {
                         selectedAudioReady.set(false)
                         capture.discontinuity()
                         scanner.seekTo((anchor.startSeconds * 1_000.0).toLong())
-                        delay(20)
+                        delay(45)
                         selectedAudioReady.set(true)
                         scanner.play()
                     }
@@ -423,7 +428,7 @@ internal object MultiWindowAudioProbe {
                             val bins = partial.sumOf { it.speech.size }
                             if (bins - lastEmittedBins >= 8 * SPEECH_HZ) {
                                 lastEmittedBins = bins
-                                if (onProgress(ProbeProgress(existingWindows + partial, completed, totalPlanned, resolvedDuration))) {
+                                if (onProgress(ProbeProgress(existingWindows + partial, completed, totalPlanned, resolvedDuration, pcmClips.toList()))) {
                                     return@withTimeout
                                 }
                             }
@@ -440,7 +445,14 @@ internal object MultiWindowAudioProbe {
                         val wEnd = w.start + w.speech.size.toDouble() / SPEECH_HZ
                         wEnd >= anchor.startSeconds && w.start <= anchor.endSeconds
                     }
-                    if (silenceSkips < 2 && anchorEvidence.none { MultiWindowProbePlanner.isWindowInformative(it) }) {
+                    if (anchorEvidence.any { MultiWindowProbePlanner.isWindowInformative(it) } && pcmClips.size < 4) {
+                        capture.decodedDialoguePcm(preSeekFloor, anchor.endSeconds + 1.0)?.let { rawPcm ->
+                            dialogueRecoverySample(rawPcm, anchorEvidence)?.let { clip ->
+                                if (pcmClips.none { kotlin.math.abs(it.start - clip.start) < 6.0 }) pcmClips.add(clip)
+                            }
+                        }
+                    }
+                    if (silenceSkips < 3 && anchorEvidence.none { MultiWindowProbePlanner.isWindowInformative(it) }) {
                         MultiWindowProbePlanner.nextFallbackAnchor(anchor, resolvedDuration, visited + queue)?.let { alt ->
                             queue.addLast(alt)
                             silenceSkips++
@@ -453,6 +465,7 @@ internal object MultiWindowAudioProbe {
                             anchorsCompleted = completed,
                             totalAnchors = max(totalPlanned, completed + queue.size),
                             mediaDurationSeconds = resolvedDuration,
+                            pcmClips = pcmClips.toList(),
                         )
                     )
                     if (done) return@withTimeout

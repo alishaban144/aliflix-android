@@ -36,7 +36,7 @@ class RecommendationStore(context: Context) {
 
     fun migrateCloudflareDefaultForScope(scope: String) {
         if (!defaultMigrations.getBoolean(scope, false)) {
-            setAiModel(RecommendationAiModel.CLOUDFLARE_GPT_OSS_120B)
+            setAiModel(RecommendationAiModel.GEMINI_4_LIVE)
             defaultMigrations.edit { putBoolean(scope, true) }
         }
     }

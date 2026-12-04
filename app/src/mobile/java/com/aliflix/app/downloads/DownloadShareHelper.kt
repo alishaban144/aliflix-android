@@ -1,0 +1,702 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+package com.aliflix.app.downloads
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
+import androidx.media3.common.StreamKey
+import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.TimestampAdjuster
+import androidx.media3.common.util.UriUtil
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceInputStream
+import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaChunkExtractor
+import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
+import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
+import androidx.media3.exoplayer.offline.Download
+import androidx.media3.extractor.DefaultExtractorInput
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.Locale
+
+internal object DownloadShareHelper {
+    private const val SHARED_DIR = "shared"
+
+    fun sharedDirectory(context: Context): File =
+        File(context.cacheDir, SHARED_DIR).apply { mkdirs() }
+
+    fun cleanupStaleExports(context: Context, maxAgeMs: Long = 24 * 60 * 60_000L, keepNewest: Int = 4) {
+        val dir = File(context.cacheDir, SHARED_DIR)
+        if (!dir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        val videos = dir.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".apk") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        videos.forEachIndexed { index, file ->
+            if (index >= keepNewest && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
+        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".part") && it.lastModified() < cutoff }
+            ?.forEach { runCatching { it.delete() } }
+    }
+
+    fun sanitizedOfflineFileName(saved: SavedDownload): String {
+        val sel = saved.selection
+        val title = sel.media.title.ifBlank { saved.playback.title }.ifBlank { "Aliflix" }
+        val base = if (sel.media.type == com.aliflix.app.model.MediaType.TV && sel.seasonNumber != null && sel.episodeNumber != null) {
+            "%s - S%02dE%02d".format(Locale.ROOT, title, sel.seasonNumber, sel.episodeNumber)
+        } else {
+            title
+        }
+        val clean = base.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+"), " ").replace(Regex("\\s+"), " ").trim()
+            .take(80).ifBlank { "Aliflix-video" }
+        return "$clean.mp4"
+    }
+
+    suspend fun shareLocalVideo(context: Context, entry: LocalVideoEntry): Result<Unit> {
+        if (!entry.available) return Result.failure(IllegalStateException("File unavailable"))
+        val rawUri = Uri.parse(entry.uri)
+        val mime = entry.mimeType.ifBlank { mimeFromName(entry.displayName) }.ifBlank { "video/*" }
+        val shareUri = withContext(Dispatchers.IO) {
+            runCatching {
+                when (rawUri.scheme?.lowercase(Locale.ROOT)) {
+                    "file" -> {
+                        val file = File(requireNotNull(rawUri.path))
+                        check(file.isFile) { "File unavailable" }
+                        val target = File(sharedDirectory(context), entry.displayName.ifBlank { file.name })
+                        if (target.canonicalFile != file.canonicalFile &&
+                            (!target.isFile || target.length() != file.length() || target.lastModified() < file.lastModified())
+                        ) {
+                            file.inputStream().buffered(64 * 1024).use { input ->
+                                target.outputStream().buffered(64 * 1024).use { output -> input.copyTo(output) }
+                            }
+                            target.setLastModified(file.lastModified())
+                        }
+                        FileProvider.getUriForFile(context, "${context.packageName}.update-files", target)
+                    }
+                    "content" -> {
+                        check(context.contentResolver.openAssetFileDescriptor(rawUri, "r")?.use { true } == true) {
+                            "File unavailable"
+                        }
+                        rawUri
+                    }
+                    else -> error("Unsupported URI")
+                }
+            }
+        }.getOrElse { return Result.failure(it) }
+
+        return launchVideoShareChooser(context, shareUri, entry.displayTitle, entry.displayName, mime)
+    }
+
+    suspend fun exportAndShareOfflineDownload(
+        context: Context,
+        downloads: OfflineDownloads,
+        saved: SavedDownload,
+        onProgress: (Float?) -> Unit = {},
+    ): Result<Unit> {
+        if (saved.download.state != Download.STATE_COMPLETED) {
+            return Result.failure(IllegalStateException("Download incomplete"))
+        }
+        val exportedFile = withContext(Dispatchers.IO) {
+            runCatching {
+                cleanupStaleExports(context)
+                val targetName = sanitizedOfflineFileName(saved)
+                val targetFile = File(sharedDirectory(context), targetName)
+                if (targetFile.isFile && targetFile.length() > 0L &&
+                    targetFile.lastModified() >= saved.download.updateTimeMs
+                ) {
+                    return@runCatching targetFile
+                }
+                val tempFile = File(sharedDirectory(context), "$targetName.${System.nanoTime()}.part")
+                try {
+                    onProgress(0.02f)
+                    OfflineDownloadExporter.exportToMp4(downloads.offlineFactory(), saved, tempFile, onProgress)
+                    if (targetFile.exists()) targetFile.delete()
+                    check(tempFile.isFile && tempFile.length() > 0L && tempFile.renameTo(targetFile)) {
+                        "Export failed"
+                    }
+                    targetFile
+                } catch (cancelled: CancellationException) {
+                    tempFile.delete()
+                    throw cancelled
+                } catch (error: Throwable) {
+                    tempFile.delete()
+                    throw error
+                }
+            }
+        }.getOrElse {
+            if (it is CancellationException) throw it
+            return Result.failure(it)
+        }
+
+        val shareUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.update-files", exportedFile)
+        }.getOrElse { return Result.failure(it) }
+
+        return launchVideoShareChooser(context, shareUri, saved.selection.media.title, exportedFile.name, "video/mp4")
+    }
+
+    private suspend fun launchVideoShareChooser(
+        context: Context,
+        uri: Uri,
+        title: String,
+        fileName: String,
+        mime: String,
+    ): Result<Unit> = withContext(Dispatchers.Main.immediate) {
+        runCatching {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                putExtra(Intent.EXTRA_TITLE, fileName)
+                clipData = ClipData.newRawUri(fileName, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(send, title.ifBlank { fileName }).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            Unit
+        }
+    }
+
+    internal fun mimeFromName(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isBlank()) return ""
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "ts" -> "video/mp2t"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext).orEmpty()
+        }
+    }
+}
+
+private object OfflineDownloadExporter {
+    private data class SegmentSlice(
+        val uri: Uri,
+        val initUri: Uri?,
+        val initOffset: Long,
+        val initLength: Long,
+        val offset: Long,
+        val length: Long,
+    )
+
+    private data class StreamSpec(
+        val playlistUri: Uri,
+        val formatHint: Format,
+        val muxedCaptions: List<Format>,
+        val slices: List<SegmentSlice>,
+    )
+
+    private data class TrackHeader(
+        val streamIndex: Int,
+        val extractorTrackId: Int,
+        val trackType: Int,
+        val mediaFormat: MediaFormat,
+    )
+
+    suspend fun exportToMp4(
+        factory: DataSource.Factory,
+        saved: SavedDownload,
+        outputFile: File,
+        onProgress: (Float?) -> Unit,
+    ) {
+        val isHls = saved.playback.mimeType.contains("mpegurl", ignoreCase = true) ||
+            saved.download.request.uri.toString().substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        if (!isHls) {
+            exportProgressive(factory, saved, outputFile, onProgress)
+            return
+        }
+        exportHls(factory, saved, outputFile, onProgress)
+    }
+
+    private suspend fun exportProgressive(
+        factory: DataSource.Factory,
+        saved: SavedDownload,
+        outputFile: File,
+        onProgress: (Float?) -> Unit,
+    ) {
+        val dataSource = factory.createDataSource()
+        val total = saved.downloadedBytes.coerceAtLeast(saved.estimate)
+        var written = 0L
+        var lastReport = 0L
+        try {
+            val length = dataSource.open(DataSpec(saved.download.request.uri))
+            val expected = if (length > 0L) length else total
+            FileOutputStream(outputFile).buffered(128 * 1024).use { out ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = dataSource.read(buf, 0, buf.size)
+                    if (n < 0) break
+                    if (n > 0) {
+                        out.write(buf, 0, n)
+                        written += n
+                        if (expected > 0L && written - lastReport >= 512 * 1024L) {
+                            lastReport = written
+                            onProgress((written.toFloat() / expected.toFloat()).coerceIn(0.05f, 0.98f))
+                        }
+                    }
+                }
+            }
+            onProgress(1f)
+        } finally {
+            runCatching { dataSource.close() }
+        }
+    }
+
+    private suspend fun exportHls(
+        factory: DataSource.Factory,
+        saved: SavedDownload,
+        outputFile: File,
+        onProgress: (Float?) -> Unit,
+    ) {
+        val rootUri = saved.download.request.uri
+        val streamKeys = saved.download.request.streamKeys
+        val streams = resolveHlsStreams(factory, rootUri, streamKeys)
+        check(streams.isNotEmpty() && streams.all { it.slices.isNotEmpty() }) { "Offline stream missing" }
+
+        // Probe segment 0 of each selected playlist to gather exact MediaFormat + initial PTS.
+        val discoveredTracks = mutableListOf<TrackHeader>()
+        val firstPtsByStream = LongArray(streams.size) { Long.MAX_VALUE }
+        for ((streamIdx, stream) in streams.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val (tracks, firstPts) = probeStreamHeader(factory, streamIdx, stream)
+            discoveredTracks += tracks
+            firstPtsByStream[streamIdx] = firstPts
+        }
+        check(discoveredTracks.isNotEmpty()) { "Unsupported stream format" }
+
+        val validPts = firstPtsByStream.filter { it != Long.MAX_VALUE }
+        val sharedOrigin = if (validPts.size >= 2) {
+            val minPts = validPts.min()
+            val maxPts = validPts.max()
+            if (maxPts - minPts <= 5_000_000L) minPts else null
+        } else {
+            validPts.firstOrNull()
+        }
+
+        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxerStarted = false
+        try {
+            val muxerTrackMap = HashMap<Pair<Int, Int>, Int>()
+            for (header in discoveredTracks) {
+                val trackIndex = muxer.addTrack(header.mediaFormat)
+                muxerTrackMap[header.streamIndex to header.extractorTrackId] = trackIndex
+            }
+            muxer.start()
+            muxerStarted = true
+
+            val totalSlices = streams.sumOf { it.slices.size }.coerceAtLeast(1)
+            var completedSlices = 0
+            val muxerLock = Any()
+
+            for ((streamIdx, stream) in streams.withIndex()) {
+                val streamOrigin = sharedOrigin ?: firstPtsByStream[streamIdx].takeIf { it != Long.MAX_VALUE } ?: 0L
+                val lastPtsByTrack = HashMap<Int, Long>()
+                val extractorFactory = DefaultHlsExtractorFactory()
+                val adjuster = TimestampAdjuster(0L)
+                var currentInitKey: String? = null
+                var chunkExtractor: HlsMediaChunkExtractor? = null
+
+                for (slice in stream.slices) {
+                    currentCoroutineContext().ensureActive()
+                    val initKey = slice.initUri?.let { "$it@${slice.initOffset}:${slice.initLength}" }.orEmpty()
+                    val initUri = slice.initUri
+                    val needInit = initUri != null && initKey != currentInitKey
+                    if (chunkExtractor == null || !chunkExtractor.isReusable || needInit) {
+                        chunkExtractor = null
+                        currentInitKey = initKey
+                    } else {
+                        chunkExtractor = chunkExtractor.recreate()
+                    }
+
+                    val segmentSpecs = buildList {
+                        if (needInit && initUri != null) {
+                            add(
+                                DataSpec.Builder()
+                                    .setUri(initUri)
+                                    .setPosition(slice.initOffset.coerceAtLeast(0L))
+                                    .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong())
+                                    .build(),
+                            )
+                        }
+                        add(
+                            DataSpec.Builder()
+                                .setUri(slice.uri)
+                                .setPosition(slice.offset.coerceAtLeast(0L))
+                                .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong())
+                                .build(),
+                        )
+                    }
+
+                    val reader = SequentialCacheDataReader(factory, segmentSpecs)
+                    try {
+                        val input = DefaultExtractorInput(reader, 0L, C.LENGTH_UNSET.toLong())
+                        val extractor = chunkExtractor ?: extractorFactory.createExtractor(
+                            slice.uri,
+                            stream.formatHint,
+                            stream.muxedCaptions,
+                            adjuster,
+                            emptyMap(),
+                            input,
+                            PlayerId.UNSET,
+                        ).also { chunkExtractor = it }
+
+                        extractor.init(object : ExtractorOutput {
+                            override fun track(id: Int, type: Int): TrackOutput {
+                                val targetIndex = muxerTrackMap[streamIdx to id]
+                                return if (targetIndex == null || (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO)) {
+                                    DiscardTrackOutput
+                                } else {
+                                    MuxerTrackOutput { ptsUs, flags, data, size ->
+                                        val normalized = (ptsUs - streamOrigin).coerceAtLeast(0L)
+                                        val prev = lastPtsByTrack[targetIndex] ?: -1L
+                                        val safePts = if (normalized <= prev) prev + 1L else normalized
+                                        lastPtsByTrack[targetIndex] = safePts
+                                        val info = MediaCodec.BufferInfo().apply {
+                                            this.offset = 0
+                                            this.size = size
+                                            this.presentationTimeUs = safePts
+                                            this.flags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) {
+                                                MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                            } else {
+                                                0
+                                            }
+                                        }
+                                        synchronized(muxerLock) {
+                                            muxer.writeSampleData(targetIndex, data, info)
+                                        }
+                                    }
+                                }
+                            }
+
+                            override fun endTracks() = Unit
+                            override fun seekMap(seekMap: SeekMap) = Unit
+                        })
+
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            if (!extractor.read(input)) break
+                        }
+                    } finally {
+                        reader.close()
+                    }
+                    completedSlices++
+                    onProgress((0.05f + 0.92f * completedSlices.toFloat() / totalSlices).coerceIn(0.05f, 0.97f))
+                }
+            }
+            onProgress(1f)
+        } finally {
+            if (muxerStarted) runCatching { muxer.stop() }
+            runCatching { muxer.release() }
+        }
+    }
+
+    private fun resolveHlsStreams(
+        factory: DataSource.Factory,
+        rootUri: Uri,
+        streamKeys: List<StreamKey>,
+    ): List<StreamSpec> {
+        val rootPlaylist = readPlaylist(factory, rootUri)
+        return when (rootPlaylist) {
+            is HlsMultivariantPlaylist -> {
+                val variantIdx = (streamKeys.firstOrNull { it.groupIndex == 0 }?.streamIndex ?: 0)
+                    .coerceIn(0, rootPlaylist.variants.lastIndex.coerceAtLeast(0))
+                val variant = rootPlaylist.variants.getOrNull(variantIdx) ?: return emptyList()
+                val result = mutableListOf<StreamSpec>()
+                val videoPlaylist = readPlaylist(factory, variant.url) as? HlsMediaPlaylist
+                if (videoPlaylist != null) {
+                    result += StreamSpec(
+                        playlistUri = variant.url,
+                        formatHint = variant.format,
+                        muxedCaptions = rootPlaylist.muxedCaptionFormats.orEmpty(),
+                        slices = toSegmentSlices(videoPlaylist),
+                    )
+                }
+                val audioKey = streamKeys.firstOrNull { it.groupIndex == 1 }
+                val audioRendition = when {
+                    audioKey != null -> rootPlaylist.audios.getOrNull(audioKey.streamIndex)
+                    variant.audioGroupId != null -> rootPlaylist.audios.firstOrNull {
+                        it.groupId == variant.audioGroupId && it.url != null && (it.format.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0
+                    } ?: rootPlaylist.audios.firstOrNull { it.groupId == variant.audioGroupId && it.url != null }
+                    else -> null
+                }
+                val audioUri = audioRendition?.url
+                if (audioUri != null && audioUri != variant.url) {
+                    val audioPlaylist = readPlaylist(factory, audioUri) as? HlsMediaPlaylist
+                    if (audioPlaylist != null) {
+                        result += StreamSpec(
+                            playlistUri = audioUri,
+                            formatHint = audioRendition.format,
+                            muxedCaptions = emptyList(),
+                            slices = toSegmentSlices(audioPlaylist),
+                        )
+                    }
+                }
+                result
+            }
+            is HlsMediaPlaylist -> listOf(
+                StreamSpec(
+                    playlistUri = rootUri,
+                    formatHint = Format.Builder().build(),
+                    muxedCaptions = emptyList(),
+                    slices = toSegmentSlices(rootPlaylist),
+                ),
+            )
+            else -> emptyList()
+        }
+    }
+
+    private fun readPlaylist(factory: DataSource.Factory, uri: Uri): androidx.media3.exoplayer.hls.playlist.HlsPlaylist {
+        val ds = factory.createDataSource()
+        return DataSourceInputStream(ds, DataSpec(uri)).use { input ->
+            HlsPlaylistParser().parse(uri, input)
+        }
+    }
+
+    private fun toSegmentSlices(playlist: HlsMediaPlaylist): List<SegmentSlice> =
+        playlist.segments.map { seg ->
+            val segUri = UriUtil.resolveToUri(playlist.baseUri, seg.url)
+            val init = seg.initializationSegment
+            SegmentSlice(
+                uri = segUri,
+                initUri = init?.let { UriUtil.resolveToUri(playlist.baseUri, it.url) },
+                initOffset = init?.byteRangeOffset?.coerceAtLeast(0L) ?: 0L,
+                initLength = init?.byteRangeLength ?: C.LENGTH_UNSET.toLong(),
+                offset = seg.byteRangeOffset.coerceAtLeast(0L),
+                length = seg.byteRangeLength,
+            )
+        }
+
+    private fun probeStreamHeader(
+        factory: DataSource.Factory,
+        streamIdx: Int,
+        stream: StreamSpec,
+    ): Pair<List<TrackHeader>, Long> {
+        val slice = stream.slices.firstOrNull() ?: return emptyList<TrackHeader>() to Long.MAX_VALUE
+        val specs = buildList {
+            slice.initUri?.let {
+                add(
+                    DataSpec.Builder().setUri(it).setPosition(slice.initOffset.coerceAtLeast(0L))
+                        .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong()).build(),
+                )
+            }
+            add(
+                DataSpec.Builder().setUri(slice.uri).setPosition(slice.offset.coerceAtLeast(0L))
+                    .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong()).build(),
+            )
+        }
+        val headers = LinkedHashMap<Int, TrackHeader>()
+        var minPts = Long.MAX_VALUE
+        var tracksEnded = false
+        val reader = SequentialCacheDataReader(factory, specs)
+        try {
+            val input = DefaultExtractorInput(reader, 0L, C.LENGTH_UNSET.toLong())
+            val extractor = DefaultHlsExtractorFactory().createExtractor(
+                slice.uri,
+                stream.formatHint,
+                stream.muxedCaptions,
+                TimestampAdjuster(0L),
+                emptyMap(),
+                input,
+                PlayerId.UNSET,
+            )
+            extractor.init(object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput {
+                    if (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO) return DiscardTrackOutput
+                    return object : TrackOutput {
+                        override fun format(format: Format) {
+                            toAndroidMediaFormat(type, format)?.let { mf ->
+                                headers[id] = TrackHeader(streamIdx, id, type, mf)
+                            }
+                        }
+
+                        override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+                            val scratch = ByteArray(minOf(length, 8192))
+                            var remaining = length
+                            while (remaining > 0) {
+                                val read = input.read(scratch, 0, minOf(remaining, scratch.size))
+                                if (read <= 0) return if (read < 0 && allowEndOfInput) C.RESULT_END_OF_INPUT else read
+                                remaining -= read
+                            }
+                            return length
+                        }
+
+                        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                            data.skipBytes(length)
+                        }
+
+                        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+                            if (timeUs != C.TIME_UNSET && timeUs >= 0L && timeUs < minPts) minPts = timeUs
+                        }
+                    }
+                }
+
+                override fun endTracks() {
+                    tracksEnded = true
+                }
+
+                override fun seekMap(seekMap: SeekMap) = Unit
+            })
+            while (!(tracksEnded && headers.isNotEmpty() && minPts != Long.MAX_VALUE)) {
+                if (!extractor.read(input)) break
+            }
+        } finally {
+            reader.close()
+        }
+        return headers.values.toList() to minPts
+    }
+
+    private fun toAndroidMediaFormat(trackType: Int, format: Format): MediaFormat? {
+        val mime = format.sampleMimeType?.takeIf(String::isNotBlank) ?: return null
+        val mf = when (trackType) {
+            C.TRACK_TYPE_VIDEO -> {
+                if (format.width <= 0 || format.height <= 0) return null
+                MediaFormat.createVideoFormat(mime, format.width, format.height).apply {
+                    if (format.frameRate > 0f) setFloat(MediaFormat.KEY_FRAME_RATE, format.frameRate)
+                    if (format.rotationDegrees != 0) setInteger(MediaFormat.KEY_ROTATION, format.rotationDegrees)
+                }
+            }
+            C.TRACK_TYPE_AUDIO -> {
+                if (format.sampleRate <= 0 || format.channelCount <= 0) return null
+                MediaFormat.createAudioFormat(mime, format.sampleRate, format.channelCount)
+            }
+            else -> return null
+        }
+        format.initializationData.forEachIndexed { index, csd ->
+            if (csd.isNotEmpty()) mf.setByteBuffer("csd-$index", ByteBuffer.wrap(csd))
+        }
+        if (format.bitrate > 0) mf.setInteger(MediaFormat.KEY_BIT_RATE, format.bitrate)
+        return mf
+    }
+}
+
+private class SequentialCacheDataReader(
+    private val factory: DataSource.Factory,
+    private val specs: List<DataSpec>,
+) : DataReader {
+    private var currentIndex = -1
+    private var activeSource: DataSource? = null
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        while (true) {
+            if (activeSource == null) {
+                currentIndex++
+                if (currentIndex >= specs.size) return C.RESULT_END_OF_INPUT
+                val ds = factory.createDataSource()
+                ds.open(specs[currentIndex])
+                activeSource = ds
+            }
+            val ds = activeSource!!
+            val n = ds.read(buffer, offset, length)
+            if (n != C.RESULT_END_OF_INPUT && n >= 0) return n
+            runCatching { ds.close() }
+            activeSource = null
+        }
+    }
+
+    fun close() {
+        activeSource?.let { runCatching { it.close() } }
+        activeSource = null
+    }
+}
+
+private object DiscardTrackOutput : TrackOutput {
+    override fun format(format: Format) = Unit
+    override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+        val scratch = ByteArray(minOf(length, 8192))
+        var remaining = length
+        while (remaining > 0) {
+            val read = input.read(scratch, 0, minOf(remaining, scratch.size))
+            if (read <= 0) return if (read < 0 && allowEndOfInput) C.RESULT_END_OF_INPUT else read
+            remaining -= read
+        }
+        return length
+    }
+
+    override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+        data.skipBytes(length)
+    }
+
+    override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) = Unit
+}
+
+private class MuxerTrackOutput(
+    private val onSample: (ptsUs: Long, flags: Int, data: ByteBuffer, size: Int) -> Unit,
+) : TrackOutput {
+    private val buffer = ByteArrayOutputStream(64 * 1024)
+    private var writtenBytes = 0
+
+    override fun format(format: Format) = Unit
+
+    override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
+        val scratch = ByteArray(minOf(length, 32 * 1024))
+        var remaining = length
+        var total = 0
+        while (remaining > 0) {
+            val read = input.read(scratch, 0, minOf(remaining, scratch.size))
+            if (read < 0) return if (total > 0) total else if (allowEndOfInput) C.RESULT_END_OF_INPUT else read
+            if (read == 0) break
+            if (sampleDataPart == TrackOutput.SAMPLE_DATA_PART_MAIN) {
+                buffer.write(scratch, 0, read)
+                writtenBytes += read
+            }
+            total += read
+            remaining -= read
+        }
+        return total
+    }
+
+    override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+        if (sampleDataPart == TrackOutput.SAMPLE_DATA_PART_MAIN) {
+            buffer.write(data.data, data.position, length)
+            writtenBytes += length
+        }
+        data.skipBytes(length)
+    }
+
+    override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+        val raw = buffer.toByteArray()
+        buffer.reset()
+        writtenBytes = 0
+        val start = raw.size - offset - size
+        if (start >= 0 && size > 0 && timeUs != C.TIME_UNSET && cryptoData == null) {
+            onSample(timeUs, flags, ByteBuffer.wrap(raw, start, size), size)
+        }
+    }
+}

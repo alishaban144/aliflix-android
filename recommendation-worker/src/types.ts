@@ -1,10 +1,11 @@
 export type MediaType = 'movie' | 'tv';
 export type RequestMode = 'describe' | 'similar' | 'filters';
 export type RecommendationSort = 'most_popular' | 'highest_rated' | 'most_voted' | 'newest_first' | 'oldest_first' | 'runtime_short_to_long';
+export type GeminiAiModel = 'gemini-4-live';
+export type RecommendationAiModel = GeminiAiModel;
+/** Deprecated legacy aliases retained only for older tests. */
 export type CloudflareAiModel = 'cloudflare-gpt-oss-120b';
-export type GeminiAiModel = 'gemini-4-hydrogen';
 export type GroqAiModel = 'groq-gpt-oss-120b';
-export type RecommendationAiModel = CloudflareAiModel | GeminiAiModel | GroqAiModel;
 
 export interface RecommendationFilters {
   minimumYear?: number;

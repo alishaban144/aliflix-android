@@ -119,12 +119,10 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
  init: GeminiRequestInit & {body: string}, decode: (response: Response) => Promise<T>,
  excluded: GeminiKeySlot[] = [],
  retain: (promise: Promise<unknown>)=>void = waitUntil,
- hedgeDelayMs = 0,
+ hedgeDelayMs = 900,
 ): Promise<GeminiGenerationResult<T>> {
  const eligible = configuredGeminiSlots(env).filter(slot => !excluded.includes(slot));
- const preferFresh = url.includes('gemini-4-hydrogen:') || url.endsWith('/auth_tokens');
- const fresh: GeminiKeySlot[] = preferFresh ? eligible.filter(slot => slot === 'hydrogen-a' || slot === 'hydrogen-b') : [];
- const slots = [...rotateCandidates(fresh), ...rotateCandidates(eligible.filter(slot => !fresh.includes(slot)))];
+ const slots = rotateCandidates(eligible);
  const requestInit = {...init, geminiInputTokens: init.geminiInputTokens ?? estimateGeminiInput(init.body)};
  if (slots.length <= 1) {
   const {response, keySlot} = await geminiProjectRequest(env, url, requestInit, slots[0], excluded);

@@ -8,8 +8,8 @@ const config={...env,CURSOR_SIGNING_SECRET:'test-only',GEMINI_API_KEY:'test-only
 afterEach(()=>vi.restoreAllMocks());
 describe('Gemini-only live identity and security',()=>{
  it('pins model, voice, automatic interruption and native compression',()=>{
-  const s=liveSetup(TalkContextSchema.parse({}));expect(s.model).toBe('models/gemini-3.8-live');
-  expect(s.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Aoede');
+  const s=liveSetup(TalkContextSchema.parse({}));expect(s.model).toBe('models/gemini-4-live');
+  expect((s.generationConfig as {speechConfig?:{voiceConfig:{prebuiltVoiceConfig:{voiceName:string}}}}).speechConfig?.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Aoede');
   expect(s.realtimeInputConfig.automaticActivityDetection.disabled).toBe(false);
   expect(s.tools[0].functionDeclarations.map(t=>t.name)).toEqual(['film_knowledge']);expect(s.tools[0].functionDeclarations[0].behavior).toBe('NON_BLOCKING');expect(s.contextWindowCompression.slidingWindow.targetTokens).toBe('4096');
  });
@@ -115,8 +115,8 @@ describe('Gemini-only live identity and security',()=>{
    await both;
    return Response.json({name:'auth_tokens/fixture-fresh-b'});
   });
-  const result=await issueLiveToken({...config,GEMINI_API_KEY_HYDROGEN_A:a,GEMINI_API_KEY_HYDROGEN_B:b},TalkContextSchema.parse({}),Date.now()+120000);
-  expect(result).toMatchObject({keySlot:'hydrogen-b',token:'auth_tokens/fixture-fresh-b'});
+  const result=await issueLiveToken({...config,GEMINI_API_KEY:a,GEMINI_API_KEY_SECONDARY:b},TalkContextSchema.parse({}),Date.now()+120000);
+  expect(result).toMatchObject({keySlot:'secondary',token:'auth_tokens/fixture-fresh-b'});
   expect(stalled?.aborted).toBe(true);
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(JSON.stringify(result)).not.toContain(a);

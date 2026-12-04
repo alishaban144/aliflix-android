@@ -65,7 +65,7 @@ class AskProgressiveDeviceTest {
   runBlocking { withTimeout(120000) {
    for((query,mediaType) in listOf("upbeat heist movies from the 2000s" to "movie","cozy British detective series" to "tv")) {
     val request=V3RecommendationRequest(UUID.randomUUID().toString(),query=query,mediaType=mediaType,
-     aiModel=RecommendationAiModel.GEMINI_4_HYDROGEN.workerValue,pageSize=5)
+     aiModel=RecommendationAiModel.GEMINI_4_LIVE.workerValue,pageSize=5)
     val started=SystemClock.elapsedRealtime()
     val result=client.getRecommendations(request)
     val elapsed=SystemClock.elapsedRealtime()-started

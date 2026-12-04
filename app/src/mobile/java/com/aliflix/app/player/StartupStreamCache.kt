@@ -33,10 +33,18 @@ internal object StartupStreamCache {
 
     fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         if (request.isLocalMedia) return DefaultDataSource.Factory(context)
-        val origin = java.net.URI(request.referer).let { "${it.scheme}://${it.rawAuthority}" }
+        val referer = request.referer.trim()
+        val origin = referer.takeIf { it.isNotEmpty() }?.let { ref ->
+            runCatching { java.net.URI(ref) }.getOrNull()?.takeIf { !it.scheme.isNullOrBlank() && !it.rawAuthority.isNullOrBlank() }
+                ?.let { "${it.scheme}://${it.rawAuthority}" }
+        }
+        val headers = buildMap {
+            if (referer.isNotEmpty()) put("Referer", referer)
+            if (origin != null) put("Origin", origin)
+        }
         val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
             .setConnectTimeoutMs(4_000).setReadTimeoutMs(4_000)
-            .setDefaultRequestProperties(mapOf("Referer" to request.referer, "Origin" to origin))
+            .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
         val scoped = ResolvingDataSource.Factory(http) { spec ->
             request.resolveStreamSpec(spec)
         }

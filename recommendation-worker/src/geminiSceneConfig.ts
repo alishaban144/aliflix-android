@@ -1,9 +1,7 @@
 /** Scene extraction has its own latency profile; it must not inherit the
  * general agent model or send a thinking level that model does not support. */
-export function geminiSceneConfig(env: { GEMINI_SCENE_MODEL?: string }) {
- const model = env.GEMINI_SCENE_MODEL || 'gemini-3.6-flash';
- const thinkingLevel = model.includes('flash-lite') ? 'minimal' : 'low';
- return { model, thinkingLevel };
+export function geminiSceneConfig(_env?: { GEMINI_SCENE_MODEL?: string }) {
+ return { model: 'gemini-4-live' as const, thinkingLevel: 'low' as const };
 }
 
 /** Provider grammar uses the portable schema subset; all size, reference and

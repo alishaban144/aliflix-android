@@ -40,6 +40,8 @@ async function main(){
  assert.equal(typeof identity.token,'string');const headers={Authorization:'Bearer '+identity.token};let last='',reported=0;
  const health=await json('/health');
  assert(health.tmdbDistinctCredentialsConfigured>=3,`Three distinct TMDB apps required; production reports ${health.tmdbDistinctCredentialsConfigured ?? 0}`);
+ assert(health.geminiModel==='gemini-4-live',`Gemini 4 Live required; production reports ${health.geminiModel ?? 'unknown'}`);
+ if(health.geminiKeySlots!==undefined)assert(health.geminiKeySlots>=3,`Three Gemini keys required; production reports ${health.geminiKeySlots}`);
  const started=Date.now();
  const smoke=await json('/v4/ask/recommendations',{
   method:'POST',headers:{...headers,'content-type':'application/json'},

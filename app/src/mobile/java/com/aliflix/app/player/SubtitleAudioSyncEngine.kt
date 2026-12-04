@@ -18,6 +18,7 @@ internal data class SyncRequest(
     val completeReference: List<SubtitleCue>? = null,
     val maxOffsetSeconds: Double = SubtitleAudioSyncEngine.MAX_OFFSET_SECONDS,
     val allowLocalSceneFallback: Boolean = true,
+    val requireWideSpan: Boolean = false,
 )
 
 internal data class SyncResult(
@@ -183,8 +184,10 @@ internal object SubtitleAudioSyncEngine {
             fitting = fitting,
             extra = extra,
             cueSpan = cueSpan,
+            effectiveDuration = effectiveDuration,
             radiusSeconds = effectiveRadius,
             shortClip = shortClip,
+            requireWideSpan = request.requireWideSpan,
             cancelled = cancelled,
         )
         if (globalResult.status == SyncStatus.SYNCED || globalResult.status == SyncStatus.AMBIGUOUS) {
@@ -239,11 +242,16 @@ internal object SubtitleAudioSyncEngine {
         fitting: List<AnalyzedWindow>,
         extra: List<AnalyzedWindow>,
         cueSpan: Double,
+        effectiveDuration: Double,
         radiusSeconds: Double,
         shortClip: Boolean,
+        requireWideSpan: Boolean,
         cancelled: () -> Unit,
     ): SyncResult {
         val span = if (fitting.size >= 2) fitting.last().midSeconds - fitting.first().midSeconds else 0.0
+        if (requireWideSpan && effectiveDuration >= 180.0 && (fitting.size < 3 || span < 45.0)) {
+            return SyncResult(SyncStatus.NO_MATCH, reason = "awaiting_wide_span", windowsUsed = fitting.size + extra.size)
+        }
         val candidateRates = STANDARD_RATES.toMutableList()
         val acceptedModels = mutableListOf<CandidateModel>()
         val rejections = mutableListOf<String>()
@@ -256,19 +264,23 @@ internal object SubtitleAudioSyncEngine {
             val rate = candidateRates[rateIdx++]
             cancelled()
             if (rate != 1.0) {
-                val minDrift = if (abs(rate - 1.0) < 0.002) 0.45 else 0.65
+                val minDrift = if (abs(rate - 1.0) < 0.002) 0.35 else 0.65
                 if (fitting.size < 3 || span * abs(rate - 1.0) < minDrift) continue
             }
 
             val curves = fitting.map { computeCoarseCurve(intervals, it, rate, radiusSeconds, cancelled) }
             if (rate == 1.0) {
-                if (hasBimodalCutClusters(curves)) sawContradiction = true
                 if (fitting.size >= 4 && span >= 45.0) {
                     proposeRansacSlopeRate(curves)?.let { inferred ->
                         if (inferred in 0.92..1.08 && candidateRates.none { abs(it - inferred) < 0.00025 }) {
                             candidateRates.add(inferred)
                         }
                     }
+                }
+                if (hasBimodalCutClusters(curves)) {
+                    sawContradiction = true
+                    rejections.add("contradiction:bimodal_cut")
+                    continue
                 }
             }
 
@@ -513,14 +525,10 @@ internal object SubtitleAudioSyncEngine {
                 continue
             }
             var pos = 0
-            while (pos + sliceBins <= run.speech.size) {
-                val remainingAfter = run.speech.size - (pos + sliceBins)
-                val take = if (remainingAfter in 1 until minSliceBins) {
-                    // Absorb short remainder into last segment instead of dropping it.
-                    run.speech.size - pos
-                } else {
-                    sliceBins
-                }
+            while (pos < run.speech.size) {
+                val remaining = run.speech.size - pos
+                if (remaining < minSliceBins) break
+                val take = if (remaining < sliceBins + minSliceBins) remaining else sliceBins
                 sliced.add(SpeechWindow(run.start + pos.toDouble() / SPEECH_HZ, run.speech.copyOfRange(pos, pos + take)))
                 pos += take
             }
@@ -1043,7 +1051,7 @@ internal object SubtitleAudioSyncEngine {
 
         val captioned = rawEvals.filter { it.captioned }
         val minCaptioned = when {
-            k >= 4 -> max(2, ceil(k * 0.55).toInt())
+            k >= 4 -> max(2, ceil(k * 0.45).toInt())
             else -> min(k, 2)
         }
         if (captioned.size < minCaptioned) {
@@ -1053,7 +1061,7 @@ internal object SubtitleAudioSyncEngine {
 
         // Identify agreeing windows and compute Huber-weighted offset center so cue-hangover
         // outliers cannot pull the final timestamp off-center.
-        val agreeTol = if (k == 2) 0.50 else 0.62
+        val agreeTol = if (k == 2) 0.52 else 0.68
         val initialInliers = captioned.filter {
             abs(it.localPeakOffset - initialRefinedOffset) <= agreeTol &&
                 (it.scoreAtModel >= 0.26 || it.envAtModel >= 0.30)
@@ -1119,7 +1127,9 @@ internal object SubtitleAudioSyncEngine {
         for (other in nonAgreeing) {
             val altOffset = other.coarse.offsetOf(other.coarse.peakIdx)
             val scoreHere = other.coarse.scoreAt(centeredOffset)
-            if (abs(altOffset - centeredOffset) > 0.85 &&
+            val uncaptionedOverride = other.coarse.peakScore >= 0.52 && other.coarse.peakPsr >= 3.8
+            if ((other.captioned || uncaptionedOverride) &&
+                abs(altOffset - centeredOffset) > 0.85 &&
                 other.coarse.peakScore >= 0.45 &&
                 other.coarse.peakPsr >= 3.6 &&
                 other.coarse.peakScore - scoreHere >= 0.14) {
@@ -1128,6 +1138,7 @@ internal object SubtitleAudioSyncEngine {
         }
         val contradictionVeto = when {
             !isStandardRate -> strongContradictions >= 1
+            rate != 1.0 && k < 6 -> strongContradictions >= 1
             captioned.size <= 3 -> strongContradictions >= 1
             else -> strongContradictions >= 2 || strongContradictions * 2 >= agreeing.size
         }

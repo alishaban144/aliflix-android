@@ -16,27 +16,40 @@ internal object SubtitleSpeechTimeline {
     private val htmlTagRegex = Regex("<[^>]*>")
     private val bracketSdhRegex = Regex("\\[[^\\]]*\\]")
     private val parenSdhRegex = Regex("\\([^)]*\\)")
-    private val speakerPrefixRegex = Regex("(?m)^\\s*(?:[-–—]\\s*)?[A-Z0-9][A-Z0-9 .'_-]{0,24}:\\s*")
+    private val bidiFormatRegex = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+    private val arabicHarakatRegex = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
+    private val speakerPrefixRegex = Regex("(?m)^\\s*(?:[-–—]\\s*)?[\\p{L}\\p{N}][\\p{L}\\p{N} .'_-]{0,24}:\\s*")
     private val assNewlineRegex = Regex("\\\\[nNh]")
     private val musicSymbolRegex = Regex("[♪♫♬♩]")
     private val hashMusicRegex = Regex("^\\s*#.*#\\s*$", RegexOption.DOT_MATCHES_ALL)
     private val creditWatermarkRegex = Regex(
         "(?i)(?:synced\\s*(?:&|and)\\s*corrected|subtitles?\\s+by|captions?\\s+by|" +
-            "translated\\s+by|resync\\s+by|encoded\\s+by|opensubtitles\\.|subdl\\.|" +
+            "translated\\s+by|resync\\s+by|encoded\\s+by|untertitel\\s+von|übersetzt\\s+von|uebersetzt\\s+von|" +
+            "synchronisiert\\s+von|korrektur\\s*:|opensubtitles\\.|subdl\\.|subcentral\\.|tv4user\\.|" +
             "addic7ed\\.|subscene\\.|yify\\s*subtitles|podnapisi\\.|www\\.[a-z0-9-]+\\.[a-z]{2,}|" +
             "https?://|ترجمة\\s*:|مزامنة\\s*:|تعديل\\s*:)"
     )
-    private val englishSfxOnlyRegex = Regex(
-        "(?i)^(?:(?:soft|loud|louder|distant|background|faint|heavy|muffled|dramatic|ominous|" +
-            "upbeat|gentle|slow|fast|howling|buzzing|ringing|rumbling|chattery|indistinct)\\s+)*" +
+    private val multilingualSfxOnlyRegex = Regex(
+        "(?i)(?:" +
+            "(?:(?:soft|loud|louder|distant|background|faint|heavy|muffled|dramatic|ominous|" +
+                "upbeat|gentle|slow|fast|howling|buzzing|ringing|rumbling|chattery|indistinct)\\s+)*" +
             "(?:wind|music|wires|voices|conversations|chatter|footsteps|thunder|rain|bells|sirens?|" +
-            "applause|laughter|laughing|laughs|cheering|cheers|gunshots?|explosions?|groans?|groaning|" +
-            "sighs?|sighing|pants?|panting|screams?|screaming|cries|crying|sobs?|sobbing|coughs?|coughing|" +
-            "breathing|snoring|whispering|whispers|knocking|knocks|door\\s+(?:opens?|closes?|slams?|creaks?)|" +
-            "engine\\s+(?:revs?|roars?|starts?)|tires\\s+screech(?:ing)?|phone\\s+ring(?:s|ing)?|" +
-            "telephone\\s+ring(?:s|ing)?|crowd\\s+(?:cheers?|murmurs?|gasps?)|gasps?|chuckles?|snorts?|" +
-            "grunts?|yells?|shouts?|silence|static|beep(?:s|ing)?)" +
-            "(?:\\s+(?:and|in|on|of|from)\\s+.*)?[!.]*$"
+                "applause|laughter|laughing|laughs|cheering|cheers|gunshots?|explosions?|groans?|groaning|" +
+                "sighs?|sighing|pants?|panting|screams?|screaming|cries|crying|sobs?|sobbing|coughs?|coughing|" +
+                "breathing|snoring|whispering|whispers|knocking|knocks|door\\s+(?:opens?|closes?|slams?|creaks?)|" +
+                "engine\\s+(?:revs?|roars?|starts?)|tires\\s+screech(?:ing)?|phone\\s+ring(?:s|ing)?|" +
+                "telephone\\s+ring(?:s|ing)?|crowd\\s+(?:cheers?|murmurs?|gasps?)|gasps?|chuckles?|snorts?|" +
+                "grunts?|yells?|shouts?|silence|static|beep(?:s|ing)?)" +
+            "(?:\\s+(?:and|in|on|of|from)\\s+.*)?|" +
+            "(?:(?:leise|laute?|ferne?|bedrohliche|dramatische|ruhige|hektische|hintergrund)\\s+)*" +
+            "(?:musik|gelächter|gelaechter|lachen|lacht|applaus|beifall|schreie|schreit|schritte|stille|" +
+                "klingeln|telefonklingeln|handyklingeln|seufzen|seufzt|stöhnen|stoehnen|stöhnt|klopfen|klopft|" +
+                "tür\\s*(?:öffnet|oeffnet|knarrt|fällt\\s+ins\\s+schloss|klappt|geht\\s+auf|geht\\s+zu)|" +
+                "schüsse|schuesse|explosion(?:en)?|sirenen?|weinen|weint|schluchzen|schluchzt|flüstern|fluestern|keuchen|keucht|husten|hustet|donner|regen|wind|motor|rauschen)" +
+            "(?:\\s+(?:und|im|in|auf|aus)\\s+.*)?|" +
+            "(?:موسيقى(?:\\s+.*)?|ضحك|يضحك|تضحك|صراخ|يصرخ|تصرخ|تصفيق|طرق\\s+على\\s+الباب|دق\\s+الباب|" +
+                "أنين|انين|بكاء|يبكي|تبكي|تنهيدة|يتنهد|خطوات|صمت|سكون|رنين(?:\\s+الهاتف)?|صفارة(?:\\s+انذار)?|انفجار|إطلاق\\s+نار|اطلاق\\s+نار|أصوات(?:\\s+.*)?|همس|سعال|لهث|رعد|مطر)" +
+        ")[!.]*$"
     )
 
     internal const val MAX_TIMELINE_SECONDS = 21_600.0
@@ -49,6 +62,7 @@ internal object SubtitleSpeechTimeline {
     fun cleanDialogueText(raw: String): String {
         if (raw.isBlank()) return ""
         val withoutTags = raw
+            .replace(bidiFormatRegex, "")
             .replace(assOverrideRegex, " ")
             .replace(assNewlineRegex, " ")
             .replace(htmlTagRegex, " ")
@@ -61,10 +75,11 @@ internal object SubtitleSpeechTimeline {
             .replace(bracketSdhRegex, " ")
             .replace(parenSdhRegex, " ")
             .replace(speakerPrefixRegex, "")
+            .replace(arabicHarakatRegex, "")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (withoutSdh.isEmpty()) return ""
-        if (englishSfxOnlyRegex.matches(withoutSdh)) return ""
+        if (multilingualSfxOnlyRegex.matches(withoutSdh)) return ""
         if (!withoutSdh.any(Char::isLetterOrDigit)) return ""
         return withoutSdh
     }

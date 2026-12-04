@@ -20,7 +20,7 @@ object AskAliflixRequestMapper {
     fun map(
         request: AskAliflixRequest,
         requestId: String = UUID.randomUUID().toString(),
-        aiModel: RecommendationAiModel = RecommendationAiModel.CLOUDFLARE_GPT_OSS_120B,
+        aiModel: RecommendationAiModel = RecommendationAiModel.GEMINI_4_LIVE,
     ): MappedAskAliflixRequest {
         val outputType = when (request) {
             is AskAliflixRequest.Describe -> request.mediaType

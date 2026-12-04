@@ -54,51 +54,40 @@ function fakeTmdb(options: { fail?: boolean; authFail?: boolean; empty?: boolean
 }
 
 describe('AI-generated, TMDB-grounded recommendation engine', () => {
-  it('accepts Cloudflare GPT-OSS, Gemini 4 Hydrogen and optional Groq', () => {
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      aiModel: 'cloudflare-gpt-oss-120b',
-    }).aiModel).toBe('cloudflare-gpt-oss-120b');
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      geminiModel: 'gemini-4-hydrogen',
-    }).geminiModel).toBe('gemini-4-hydrogen');
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      aiModel: 'gemini-4-hydrogen',
-    }).aiModel).toBe('gemini-4-hydrogen');
-    // Persisted by older Android builds; route it to the replacement model.
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      aiModel: 'gemini-3.8-flash',
-    }).aiModel).toBe('gemini-4-hydrogen');
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      aiModel: 'groq-gpt-oss-120b',
-    }).aiModel).toBe('groq-gpt-oss-120b');
-    expect(RecommendationRequestSchema.parse({
-      ...request,
-      aiModel: 'groq-qwen-3.8-27b',
-    }).aiModel).toBe('groq-gpt-oss-120b');
+  it('routes legacy and current model aliases exclusively to Gemini 4 Live', () => {
+    for (const alias of [
+      'cloudflare-gpt-oss-120b',
+      'groq-gpt-oss-120b',
+      'groq-qwen-3.8-27b',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.8-live',
+      'gemini-4-live',
+    ]) {
+      expect(RecommendationRequestSchema.parse({ ...request, aiModel: alias }).aiModel).toBe('gemini-4-live');
+      expect(RecommendationRequestSchema.parse({ ...request, geminiModel: alias }).geminiModel).toBe('gemini-4-live');
+    }
     expect(() => RecommendationRequestSchema.parse({
       ...request,
       aiModel: 'groq-unapproved',
     })).toThrow();
   });
 
-  it('rejects conflicting current and legacy model fields', () => {
-    expect(() => RecommendationRequestSchema.parse({
+  it('normalizes mixed legacy model and geminiModel fields into gemini-4-live', () => {
+    const parsed = RecommendationRequestSchema.parse({
       ...request,
       aiModel: 'groq-gpt-oss-120b',
       geminiModel: 'gemini-3.8-flash',
-    })).toThrow('aiModel and legacy geminiModel must match');
+    });
+    expect(parsed.aiModel).toBe('gemini-4-live');
+    expect(parsed.geminiModel).toBe('gemini-4-live');
   });
 
-  it('routes one request through the explicitly selected model', async () => {
+  it('routes one request exclusively through gemini-4-live', async () => {
     let routedModel: string | undefined;
-    await processRecommendation({ GEMINI_GENERATION_MODEL: 'gemini-4-hydrogen' } as any, {
+    await processRecommendation({ GEMINI_GENERATION_MODEL: 'gemini-4-live', AI_GENERATION_MODEL: 'gemini-4-live' } as any, {
       ...request,
-      aiModel: 'groq-gpt-oss-120b',
+      aiModel: 'gemini-4-live',
     }, {
       tmdb: fakeTmdb({ empty: true }),
       interpret: async env => {
@@ -106,7 +95,7 @@ describe('AI-generated, TMDB-grounded recommendation engine', () => {
         return interpreted;
       },
     });
-    expect(routedModel).toBe('groq-gpt-oss-120b');
+    expect(routedModel).toBe('gemini-4-live');
   });
 
   it('requires a canonical TMDB ID for similar requests', () => {

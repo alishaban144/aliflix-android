@@ -46,13 +46,13 @@ export function speechTimingWords(raw: unknown, duration: number): { language: s
     if (!segment || typeof segment !== 'object') return false;
     const s = segment as Record<string, unknown>;
     return typeof s.start === 'number' && typeof s.end === 'number' &&
-      typeof s.no_speech_prob === 'number' && s.no_speech_prob < 0.6 &&
-      typeof s.avg_logprob === 'number' && s.avg_logprob > -1;
+      typeof s.no_speech_prob === 'number' && s.no_speech_prob < 0.65 &&
+      typeof s.avg_logprob === 'number' && s.avg_logprob > -1.25;
   });
   const words = value.words.slice(0, 240).flatMap(item => {
     if (!item || typeof item !== 'object') return [];
     const w = item as Record<string, unknown>;
-    if (typeof w.word !== 'string' || w.word.length > 80 || typeof w.start !== 'number' || typeof w.end !== 'number' ||
+    if (typeof w.word !== 'string' || w.word.length > 120 || typeof w.start !== 'number' || typeof w.end !== 'number' ||
         !Number.isFinite(w.start) || !Number.isFinite(w.end) || w.start < 0 || w.end <= w.start || w.end > duration + 0.5 ||
         // Word and segment timestamps are independently estimated. A boundary
         // word may straddle adjacent segments; requiring complete containment
@@ -68,15 +68,18 @@ export function speechTimingWords(raw: unknown, duration: number): { language: s
 export async function subtitleAudioTiming(request: Request, env: RecommendationEnv): Promise<Response> {
   if (!env.GROQ_API_KEY) throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is unavailable', 503, true);
   if (!request.headers.get('content-type')?.startsWith('audio/wav')) throw new ServiceError('INVALID_AUDIO', 'Expected WAV audio', 415, false);
+  const rawLang = new URL(request.url).searchParams.get('language')?.trim().toLowerCase() ?? '';
+  const languageHint = /^[a-z]{2}$/.test(rawLang) ? rawLang : '';
   const bytes = await boundedBytes(request.body, MAX_WAV_BYTES);
   const duration = validateSubtitleWav(bytes);
   const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))).map(b => b.toString(16).padStart(2, '0')).join('');
-  const cacheKey = new Request(`https://subtitle-timing.aliflix.invalid/v2/${hash}`);
+  const cacheKey = new Request(`https://subtitle-timing.aliflix.invalid/v3/${languageHint || 'auto'}/${hash}`);
   const cached = await caches.default.match(cacheKey);
   if (cached) return cached;
   const form = new FormData();
   form.set('file', new Blob([bytes], { type: 'audio/wav' }), 'sample.wav');
   form.set('model', 'whisper-large-v3');
+  if (languageHint) form.set('language', languageHint);
   form.set('response_format', 'verbose_json');
   form.set('temperature', '0');
   form.append('timestamp_granularities[]', 'word');

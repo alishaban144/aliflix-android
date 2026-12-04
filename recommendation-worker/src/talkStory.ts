@@ -1,12 +1,10 @@
-import { geminiSceneConfig, geminiSceneSchema } from './geminiSceneConfig';
 import {geminiLiveStructured} from './geminiLiveStructured';
 import {budgetStoryEvidence,storyPriorEncounter,storyPriorIntent,storySupportingDialogue} from './storyBudget';
-import { hasGeminiCredentials, raceGeminiGeneration, redactGeminiKeys } from './geminiKeys';
-import { readGeminiError } from './geminiQuota';
+import { hasGeminiCredentials } from './geminiKeys';
+import { geminiSceneSchema } from './geminiSceneConfig';
 import {z} from 'zod';
 import {TmdbClient} from './tmdb';
 import {retrieveKnowledge, type Evidence, type TalkContext} from './talkEvidence';
-import {boundedJson} from './talkProviders';
 import type {RecommendationEnv} from './types';
 
 const cue=z.tuple([z.number().finite().min(0),z.number().finite().min(0),z.string().min(1).max(320)]);
@@ -159,13 +157,11 @@ export function preparePlayerStoryEvidence(q:StoryRequest,sources:StorySources){
 export async function understandPlayerStory(q:StoryRequest,sources:StorySources,env:RecommendationEnv,
  retain?: (promise: Promise<unknown>)=>void){
  let establishedSearchTerms:string[]=[];
- if(env.GEMINI_FREE_TIER_MODE==='true'){
-  if(!q.question.trim()||/^(?:hi|hello|hey|thanks|thank you|ok|okay)[.! ,]*$/i.test(q.question.trim()))return {...limitedStoryContext(q,sources),status:'research_ready',deferred:true,completed:true,unknowns:[],
-   creditsUrl:sources.creditsUrl,
-   instruction:'Public character and plot sources are cached. No scene inference was spent on opening. When the viewer asks an actual identity or causal scene question, call scene_story once with that exact question unless existing storyUnderstanding already covers it. Reuse existing compiled memory on follow-ups; retrieve a missing earlier passage with scene_recall. These names alone are not face bindings. No raw future plot is supplied.'};
-  const budget=budgetStoryEvidence(q,sources);q=budget.request;sources=budget.sources;establishedSearchTerms=budget.establishedSearchTerms;
- }
- // Three temporal images keep visual input bounded while retaining the pause.
+ if(!q.question.trim()||/^(?:hi|hello|hey|thanks|thank you|ok|okay)[.! ,]*$/i.test(q.question.trim()))return {...limitedStoryContext(q,sources),status:'research_ready',deferred:true,completed:true,unknowns:[],
+  creditsUrl:sources.creditsUrl,
+  instruction:'Public character and plot sources are cached. No scene inference was spent on opening. When the viewer asks an actual identity or causal scene question, call scene_story once with that exact question unless existing storyUnderstanding already covers it. Reuse existing compiled memory on follow-ups; retrieve a missing earlier passage with scene_recall. These names alone are not face bindings. No raw future plot is supplied.'};
+ const budget=budgetStoryEvidence(q,sources);q=budget.request;sources=budget.sources;establishedSearchTerms=budget.establishedSearchTerms;
+ // Three temporal images keep visual input bounded while retaining the pause; compiled exclusively by Gemini 4 Live.
  if(q.frames.length>3)q={...q,frames:[q.frames[0],q.frames[Math.floor(q.frames.length/2)],q.frames[q.frames.length-1]]};
  const schema=z.toJSONSchema(StoryUnderstandingSchema);delete schema.$schema;
  const parts:Array<Record<string,unknown>>=[{text:JSON.stringify({title:sources.title,kind:q.kind,season:q.season,episode:q.episode,
@@ -178,46 +174,20 @@ export async function understandPlayerStory(q:StoryRequest,sources:StorySources,
   independentCurrentObservation:q.observation||'',
   question:q.question||'Explain the active scene: identify the main people, plot-level cause, earlier setup and stakes.'})}];
  q.frames.forEach((f,index)=>parts.push({text:`Scene image ${index}, timestamp ${f.seconds.toFixed(2)} seconds.`},{inlineData:{mimeType:'image/jpeg',data:f.data}}));
- const content=parts.map(p=>p.inlineData?{type:'image_url',image_url:{url:'data:image/jpeg;base64,'+(p.inlineData as {data:string}).data}}:{type:'text',text:p.text});
- let provider='gemini';
+ let provider='gemini-4-live';
  let raw:unknown;
- const {model,thinkingLevel}=geminiSceneConfig(env);
- const gemini=async()=>{
-  if(!hasGeminiCredentials(env))throw Error('provider_unavailable');
-  if(env.GEMINI_FREE_TIER_MODE==='true'&&model!=='gemini-4-hydrogen'&&!model.includes('flash-lite')){
-   provider='gemini-live-structured';
-   return validateStoryUnderstanding(await geminiLiveStructured(env,STORY_ANALYSIS_INSTRUCTIONS,parts,geminiSceneSchema(schema)),q,sources,true);
-  }
-  const result=await raceGeminiGeneration(env,`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{
-   method:'POST',headers:{'content-type':'application/json'},
-   body:JSON.stringify({systemInstruction:{parts:[{text:STORY_ANALYSIS_INSTRUCTIONS}]},contents:[{role:'user',parts}],
-    generationConfig:{maxOutputTokens:model==='gemini-4-hydrogen'?4096:3072,thinkingConfig:{thinkingLevel},responseMimeType:'application/json',responseJsonSchema:geminiSceneSchema(schema)}}),signal:AbortSignal.timeout(model.includes('flash-lite')?7000:15000)},async response=>{
-   const body=await boundedJson(response,64000) as {candidates?:Array<{content?:{parts?:Array<{text?:string;thought?:boolean}>}}>};
-   const value=JSON.parse(body.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('')||'');
-   return validateStoryUnderstanding(value,q,sources,true);
-  },[],retain);
-  if('data' in result)return result.data;
-  preferredStatus=result.response.status;
-  const failure=await readGeminiError(result.response);
-  preferredMessage=redactGeminiKeys(env,failure?.error?.message||'').slice(0,240);
-  throw Error('provider_unavailable');
- };
  let preferredStatus=0,preferredFailure='',preferredMessage='';
- try{raw=await gemini();}
+ try{
+  if(!hasGeminiCredentials(env))throw Error('provider_unavailable');
+  const compiled=await geminiLiveStructured(env,STORY_ANALYSIS_INSTRUCTIONS,parts,geminiSceneSchema(schema));
+  raw=validateStoryUnderstanding(compiled,q,sources,true);
+ }
  catch(error){
   if(error instanceof Error&&/^SCENE_HTTP_\d+$/.test(error.message))preferredStatus=Number(error.message.slice(11));
   preferredFailure=error instanceof z.ZodError?'schema':error instanceof SyntaxError?'json':error instanceof Error&&error.message==='SCENE_UNSUPPORTED'?'evidence':error instanceof Error&&/timeout|abort/i.test(error.name)?'timeout':'request';
   if(error instanceof z.ZodError)preferredMessage=error.issues.slice(0,3).map(issue=>issue.path.join('.')+': '+issue.message).join('; ').slice(0,240);
   else if(error instanceof Error&&typeof error.cause==='string')preferredMessage=error.cause.slice(0,240);
-  if(preferredStatus||!env.AI||env.GEMINI_FREE_TIER_MODE==='true')return {...limitedStoryContext(q,sources),establishedSearchTerms,provider,preferredStatus,preferredFailure,preferredMessage,issue:preferredStatus?'http_'+preferredStatus:'provider_or_evidence'};
-  try{
-   provider='cloudflare-qwen3.8';
-   const output=await env.AI.run('@cf/qwen/qwen3.8-27b',{
-    messages:[{role:'system',content:STORY_ANALYSIS_INSTRUCTIONS+'\nRequired JSON schema: '+JSON.stringify(schema)},{role:'user',content}],
-    response_format:{type:'json_object'},reasoning_effort:'low',max_completion_tokens:3072,temperature:.1,store:false,
-   }) as {choices?:Array<{message?:{content?:string}}>;response?:unknown};
-   raw=typeof output.response==='object'&&output.response!==null?output.response:JSON.parse(output.choices?.[0]?.message?.content||String(output.response||''));
-  }catch{return {...limitedStoryContext(q,sources),provider,issue:'providers_unavailable',preferredStatus,preferredFailure,preferredMessage};}
+  return {...limitedStoryContext(q,sources),establishedSearchTerms,provider,preferredStatus,preferredFailure,preferredMessage,issue:preferredStatus?'http_'+preferredStatus:'provider_or_evidence'};
  }
  try{
   const understanding=validateStoryUnderstanding(raw,q,sources,true);

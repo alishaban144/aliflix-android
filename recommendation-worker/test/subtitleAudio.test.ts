@@ -43,8 +43,46 @@ it('retains real boundary words that overlap a confident segment without accepti
   expect(speechTimingWords({ words, segments }, 4).words).toEqual([
     { text: 'first', start: .8, end: 1.2 }, { text: 'last', start: 2.7, end: 3.2 }]);
 });
-it('rate limits before processing audio', async () => {
-  const fetchMock = vi.spyOn(globalThis, 'fetch');
+it('forwards a valid ISO-639-1 language hint and isolates cache keys by language', async () => {
+  const matchSpy = vi.spyOn(caches.default, 'match').mockResolvedValue(undefined);
+  vi.spyOn(caches.default, 'put').mockResolvedValue(undefined);
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    const lang = (init?.body as FormData).get('language');
+    expect(lang).toBe('ar');
+    return Response.json({
+      language: 'arabic',
+      words: [{ word: 'مرحبا', start: 0.4, end: 0.9 }, { word: 'بكم', start: 0.95, end: 1.4 }],
+      segments: [{ start: 0.3, end: 1.5, no_speech_prob: 0.15, avg_logprob: -1.1 }],
+    });
+  });
+  const response = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=AR', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav(),
+    }),
+    { GROQ_API_KEY: 'test' } as any,
+  );
+  expect(response.status).toBe(200);
+  const json = await response.json() as { language: string; words: Array<{ text: string }> };
+  expect(json.language).toBe('arabic');
+  expect(json.words.map(w => w.text)).toEqual(['مرحبا', 'بكم']);
+  expect((matchSpy.mock.calls[0][0] as Request).url).toContain('/v3/ar/');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it('ignores invalid language hints cleanly and rate limits before processing audio', async () => {
+  const matchSpy = vi.spyOn(caches.default, 'match').mockResolvedValue(undefined);
+  vi.spyOn(caches.default, 'put').mockResolvedValue(undefined);
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    expect((init?.body as FormData).get('language')).toBeNull();
+    return Response.json({ language: 'de', words: [{ word: 'Hallo', start: 1, end: 1.4 }], segments: [{ start: 0.8, end: 1.6, no_speech_prob: 0.1, avg_logprob: -0.3 }] });
+  });
+  const ok = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=invalid-lang', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav() }),
+    { GROQ_API_KEY: 'test' } as any,
+  );
+  expect(ok.status).toBe(200);
+  expect((matchSpy.mock.calls[0][0] as Request).url).toContain('/v3/auto/');
+  fetchSpy.mockClear();
   const response = await worker.fetch(new Request('https://test/v3/subtitles/audio-timing', { method: 'POST' }), { RECOMMENDATION_RATE_LIMITER: { limit: async () => ({ success: false }) } } as any);
-  expect(response.status).toBe(429); expect(fetchMock).not.toHaveBeenCalled();
+  expect(response.status).toBe(429); expect(fetchSpy).not.toHaveBeenCalled();
 });

@@ -95,6 +95,8 @@ internal fun MobileSettingsDialog(
                     androidx.compose.runtime.CompositionLocalProvider(LocalUpdateAvailable provides
                         (updateUi.available != null || updateUi.downloadedApk != null)) {
                     SettingsGroup("APP UPDATES") {
+                        val apkShareScope = rememberCoroutineScope()
+                        var sharingApk by remember { mutableStateOf(false) }
                         SettingsRow(Icons.Rounded.SystemUpdate, "App updates", updateUi.message.ifBlank { "Aliflix ${BuildConfig.VERSION_NAME}" }) {
                             if (updateUi.busy) CircularProgressIndicator(Modifier.size(22.dp), color = AliflixAccentSecondary, strokeWidth = 2.dp)
                             else TextButton(onClick = when {
@@ -104,6 +106,27 @@ internal fun MobileSettingsDialog(
                             }) { Text(when { updateUi.downloadedApk != null -> "Install"; updateUi.available != null -> "Download"; else -> "Check" }, color = AliflixAccentSecondary) }
                         }
                         updateUi.progress?.let { progress -> LinearProgressIndicator(progress = { progress.coerceIn(0, 100) / 100f }, modifier = Modifier.fillMaxWidth(), color = AliflixAccentPrimary) }
+                        SettingsDivider()
+                        val triggerShareApk = {
+                            if (!sharingApk) {
+                                sharingApk = true
+                                apkShareScope.launch {
+                                    com.aliflix.app.update.ApkShareHelper.shareInstalledApk(context).onFailure {
+                                        android.widget.Toast.makeText(context, "Unable to share APK", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                    sharingApk = false
+                                }
+                            }
+                        }
+                        SettingsRow(Icons.Rounded.Share, "Share APK", "v${BuildConfig.VERSION_NAME}", onClick = triggerShareApk) {
+                            if (sharingApk) {
+                                CircularProgressIndicator(Modifier.size(20.dp), color = AliflixAccentSecondary, strokeWidth = 2.dp)
+                            } else {
+                                TextButton(onClick = triggerShareApk, modifier = Modifier.testTag("settings-share-apk")) {
+                                    Text("Share", color = AliflixAccentSecondary)
+                                }
+                            }
+                        }
                     }
                     }
                     SettingsGroup("PLAYBACK") {

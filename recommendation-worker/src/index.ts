@@ -1,4 +1,4 @@
-import { hasGeminiCredentials } from './geminiKeys';
+import { configuredGeminiSlots, hasGeminiCredentials } from './geminiKeys';
 import { AskResearch, askRoute } from './askResearch';
 import { agentRoute } from './talkAgent';
 export { TalkAgent } from './talkAgent';
@@ -262,6 +262,8 @@ export default {
         service: 'aliflix-recommendations',
         cloudflareAiConfigured: Boolean(env.AI?.run),
         geminiConfigured: hasGeminiCredentials(env),
+        geminiModel: selectedAiModel(env),
+        geminiKeySlots: configuredGeminiSlots(env).length,
         groqConfigured: Boolean(env.GROQ_API_KEY),
         tmdbConfigured: credentials.length > 0,
         tmdbApiKeysConfigured: credentials.filter(credential => credential.kind === 'key').length,

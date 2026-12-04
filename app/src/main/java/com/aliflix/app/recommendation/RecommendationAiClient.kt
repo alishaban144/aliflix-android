@@ -61,7 +61,7 @@ class RecommendationAiClient(
         val generated = request.mode != "filters" || request.query.isNotBlank()
         val body = request.toJson()
         if (generated) {
-            val model = RecommendationAiModel.GEMINI_4_HYDROGEN.workerValue
+            val model = RecommendationAiModel.GEMINI_4_LIVE.workerValue
             body.put("aiModel", model).put("geminiModel", model)
         }
         if (research != null && generated) {
@@ -306,7 +306,7 @@ data class V3RecommendationFilters(
 data class V3RecommendationRequest(
     val requestId: String,
     val mode: String = "describe",
-    val aiModel: String = RecommendationAiModel.CLOUDFLARE_GPT_OSS_120B.workerValue,
+    val aiModel: String = RecommendationAiModel.GEMINI_4_LIVE.workerValue,
     val query: String,
     val mediaType: String,
     val anchor: V3RecommendationAnchor? = null,

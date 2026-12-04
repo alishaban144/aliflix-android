@@ -40,7 +40,14 @@ describe('Cloudflare Worker', () => {
         }
         await bothStarted;
         const text = JSON.stringify({recommendations: [{title, releaseYear: year, rating: 9}]});
-        return Response.json({candidates: [{content: {parts: [{text}]}}]});
+        const pair = new WebSocketPair();
+        pair[1].accept();
+        pair[1].addEventListener('message', event => {
+          const msg = JSON.parse(String(event.data));
+          if (msg.setup) pair[1].send(JSON.stringify({ setupComplete: {} }));
+          if (msg.clientContent) pair[1].send(JSON.stringify({ serverContent: { modelTurn: { parts: [{ text }] }, turnComplete: true } }));
+        });
+        return new Response(null, { status: 101, webSocket: pair[0] });
       }
       if (url.pathname === '/3/search/' + mediaType && url.searchParams.get('query') === title) {
         const date = year + '-01-01';
@@ -53,7 +60,7 @@ describe('Cloudflare Worker', () => {
       const response = await worker.fetch(new Request('https://worker.test/v3/recommendations', {
         method: 'POST',
         headers: {'content-type': 'application/json'},
-        body: JSON.stringify({requestId: crypto.randomUUID(), mode: 'describe', mediaType, query, pageSize: 1, aiModel: 'gemini-4-hydrogen'}),
+        body: JSON.stringify({requestId: crypto.randomUUID(), mode: 'describe', mediaType, query, pageSize: 1, aiModel: 'gemini-4-live'}),
       }), {
         ...env,
         RECOMMENDATION_SESSIONS: workerBindings.RECOMMENDATION_SESSIONS,
@@ -81,6 +88,8 @@ describe('Cloudflare Worker', () => {
       service: 'aliflix-recommendations',
       cloudflareAiConfigured: true,
       geminiConfigured: true,
+      geminiModel: 'gemini-4-live',
+      geminiKeySlots: 1,
       groqConfigured: true,
       tmdbConfigured: true,
       tmdbApiKeysConfigured: 1,

@@ -17,8 +17,9 @@
     "mode": "smart"
   },
   "vars": {
-    "AI_GENERATION_MODEL": "cloudflare-gpt-oss-120b",
-    "GEMINI_GENERATION_MODEL": "gemini-4-hydrogen",
+    "AI_GENERATION_MODEL": "gemini-4-live",
+    "GEMINI_GENERATION_MODEL": "gemini-4-live",
+    "GEMINI_SCENE_MODEL": "gemini-4-live",
     "GEMINI_EMBEDDING_MODEL": "gemini-embedding-2",
     "CURSOR_SIGNING_SECRET": "test-only-cursor-signing-key"
   },

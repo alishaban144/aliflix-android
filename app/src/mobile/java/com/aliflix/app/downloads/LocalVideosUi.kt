@@ -39,17 +39,21 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -94,6 +98,7 @@ import com.aliflix.app.ui.common.AliflixSurfaceDefaults
 import com.aliflix.app.ui.common.AliflixSurfaceLevel
 import com.aliflix.app.ui.theme.AliflixAccentPrimary
 import com.aliflix.app.ui.theme.AliflixAccentSecondary
+import com.aliflix.app.ui.theme.AliflixBorderSubtle
 import com.aliflix.app.ui.theme.AliflixContentPrimary
 import com.aliflix.app.ui.theme.AliflixContentSecondary
 import com.aliflix.app.ui.theme.AliflixContentTertiary
@@ -140,6 +145,7 @@ internal fun LocalVideosTab(
 
     val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
     var activeMenuEntry by remember { mutableStateOf<LocalVideoEntry?>(null) }
+    var propertiesEntry by remember { mutableStateOf<LocalVideoEntry?>(null) }
     var pendingSubtitleEntry by remember { mutableStateOf<LocalVideoEntry?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -219,6 +225,31 @@ internal fun LocalVideosTab(
         if (!launched) onStatusMessage("File unavailable")
     }
 
+    fun shareEntry(entry: LocalVideoEntry) {
+        scope.launch {
+            DownloadShareHelper.shareLocalVideo(activity, entry).onFailure {
+                onStatusMessage(it.message?.takeIf(String::isNotBlank) ?: "Unavailable")
+            }
+        }
+    }
+
+    propertiesEntry?.let { target ->
+        val freshTarget = entries.firstOrNull { it.id == target.id } ?: target
+        val attached = remember(allSubtitles, freshTarget) {
+            subtitleStore.subtitlesFor(freshTarget.subtitleTargetKeys())
+        }
+        var model by remember(freshTarget.id) {
+            mutableStateOf(MediaPropertiesInspector.initialLocalProperties(freshTarget, attached))
+        }
+        LaunchedEffect(freshTarget.id, attached) {
+            model = MediaPropertiesInspector.inspectLocalVideo(context, freshTarget, attached)
+        }
+        MediaPropertiesSheet(
+            model = model,
+            onDismiss = { propertiesEntry = null },
+        )
+    }
+
     activeMenuEntry?.let { target ->
         val freshTarget = entries.firstOrNull { it.id == target.id } ?: target
         val attached = remember(allSubtitles, freshTarget) {
@@ -234,6 +265,14 @@ internal fun LocalVideosTab(
             onStartOver = {
                 activeMenuEntry = null
                 launchEntry(freshTarget, startFromBeginning = true)
+            },
+            onShare = {
+                activeMenuEntry = null
+                shareEntry(freshTarget)
+            },
+            onProperties = {
+                activeMenuEntry = null
+                propertiesEntry = freshTarget
             },
             onAddSubtitle = {
                 activeMenuEntry = null
@@ -319,6 +358,8 @@ internal fun LocalVideosTab(
                                 entry = item.entry,
                                 hasSubtitles = hasSub,
                                 onPlay = { launchEntry(item.entry) },
+                                onShare = { shareEntry(item.entry) },
+                                onRemove = { videoStore.remove(context, item.entry.id) },
                                 onOpenMenu = { activeMenuEntry = item.entry },
                             )
                         }
@@ -332,6 +373,7 @@ internal fun LocalVideosTab(
                                     expandedGroups[item.group.groupKey] = !expanded
                                 },
                                 onPlayEpisode = { ep -> launchEntry(ep) },
+                                onShareEpisode = { ep -> shareEntry(ep) },
                                 onOpenEpisodeMenu = { ep -> activeMenuEntry = ep },
                             )
                         }
@@ -521,12 +563,17 @@ private fun LocalVideoCard(
     entry: LocalVideoEntry,
     hasSubtitles: Boolean,
     onPlay: () -> Unit,
+    onShare: () -> Unit,
+    onRemove: () -> Unit,
     onOpenMenu: () -> Unit,
 ) {
     val thumbModel: Any? = remember(entry.matchedMedia, entry.thumbnailPath) {
         entry.matchedMedia?.backdropUrl
             ?: entry.matchedMedia?.posterUrl
             ?: entry.thumbnailPath?.let(::File)?.takeIf(File::isFile)
+    }
+    val dateLabel = remember(entry.dateModifiedSeconds, entry.dateAddedSeconds, entry.addedAtMs) {
+        formatCompactFileDate(entry.bestDateMs)
     }
     val metaLine = remember(entry) {
         buildList {
@@ -546,87 +593,137 @@ private fun LocalVideoCard(
         shape = AliflixCorners.Panel,
         modifier = Modifier.fillMaxWidth().testTag("local-video-card-${entry.id}"),
     ) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            LocalThumbnailBox(
-                model = thumbModel,
-                badge = durationLabel,
-                progressFraction = progress?.progressFraction ?: 0f,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AliflixSpacing.Medium),
             ) {
-                Text(
-                    text = entry.displayTitle,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    color = AliflixContentPrimary,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+                LocalThumbnailBox(
+                    model = thumbModel,
+                    badge = durationLabel,
+                    progressFraction = progress?.progressFraction ?: 0f,
                 )
-                if (metaLine.isNotBlank()) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        text = metaLine,
-                        maxLines = 1,
+                        text = entry.displayTitle,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        color = AliflixContentSecondary,
-                        fontSize = 12.sp,
+                        color = AliflixContentPrimary,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                     )
-                }
-                val statusLabel = when {
-                    !entry.available -> "Unavailable"
-                    progress?.completed == true -> "Watched"
-                    progress?.resumeEligible == true && progress.remainingMinutes >= 1 -> "${progress.remainingMinutes}m left"
-                    progress?.resumeEligible == true -> "${(progress.progressFraction * 100).toInt().coerceIn(1, 99)}%"
-                    else -> ""
-                }
-                if (hasSubtitles || statusLabel.isNotBlank()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (hasSubtitles) {
-                            Text(
-                                text = "SUB",
-                                color = AliflixAccentSecondary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .clip(AliflixCorners.Small)
-                                    .background(AliflixAccentPrimary.copy(alpha = 0.20f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                        if (statusLabel.isNotBlank()) {
-                            Text(
-                                text = statusLabel,
-                                color = if (!entry.available) AliflixError else AliflixAccentSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    if (metaLine.isNotBlank()) {
+                        Text(
+                            text = metaLine,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = AliflixContentSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    val statusLabel = when {
+                        !entry.available -> "Unavailable"
+                        progress?.completed == true -> "Watched"
+                        progress?.resumeEligible == true && progress.remainingMinutes >= 1 -> "${progress.remainingMinutes}m left"
+                        progress?.resumeEligible == true -> "${(progress.progressFraction * 100).toInt().coerceIn(1, 99)}%"
+                        else -> ""
+                    }
+                    if (hasSubtitles || statusLabel.isNotBlank()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (hasSubtitles) {
+                                Text(
+                                    text = "SUB",
+                                    color = AliflixAccentSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(AliflixCorners.Small)
+                                        .background(AliflixAccentPrimary.copy(alpha = 0.20f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            if (statusLabel.isNotBlank()) {
+                                Text(
+                                    text = statusLabel,
+                                    color = if (!entry.available) AliflixError else AliflixAccentSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
+                AliflixIconButton(
+                    onClick = onOpenMenu,
+                    modifier = Modifier.size(36.dp).testTag("local-menu-${entry.id}"),
+                ) {
+                    Icon(Icons.Rounded.MoreVert, "Options", tint = AliflixContentSecondary, modifier = Modifier.size(20.dp))
+                }
             }
-            FilledIconButton(
-                modifier = Modifier.size(48.dp),
-                shape = AliflixCorners.Card,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = AliflixAccentPrimary,
-                    contentColor = Color.White,
-                ),
-                onClick = onPlay,
+            HorizontalDivider(color = AliflixBorderSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Rounded.PlayArrow, "Play", modifier = Modifier.size(28.dp))
-            }
-            AliflixIconButton(onClick = onOpenMenu) {
-                Icon(Icons.Rounded.MoreVert, "Options", tint = AliflixContentSecondary)
+                if (dateLabel.isNotBlank()) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = AliflixContentTertiary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = dateLabel,
+                        color = AliflixContentTertiary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (entry.available) {
+                        AliflixIconButton(
+                            onClick = onShare,
+                            modifier = Modifier.size(38.dp).testTag("local-share-${entry.id}"),
+                        ) {
+                            Icon(Icons.Rounded.Share, "Share", tint = AliflixContentSecondary, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    FilledIconButton(
+                        modifier = Modifier.size(40.dp),
+                        shape = AliflixCorners.Card,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = AliflixAccentPrimary,
+                            contentColor = Color.White,
+                        ),
+                        onClick = onPlay,
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, "Play", modifier = Modifier.size(24.dp))
+                    }
+                    AliflixIconButton(
+                        onClick = onRemove,
+                        modifier = Modifier.size(38.dp).testTag("local-delete-${entry.id}"),
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, "Remove", tint = AliflixContentSecondary, modifier = Modifier.size(19.dp))
+                    }
+                }
             }
         }
     }
@@ -639,6 +736,7 @@ private fun LocalSeriesCard(
     hasSubtitlesFor: (LocalVideoEntry) -> Boolean,
     onToggleExpanded: () -> Unit,
     onPlayEpisode: (LocalVideoEntry) -> Unit,
+    onShareEpisode: (LocalVideoEntry) -> Unit,
     onOpenEpisodeMenu: (LocalVideoEntry) -> Unit,
 ) {
     val thumbModel: Any? = remember(group) {
@@ -741,11 +839,13 @@ private fun LocalSeriesCard(
                 ) {
                     group.episodes.forEach { ep ->
                         val hasSub = hasSubtitlesFor(ep)
+                        val epDate = formatCompactFileDate(ep.bestDateMs)
                         val epMeta = buildList {
                             val dur = formatLocalDuration(ep.durationMs)
                             if (dur.isNotBlank()) add(dur)
                             if (ep.resolutionLabel.isNotBlank()) add(ep.resolutionLabel)
                             if (ep.sizeBytes > 0L) add(downloadSize(ep.sizeBytes))
+                            if (epDate.isNotBlank()) add(epDate)
                         }.joinToString(" · ")
                         AliflixSurface(
                             onClick = { onPlayEpisode(ep) },
@@ -797,7 +897,18 @@ private fun LocalSeriesCard(
                                                 .padding(horizontal = 5.dp, vertical = 2.dp),
                                         )
                                     }
-                                    AliflixIconButton(onClick = { onOpenEpisodeMenu(ep) }) {
+                                    if (ep.available) {
+                                        AliflixIconButton(
+                                            onClick = { onShareEpisode(ep) },
+                                            modifier = Modifier.size(34.dp).testTag("local-share-${ep.id}"),
+                                        ) {
+                                            Icon(Icons.Rounded.Share, "Share", tint = AliflixContentSecondary, modifier = Modifier.size(17.dp))
+                                        }
+                                    }
+                                    AliflixIconButton(
+                                        onClick = { onOpenEpisodeMenu(ep) },
+                                        modifier = Modifier.size(34.dp).testTag("local-menu-${ep.id}"),
+                                    ) {
                                         Icon(Icons.Rounded.MoreVert, "Options", tint = AliflixContentSecondary, modifier = Modifier.size(18.dp))
                                     }
                                 }
@@ -892,6 +1003,8 @@ private fun LocalVideoActionSheet(
     attachedSubtitles: List<UploadedSubtitleEntry>,
     onPlay: () -> Unit,
     onStartOver: () -> Unit,
+    onShare: () -> Unit,
+    onProperties: () -> Unit,
     onAddSubtitle: () -> Unit,
     onRemoveSubtitle: (UploadedSubtitleEntry) -> Unit,
     onRefreshInfo: () -> Unit,
@@ -1019,6 +1132,18 @@ private fun LocalVideoActionSheet(
                 }
             }
 
+            if (entry.available) {
+                SheetActionRow(
+                    icon = Icons.Rounded.Share,
+                    label = "Share",
+                    onClick = onShare,
+                )
+            }
+            SheetActionRow(
+                icon = Icons.Rounded.Info,
+                label = "Properties",
+                onClick = onProperties,
+            )
             SheetActionRow(
                 icon = Icons.Rounded.Refresh,
                 label = "Refresh info",
@@ -1035,7 +1160,7 @@ private fun LocalVideoActionSheet(
 }
 
 @Composable
-private fun SheetActionRow(
+internal fun SheetActionRow(
     icon: ImageVector,
     label: String,
     accent: Boolean = false,

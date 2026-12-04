@@ -15,22 +15,90 @@ internal data class VerifiedDialogueBoundary(val cue: Int, val captionTime: Doub
 internal object DialogueWordAlignment {
     private val token = Regex("[\\p{L}\\p{N}']+")
     private val markup = Regex("<[^>]*>")
-    private val fillers = setOf("um", "uh", "erm")
-    private val common = setOf("a", "an", "the", "and", "then", "i", "you", "your", "me", "my", "we", "it", "is", "am", "are", "was", "were", "to", "in", "on", "of", "that", "this", "do", "not", "can")
-    private fun tokens(text: String): List<String> = token.findAll(text.replace(markup, "").lowercase()).flatMap { match ->
+    private val arabicDiacritics = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
+    private val fillers = setOf("um", "uh", "erm", "äh", "ähm", "hm", "يعني", "آه", "اه", "امم")
+    private val common = setOf(
+        // English
+        "a", "an", "the", "and", "then", "i", "you", "your", "me", "my", "we", "it", "is", "am", "are", "was", "were",
+        "to", "in", "on", "of", "that", "this", "do", "not", "can",
+        // German
+        "der", "die", "das", "ein", "eine", "einen", "einem", "einer", "und", "oder", "aber", "ich", "du", "er", "sie",
+        "es", "wir", "ihr", "ist", "sind", "war", "bin", "hat", "zu", "im", "am", "auf", "mit", "von", "fuer", "fur",
+        "nicht", "auch", "noch", "nur", "wie", "was", "wer", "wo", "so", "da", "ja", "nein", "den", "dem", "des",
+        "sich", "als",
+        // Arabic (normalized)
+        "في", "من", "علي", "الى", "الي", "عن", "مع", "ان", "هذا", "هذه", "التي", "الذي", "كان", "كانت", "هو", "هي",
+        "هم", "انا", "انت", "نحن", "لا", "ما", "لم", "لن", "قد", "او", "ثم", "بل", "كل", "يا", "هل",
+    )
+
+    private fun normalizeMultilingualToken(raw: String): List<String> {
+        val stripped = raw
+            .replace(arabicDiacritics, "")
+            .replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+            .replace('ى', 'ي').replace('ة', 'ه')
+            .replace("ß", "ss")
+            .replace("'", "")
+        if (stripped.isEmpty()) return emptyList()
+        return when (stripped) {
+            "im" -> if (raw == "i'm") listOf("i", "am") else listOf("im")
+            "its" -> if (raw == "it's") listOf("it", "is") else listOf("its")
+            "dont" -> listOf("do", "not")
+            "cant" -> listOf("can", "not")
+            "were" -> if (raw == "we're") listOf("we", "are") else listOf("were")
+            "youre" -> listOf("you", "are")
+            "ill" -> if (raw == "i'll") listOf("i", "will") else listOf("ill")
+            "thats" -> listOf("that", "is")
+            "ifyou" -> listOf("if", "you")
+            "sent" -> listOf("send")
+            "ichs" -> listOf("ich", "es")
+            "gehts" -> listOf("geht", "es")
+            "gibts" -> listOf("gibt", "es")
+            "wars" -> listOf("war", "es")
+            "ists" -> listOf("ist", "es")
+            "habs" -> listOf("habe", "es")
+            "wirs" -> listOf("wir", "es")
+            else -> {
+                val folded = stripped
+                    .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+                val deAl = if (folded.startsWith("ال") && folded.length >= 5) folded.removePrefix("ال") else folded
+                val canonical = if (deAl.length > 5 && deAl.endsWith("s") && !deAl.endsWith("ss")) deAl.dropLast(1) else deAl
+                listOf(canonical)
+            }
+        }
+    }
+
+    private fun tokens(text: String): List<String> = token.findAll(
+        text.replace(markup, "").replace(arabicDiacritics, "").lowercase()
+    ).flatMap { match ->
         when (val word = match.value) {
             "i'm" -> listOf("i", "am"); "it's" -> listOf("it", "is"); "don't" -> listOf("do", "not")
             "can't" -> listOf("can", "not"); "we're" -> listOf("we", "are"); "you're" -> listOf("you", "are")
             "i'll" -> listOf("i", "will"); "that's" -> listOf("that", "is")
-            "ifyou" -> listOf("if", "you") // Common missing space in original SRT releases.
-            "sent" -> listOf("send") // ASR may transcribe this spoken inflection either way.
-            else -> listOf(word.replace("'", ""))
+            else -> normalizeMultilingualToken(word)
         }.asSequence()
-    }.filter { it !in fillers }.map { word ->
-        // ASR commonly emits a singular where a caption uses the plural. This
-        // normalization is lexical only; it supplies no timing information.
-        if (word.length > 5 && word.endsWith("s") && !word.endsWith("ss")) word.dropLast(1) else word
-    }.toList()
+    }.filter { it.isNotEmpty() && it !in fillers }.toList()
+
+    private fun umlautPlain(word: String): String =
+        word.replace("ae", "a").replace("oe", "o").replace("ue", "u")
+
+    private fun wordsMatch(a: String, b: String): Boolean {
+        if (a == b) return true
+        if (umlautPlain(a) == umlautPlain(b)) return true
+        // Bounded edit distance <= 1 for words of length >= 5 handles slight Arabic/German/English
+        // inflection or Whisper transcription differences without matching distinct short words.
+        if (a.length < 5 || b.length < 5 || kotlin.math.abs(a.length - b.length) > 1) return false
+        var i = 0; var j = 0; var edits = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) { i++; j++; continue }
+            if (++edits > 1) return false
+            when {
+                a.length > b.length -> i++
+                b.length > a.length -> j++
+                else -> { i++; j++ }
+            }
+        }
+        return edits + (a.length - i) + (b.length - j) <= 1
+    }
     private data class Word(val text: String, val start: Double, val end: Double, val endReliable: Boolean, val measuredEnd: Boolean, val startReliable: Boolean)
     private data class Anchor(val cue: Int, val time: Double, val end: Double, val offset: Double, val captionTime: Double, val weight: Int, val coverage: Double, val measuredEnding: Boolean, val corroborationOnly: Boolean = false, val clip: Int = 0)
     private fun Anchor.richPhrase() = weight >= 4 && (coverage >= .85 || coverage >= .75 && measuredEnding)
@@ -70,7 +138,7 @@ internal object DialogueWordAlignment {
             val distinctive = expected.filter { it.length >= 3 && it !in common }.distinct()
             if (expected.size !in 3..35 || distinctive.size < 2) return@forEachIndexed
             for (begin in words.indices) {
-                val prefix = expected.indexOf(words[begin].text)
+                val prefix = expected.indexOfFirst { wordsMatch(words[begin].text, it) }
                 if (prefix !in 0..2) continue
                 var at = begin; var matched = 0; var skipped = 0
                 val insertionBudget = maxOf(2, minOf(6, (expected.size + 4) / 5))
@@ -79,13 +147,13 @@ internal object DialogueWordAlignment {
                 for (reference in prefix until expected.size) {
                     val wanted = expected[reference]
                     if (at >= words.size || (at > begin && words[at].start - words[at - 1].end > 3.0)) break
-                    if (words[at].text != wanted && skipped < insertionBudget) {
+                    if (!wordsMatch(words[at].text, wanted) && skipped < insertionBudget) {
                         val next = (at + 1..minOf(words.lastIndex, at + insertionBudget - skipped)).firstOrNull { candidate ->
-                            words[candidate].text == wanted && (at until candidate).all { words[it + 1].start - words[it].end <= 3.0 }
+                            wordsMatch(words[candidate].text, wanted) && (at until candidate).all { words[it + 1].start - words[it].end <= 3.0 }
                         }
                         if (next != null) { skipped += next - at; at = next }
                     }
-                    if (words[at].text == wanted) {
+                    if (wordsMatch(words[at].text, wanted)) {
                         matched++; matchedIndices.add(reference); matchedTokens.add(wanted); at++
                     }
                 }

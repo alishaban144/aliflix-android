@@ -90,21 +90,25 @@ internal object OfflineSpeechAnalysis {
     internal class ScanAudioSink(delegate: AudioSink, private val capture: PlaybackSpeechBuffer,
                                  @Volatile var untilSeconds: Double = Double.POSITIVE_INFINITY,
                                  private val captureEnabled: () -> Boolean = { true },
-                                 private val validatePcmContinuity:Boolean=false) : ForwardingAudioSink(delegate) {
+                                 private val validatePcmContinuity:Boolean=false,
+                                 @Volatile var minMediaSeconds: Double = 0.0) : ForwardingAudioSink(delegate) {
         private var format = Format.Builder().build()
         private var offset = 0L
         private var clock = AudioSink.CURRENT_POSITION_NOT_SET
         private var ended = false
         @Volatile var lastDecodedSeconds: Double = Double.NaN
             private set
-        fun resetDecodedHorizon(nextUntilSeconds: Double) {
+        fun resetDecodedHorizon(nextUntilSeconds: Double, nextMinSeconds: Double = 0.0) {
+            minMediaSeconds = nextMinSeconds.coerceAtLeast(0.0)
             untilSeconds = nextUntilSeconds
             lastDecodedSeconds = Double.NaN
             ended = false
         }
-        override fun supportsFormat(format: Format) = format.sampleMimeType == MimeTypes.AUDIO_RAW && super.supportsFormat(format)
-        override fun getFormatSupport(format: Format) = if (format.sampleMimeType == MimeTypes.AUDIO_RAW)
-            super.getFormatSupport(format) else AudioSink.SINK_FORMAT_UNSUPPORTED
+        override fun supportsFormat(format: Format) = format.sampleMimeType == MimeTypes.AUDIO_RAW &&
+            (androidx.media3.common.util.Util.isEncodingLinearPcm(format.pcmEncoding) && format.channelCount in 1..8 && format.sampleRate in 8_000..192_000 ||
+                super.supportsFormat(format))
+        override fun getFormatSupport(format: Format) = if (supportsFormat(format))
+            AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY else AudioSink.SINK_FORMAT_UNSUPPORTED
         override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport = AudioOffloadSupport.DEFAULT_UNSUPPORTED
         override fun configure(config: AudioSink.AudioSinkConfig) {
             val next=config.format
@@ -121,7 +125,15 @@ internal object OfflineSpeechAnalysis {
             // Backpressure at the bounded scan horizon; never decode a whole film
             // while the main thread is waiting to collect this short clip.
             val mediaSec = (presentationTimeUs - offset) / 1_000_000.0
-            if (mediaSec >= untilSeconds) return false
+            if (mediaSec < minMediaSeconds) {
+                clock = presentationTimeUs
+                buffer.position(buffer.limit())
+                return true
+            }
+            if (mediaSec >= untilSeconds) {
+                lastDecodedSeconds = mediaSec
+                return false
+            }
             capture.awaitNeuralCapacity()
             capture.pcm(buffer, format, presentationTimeUs, offset)
             lastDecodedSeconds = mediaSec

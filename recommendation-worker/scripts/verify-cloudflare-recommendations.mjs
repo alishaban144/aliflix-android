@@ -26,8 +26,8 @@ async function waitForCloudflareDeployment() {
         signal: AbortSignal.timeout(15000),
       });
       const payload = await response.json().catch(() => ({}));
-      if (response.ok && payload.cloudflareAiConfigured === true) {
-        console.log(`Cloudflare deployment ready after ${attempt} health check(s)`);
+      if (response.ok && payload.geminiConfigured === true && payload.geminiModel === 'gemini-4-live') {
+        console.log(`Gemini 4 Live deployment ready after ${attempt} health check(s) (${payload.geminiKeySlots ?? '?'} key slots)`);
         return;
       }
     } catch {}
@@ -49,7 +49,7 @@ async function recommend(mediaType, requestId, cursor) {
     body: JSON.stringify({
       requestId,
       mode: 'describe',
-      aiModel: 'cloudflare-gpt-oss-120b',
+      aiModel: 'gemini-4-live',
       query: prompt,
       mediaType,
       filters: {},

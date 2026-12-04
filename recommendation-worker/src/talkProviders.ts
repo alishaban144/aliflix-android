@@ -4,7 +4,7 @@ import type { RecommendationEnv } from './types';
 import type { TalkContext } from './talkEvidence';
 import { groundedLiveInstructions } from './talkGrounding';
 import { agentTools } from './agentTools';
-export const TALK_MODEL = 'gemini-3.8-live';
+export const TALK_MODEL = 'gemini-4-live';
 export const TALK_VOICE = 'Aoede';
 export const LIVE_TOOLS = [{ functionDeclarations: [{
   name:'title_facts',behavior:'NON_BLOCKING',
@@ -122,14 +122,19 @@ export function liveSetup(context: TalkContext) {
   if((context.companionVersion||0)>=12&&upgraded.parameters.properties.bridge)upgraded.parameters.properties={bridge:upgraded.parameters.properties.bridge,...upgraded.parameters.properties};
   return upgraded;
  });
+ const useTextOnly = context.textMode && (context.companionVersion || 0) >= 20;
+ const thinkingConfig = useTextOnly || context.activePlayer?.id ? { thinkingConfig: { thinkingLevel: 'low' } } : {};
  return { model: 'models/'+TALK_MODEL,
-  generationConfig: { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
-    speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
+  generationConfig: useTextOnly
+    ? { responseModalities: ['TEXT'], maxOutputTokens: 4096, ...thinkingConfig }
+    : { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
+        ...thinkingConfig,
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
   // Legacy installed clients cannot answer the new local topic/history tools.
   tools: [{functionDeclarations:[...tools,...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{
-   name:'scene_attention',...((context.companionVersion||0)<19?{behavior:'NON_BLOCKING'}:{}),
-   description:'Direct the orb beside actual visible referents in the labeled paused frame. Plan whenever your answer discusses a visible person or object, including motive and dialogue questions such as why he is asking her. For that question, if both people are visible and identifiable in the frame, give each a separate face box in the order each is discussed. Use the current frameId and only the current image for positions. Omit off-screen, ambiguous or unrelated referents. Call once immediately before the answer. Give a tight box and a short verbatim phrase you will say. Add short names, roles or pronouns as aliases only when unambiguous in this reply. Include a return to a person only if the answer actually returns to them. Do not speak about the tool or motion. '+((context.companionVersion||0)>=19?'On receiving the tool result, immediately deliver the full spoken answer to the current question, whether the visual plan was accepted or declined.':'Continue speaking without waiting for a result.'),
+   name:'scene_attention',behavior:'NON_BLOCKING',
+   description:'Direct the orb beside actual visible referents in the labeled paused frame. Plan whenever your answer discusses a visible person or object, including motive and dialogue questions such as why he is asking her. For that question, if both people are visible and identifiable in the frame, give each a separate face box in the order each is discussed. Use the current frameId and only the current image for positions. Omit off-screen, ambiguous or unrelated referents. Call once immediately before the answer. Give a tight box and a short verbatim phrase you will say. Add short names, roles or pronouns as aliases only when unambiguous in this reply. Include a return to a person only if the answer actually returns to them. Do not speak about the tool or motion. Continue smoothly without waiting for a result.',
    parameters:{type:'OBJECT',properties:{frameId:{type:'STRING'},targets:{type:'ARRAY',minItems:1,maxItems:8,items:{type:'OBJECT',properties:{
     mention:{type:'STRING',description:'Short verbatim spoken phrase, preferably unique in the answer.'},
     aliases:{type:'ARRAY',maxItems:3,items:{type:'STRING'},description:'Short alternate names for the same visible detail if wording varies while speaking. Omit generic words shared with another target.'},
@@ -141,7 +146,7 @@ export function liveSetup(context: TalkContext) {
   }]:[]),...((context.companionVersion||0)>=8?agentTools:[]),...((context.companionVersion||0)>=6&&!context.textMode?[{
    name:'present_recommendations',behavior:'NON_BLOCKING',description:'Commit the recommendation speech and poster cards TOGETHER. REQUIRED after recommendations returns its pool. Choose requestedCount returned movie:id/tv:id keys (all if fewer), in your preferred order. Give each a distinct 4-7 word spoiler-free reason in the established language, without naming other films. Read the returned approved speechText exactly, without introduction, additions, substitutions or a closing question. Do not call this for ordinary card display or follow-ups.',
    parameters:{type:'OBJECT',properties:{picks:{type:'ARRAY',minItems:1,maxItems:(context.companionVersion||0)>=11?8:3,items:{type:'OBJECT',properties:{key:{type:'STRING'},reason:{type:'STRING'}},required:['key','reason']}},...((context.companionVersion||0)>=9?{narration:{type:'STRING',description:'Compose the actual spoken answer for this request in natural connected sentences, naming ALL selected canonical titles and no unselected alternatives. Give concrete useful observations; vary structure and rhythm with the request. No list-reading template, generic introduction, match explanation or search filler. Max 1800 characters.'}}:{})},required:(context.companionVersion||0)>=9?['picks','narration']:['picks']}
-  }]:[])]}], inputAudioTranscription: context.textMode?{}:{languageCodes:[...new Set([context.responseLanguage||'en','en'])]}, outputAudioTranscription: {},
+  }]:[])]}], inputAudioTranscription: context.textMode?{}:{languageCodes:[...new Set([context.responseLanguage||'en','en'])]}, ...(useTextOnly ? {} : { outputAudioTranscription: {} }),
   realtimeInputConfig: { automaticActivityDetection: (context.companionVersion||0)>=9 ? {disabled:true} : { disabled: false, startOfSpeechSensitivity: (context.companionVersion||0)>=8?'START_SENSITIVITY_LOW':'START_SENSITIVITY_HIGH',
     endOfSpeechSensitivity: 'END_SENSITIVITY_LOW', prefixPaddingMs: (context.companionVersion||0)>=8?500:180, silenceDurationMs: (context.companionVersion||0)>=8?1500:650 },
     activityHandling: 'START_OF_ACTIVITY_INTERRUPTS', turnCoverage: 'TURN_INCLUDES_ONLY_ACTIVITY' },
@@ -179,6 +184,5 @@ export async function issueLiveToken(env: RecommendationEnv, context: TalkContex
  }
  const result='data' in grant?grant.data:await decode(grant.response);
  return {keySlot:'keySlot' in grant?grant.keySlot:undefined,token:result.name,model:TALK_MODEL,voice:context.voice||TALK_VOICE,expires,inputActivity:(context.companionVersion||0)>=9?'manual':'automatic',
-  ...((context.companionVersion||0)>=19&&context.activePlayer&&!context.textMode?{sceneAttentionContinuation:'blocking' as const}:{}),
   setup:{model:setup.model,generationConfig:setup.generationConfig,sessionResumption:{}}};
 }

@@ -93,6 +93,8 @@ internal data class LocalVideoEntry(
     val width: Int = 0,
     val height: Int = 0,
     val dateModifiedSeconds: Long = 0L,
+    val dateAddedSeconds: Long = 0L,
+    val bitrateBps: Long = 0L,
     val addedAtMs: Long = 0L,
     val source: LocalMediaSource = LocalMediaSource.MEDIA_STORE,
     val cleanTitle: String = displayName,
@@ -126,6 +128,14 @@ internal data class LocalVideoEntry(
             height >= 460 -> "480p"
             height > 0 -> "${height}p"
             else -> qualityTag
+        }
+
+    val bestDateMs: Long
+        get() = when {
+            dateModifiedSeconds > 0L -> dateModifiedSeconds * 1000L
+            dateAddedSeconds > 0L -> dateAddedSeconds * 1000L
+            addedAtMs > 0L -> addedAtMs
+            else -> 0L
         }
 
     val seriesGroupKey: String?
@@ -168,6 +178,8 @@ internal data class LocalVideoEntry(
         put("width", width)
         put("height", height)
         put("dateModifiedSeconds", dateModifiedSeconds)
+        put("dateAddedSeconds", dateAddedSeconds)
+        put("bitrateBps", bitrateBps)
         put("addedAtMs", addedAtMs)
         put("source", source.name)
         put("cleanTitle", cleanTitle)
@@ -205,6 +217,8 @@ internal data class LocalVideoEntry(
                 width = json.optInt("width", 0).coerceAtLeast(0),
                 height = json.optInt("height", 0).coerceAtLeast(0),
                 dateModifiedSeconds = json.optLong("dateModifiedSeconds", 0L).coerceAtLeast(0L),
+                dateAddedSeconds = json.optLong("dateAddedSeconds", 0L).coerceAtLeast(0L),
+                bitrateBps = json.optLong("bitrateBps", 0L).coerceAtLeast(0L),
                 addedAtMs = json.optLong("addedAtMs", 0L).coerceAtLeast(0L),
                 source = source,
                 cleanTitle = json.optString("cleanTitle").ifBlank { displayName },
@@ -381,6 +395,20 @@ internal fun formatLocalDuration(durationMs: Long): String {
     } else {
         "%d:%02d".format(Locale.ROOT, minutes, seconds)
     }
+}
+
+internal fun formatCompactFileDate(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return runCatching {
+        java.text.SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(java.util.Date(epochMs))
+    }.getOrDefault("")
+}
+
+internal fun formatFullFileTimestamp(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return runCatching {
+        java.text.SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(java.util.Date(epochMs))
+    }.getOrDefault("")
 }
 
 internal fun writeTextAtomically(target: File, text: String) {
