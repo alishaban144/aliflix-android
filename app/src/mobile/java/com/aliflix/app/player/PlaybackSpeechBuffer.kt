@@ -72,23 +72,60 @@ internal class PlaybackSpeechBuffer(
     @Volatile var unavailable = false
         private set
 
-    @Synchronized fun playedDialoguePcm(position: Double): PlayedDialoguePcm? {
-        val rows = playedPcm.filter { it.first >= position - 120 && it.first + .02 <= position }
-        if (rows.size < 400 || rows.last().first < position - 1 || rows.zipWithNext().any {
-            kotlin.math.abs(it.second.first - it.first.first - .02) > .003
-        }) return null
-        return PlayedDialoguePcm(rows.first().first, rows.map { it.second.copyOf() })
+    @Synchronized fun playedDialoguePcm(position: Double, minFrames: Int = 400): PlayedDialoguePcm? {
+        val maxIdleGap = if (minFrames < 400) 30.0 else 1.0
+        val rows = playedPcm.filter { it.first >= position - 120 && it.first + .02 <= position + 0.005 }
+        if (rows.size < minFrames || rows.last().first < position - maxIdleGap) return null
+        return extractResilientPcm(rows, minFrames, allowRepair = minFrames < 400)
     }
 
     /** Only for an independent silent decoder: explicitly bounded decoded media,
      * including future samples. The visible player's played-only API stays strict. */
-    @Synchronized fun decodedDialoguePcm(start: Double, end: Double): PlayedDialoguePcm? {
+    @Synchronized fun decodedDialoguePcm(start: Double, end: Double, minFrames: Int = 200): PlayedDialoguePcm? {
         if (!start.isFinite() || !end.isFinite() || end <= start || end - start > 120.0) return null
         val rows = playedPcm.filter { it.first >= start && it.first + .02 <= end + .001 }
-        if (rows.size < 200 || rows.zipWithNext().any {
-            abs(it.second.first - it.first.first - .02) > .003
-        }) return null
-        return PlayedDialoguePcm(rows.first().first, rows.map { it.second.copyOf() })
+        if (rows.size < minFrames) return null
+        return extractResilientPcm(rows, minFrames, allowRepair = true)
+    }
+
+    private fun extractResilientPcm(
+        rows: List<Pair<Double, ShortArray>>,
+        minFrames: Int,
+        allowRepair: Boolean,
+    ): PlayedDialoguePcm? {
+        if (rows.isEmpty()) return null
+        val maxStrictGap = 0.003
+        if (!allowRepair) {
+            if (rows.zipWithNext().any { abs(it.second.first - it.first.first - .02) > maxStrictGap }) return null
+            return PlayedDialoguePcm(rows.first().first, rows.map { it.second.copyOf() })
+        }
+        // Tolerate minor AAC/HLS codec PTS rounding jitter (<= 25 ms) and find the
+        // longest contiguous run so a single dropped/jittery frame never discards 20 s of audio.
+        val runs = mutableListOf<MutableList<Pair<Double, ShortArray>>>()
+        var current = mutableListOf(rows.first())
+        for (i in 1 until rows.size) {
+            val prev = rows[i - 1]
+            val next = rows[i]
+            val delta = next.first - prev.first
+            val missingFrames = kotlin.math.round((delta - 0.02) / 0.02).toInt()
+            when {
+                delta >= 0.005 && abs(delta - 0.02) <= 0.025 -> current.add(next)
+                delta > 0.025 && missingFrames in 1..2 && current.size < 950 -> {
+                    repeat(missingFrames) { idx ->
+                        current.add((prev.first + (idx + 1) * 0.02) to ShortArray(320))
+                    }
+                    current.add(next)
+                }
+                else -> {
+                    runs.add(current)
+                    current = mutableListOf(next)
+                }
+            }
+        }
+        runs.add(current)
+        val best = runs.maxByOrNull { it.size } ?: return null
+        if (best.size < minFrames) return null
+        return PlayedDialoguePcm(best.first().first, best.map { it.second.copyOf() })
     }
 
     @Synchronized fun reset() {
@@ -306,16 +343,16 @@ internal class PlaybackSpeechBuffer(
         val bytesPerFrame = format.channelCount * width
         val declaredStart = subtitleMediaSeconds(pts, offset, 0, format.sampleRate)
         val expectedStart = lastTime + 1.0 / format.sampleRate
-        // Codec PTS is quantised independently of sample counts. Keep sample
-        // continuity for sub-frame rounding; real gaps remain explicit boundaries.
-        val batchStart = if (lastTime.isFinite() && abs(declaredStart - expectedStart) <= .003) expectedStart else declaredStart
+        // Codec PTS is quantised independently of sample counts (e.g. 44.1 kHz AAC 23.22 ms
+        // frames / HLS segment rounding). Absorb <= 20 ms jitter cleanly while keeping real seeks separate.
+        val batchStart = if (lastTime.isFinite() && abs(declaredStart - expectedStart) <= .020) expectedStart else declaredStart
         var sourceFrame = 0
         val channelSamples = DoubleArray(format.channelCount)
         try {
             while (input.remaining() >= bytesPerFrame) {
                 val time = batchStart + sourceFrame++ / format.sampleRate.toDouble()
                 if (time <= lastTime) { duplicateFrames++; input.position(input.position() + bytesPerFrame); continue }
-                if (lastTime.isFinite() && abs(time - lastTime - 1.0 / format.sampleRate) > .005) {
+                if (lastTime.isFinite() && abs(time - lastTime - 1.0 / format.sampleRate) > .050) {
                     // A seek/discontinuity is a boundary, never fabricated silent audio.
                     playedPcm.clear(); clearPartialFrame(); closeDetector(); spectralFallback?.reset(); boundaryCount++
                 }
@@ -337,15 +374,22 @@ internal class PlaybackSpeechBuffer(
                 // Groq recovery must also work on phones without its local model.
                 run {
                     dialogueSum += x; dialogueAveraged++; dialoguePhase += 16000
-                    if (dialoguePhase >= format.sampleRate) {
-                        val sample = (dialogueSum / dialogueAveraged * 32767).toInt().coerceIn(-32768, 32767).toShort()
+                    while (dialoguePhase >= format.sampleRate) {
+                        dialoguePhase -= format.sampleRate
+                        val sample = (dialogueSum / dialogueAveraged.coerceAtLeast(1) * 32767).toInt().coerceIn(-32768, 32767).toShort()
                         if (dialogueCount == 0) dialogueStart = time - (dialogueAveraged - 1.0) / format.sampleRate
-                        while (dialoguePhase >= format.sampleRate) {
-                            dialoguePhase -= format.sampleRate
-                            if (dialogueCount < dialogueFrame.size) dialogueFrame[dialogueCount++] = sample
+                        dialogueFrame[dialogueCount++] = sample
+                        if (dialogueCount == dialogueFrame.size) {
+                            playedPcm.addLast(dialogueStart to dialogueFrame.copyOf())
+                            // A user can tap during music immediately after a
+                            // conversation. Retain bounded, already played context
+                            // for recovery; a seek still clears this ring.
+                            while (playedPcm.size > 6050) playedPcm.removeFirst()
+                            dialogueFrameObserver?.invoke(dialogueStart, dialogueFrame, generation, boundaryCount, bits[head] == 1.toByte())
+                            dialogueCount = 0
                         }
-                        dialogueSum = 0.0; dialogueAveraged = 0
                     }
+                    dialogueSum = 0.0; dialogueAveraged = 0
                 }
                 sum += x; averaged++; phase += 8000
                 if (phase >= format.sampleRate) {
@@ -364,15 +408,6 @@ internal class PlaybackSpeechBuffer(
                             }
                         } catch (error: Exception) { detectorFailure(error.javaClass.simpleName) }
                         catch (error: LinkageError) { detectorFailure(error.javaClass.simpleName) }
-                        if (dialogueCount == dialogueFrame.size) {
-                            playedPcm.addLast(dialogueStart to dialogueFrame.copyOf())
-                            // A user can tap during music immediately after a
-                            // conversation. Retain bounded, already played context
-                            // for recovery; a seek still clears this ring.
-                            while (playedPcm.size > 6050) playedPcm.removeFirst()
-                            dialogueFrameObserver?.invoke(dialogueStart, dialogueFrame, generation, boundaryCount, bits[head] == 1.toByte())
-                        }
-                        dialogueCount = 0; dialoguePhase = 0; dialogueSum = 0.0; dialogueAveraged = 0
                         // Unknown bins stay -1, never fabricated silence. Round the
                         // frame start once; codec PTS quantisation must not drift.
                         // Quantise once per decoder continuity, then count frames.

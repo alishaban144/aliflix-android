@@ -238,10 +238,12 @@ internal interface DownloadUiDependencies {
     return remember(context) { OfflineDownloads.get(context) }
 }
 
+internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
+    entries.count { it.download.state != Download.STATE_REMOVING }
+
 @Composable internal fun downloadCount(): Int {
     val entries by rememberDownloads().entries.collectAsState()
-    val localEntries by rememberLocalVideos().entries.collectAsState()
-    return entries.count { it.download.state != Download.STATE_REMOVING } + localEntries.size
+    return aliflixDownloadCount(entries)
 }
 
 @Composable internal fun DownloadPicker(media: Media, initialEpisode: Episode?,

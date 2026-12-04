@@ -27,7 +27,7 @@ internal object SubtitleSpeechTimeline {
             "translated\\s+by|resync\\s+by|encoded\\s+by|untertitel\\s+von|übersetzt\\s+von|uebersetzt\\s+von|" +
             "synchronisiert\\s+von|korrektur\\s*:|opensubtitles\\.|subdl\\.|subcentral\\.|tv4user\\.|" +
             "addic7ed\\.|subscene\\.|yify\\s*subtitles|podnapisi\\.|www\\.[a-z0-9-]+\\.[a-z]{2,}|" +
-            "https?://|ترجمة\\s*:|مزامنة\\s*:|تعديل\\s*:)"
+            "https?://|ترجمة\\s*:|مزامنة\\s*:|تعديل\\s*:|تمنياتي\\s+بمشاهدة|مبنية\\s+على\\s+رواية|ترجمة\\s+وتعديل|إعداد\\s*:)"
     )
     private val multilingualSfxOnlyRegex = Regex(
         "(?i)(?:" +

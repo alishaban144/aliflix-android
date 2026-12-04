@@ -968,7 +968,8 @@ class NativePlaybackService : MediaSessionService() {
                 service.speechCapture.dialogueFrameObserver = recognition::offer
             }
         }
-        internal fun playedDialoguePcm(position: Double): PlayedDialoguePcm? = activeService?.speechCapture?.playedDialoguePcm(position)
+        internal fun playedDialoguePcm(position: Double, minFrames: Int = 400): PlayedDialoguePcm? =
+            activeService?.speechCapture?.playedDialoguePcm(position, minFrames)
         /** Short scene clips are bounded by the actual playhead, independently of the longer sync window. */
         internal fun sceneDialoguePcm(position: Double): PlayedDialoguePcm? = activeService?.speechCapture
             ?.decodedDialoguePcm((position - 12).coerceAtLeast(0.0), position)

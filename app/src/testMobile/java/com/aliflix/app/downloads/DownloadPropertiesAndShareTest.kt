@@ -158,5 +158,11 @@ class DownloadPropertiesAndShareTest {
         val download = Download(dlReq, Download.STATE_COMPLETED, 1_764_760_000_000L, 1_764_765_000_000L, 50_000_000L, Download.STOP_REASON_NONE, Download.FAILURE_REASON_NONE)
         val saved = SavedDownload(download, req, "1080p", 50_000_000L)
         assertEquals("Breaking Bad Test - S02E10.mp4", DownloadShareHelper.sanitizedOfflineFileName(saved))
+
+        val removing = SavedDownload(
+            Download(dlReq, Download.STATE_REMOVING, 0L, 0L, 0L, Download.STOP_REASON_NONE, Download.FAILURE_REASON_NONE),
+            req, "1080p", 0L,
+        )
+        assertEquals(2, aliflixDownloadCount(listOf(saved, saved, removing)))
     }
 }

@@ -68,7 +68,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.filled.AspectRatio
@@ -100,6 +102,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -133,8 +136,11 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -145,8 +151,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import coil.compose.AsyncImage
 import com.aliflix.app.model.Episode
+import com.aliflix.app.model.Media
+import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.PlaybackProvider
 import com.aliflix.app.model.PlaybackSelection
+import com.aliflix.app.ui.common.AliflixCorners
+import com.aliflix.app.ui.common.AliflixSurfaceDefaults
 import com.aliflix.app.ui.theme.AliflixAccentPrimary
 import com.aliflix.app.ui.theme.AliflixAccentPrimaryContainer
 import com.aliflix.app.ui.theme.AliflixAccentSecondary
@@ -193,6 +203,13 @@ internal data class NativePlayerUi(
     val audioSyncMessage: String? = null,
     val uploadedSubtitles: List<SubtitleTrack> = emptyList(),
     val isLocalMedia: Boolean = false,
+    val localSubtitleSearchOpen: Boolean = false,
+    val localSubtitleQuery: String = "",
+    val localSubtitleSearching: Boolean = false,
+    val localSubtitleMatches: List<Media> = emptyList(),
+    val localSubtitleSelectedMedia: Media? = null,
+    val localSubtitleSeason: Int = 1,
+    val localSubtitleEpisode: Int = 1,
     val message: String? = null,
     val segments: List<IntroSegment> = emptyList(),
     val playbackSelection: PlaybackSelection? = null,
@@ -255,6 +272,11 @@ internal fun NativePlayerScreen(
     onRotate: () -> Unit = {},
     onSubtitleSearch: () -> Unit = {},
     onOpenSubtitleCatalogue: () -> Unit = {},
+    onLocalSubtitleSearchToggle: () -> Unit = {},
+    onLocalSubtitleQueryChange: (String) -> Unit = {},
+    onLocalSubtitleSearchSubmit: () -> Unit = {},
+    onSelectLocalSubtitleMedia: (Media) -> Unit = {},
+    onLocalSubtitleEpisodeChange: (Int, Int) -> Unit = { _, _ -> },
     onSubtitle: (SubtitleTrack) -> Unit = {},
     onUploadSubtitle: (() -> Unit)? = null,
     onRemoveUploadedSubtitle: ((SubtitleTrack) -> Unit)? = null,
@@ -1153,23 +1175,6 @@ internal fun NativePlayerScreen(
                                     }
                                 }
                             }
-                            if (syncing) {
-                                val progress = state.audioSyncProgress
-                                if (progress != null) {
-                                    LinearProgressIndicator(
-                                        progress = { progress.coerceIn(0f, 1f) },
-                                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                                        color = AliflixAccentSecondary,
-                                        trackColor = Color.White.copy(alpha = .10f),
-                                    )
-                                } else {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                                        color = AliflixAccentSecondary,
-                                        trackColor = Color.White.copy(alpha = .10f),
-                                    )
-                                }
-                            }
                         }
                         AliflixSubtitleOffsetCard(
                             tenths = settings.subtitleDelayTenths,
@@ -1253,7 +1258,6 @@ internal fun NativePlayerScreen(
                             }
                         }
 
-                        val canSearchOnline = !state.isLocalMedia || (state.playbackSelection?.media?.id ?: 0) > 0
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("More Subtitles", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                             onUploadSubtitle?.let { upload ->
@@ -1263,8 +1267,100 @@ internal fun NativePlayerScreen(
                                     Text("Upload", color = AliflixAccentSecondary)
                                 }
                             }
-                            if (canSearchOnline) {
-                                TextButton(onClick = onSubtitleSearch) { Text("Search", color = AliflixAccentSecondary) }
+                            if (state.isLocalMedia) {
+                                TextButton(onClick = onLocalSubtitleSearchToggle) {
+                                    Icon(Icons.Rounded.Search, null, modifier = Modifier.size(16.dp), tint = AliflixAccentSecondary)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = state.localSubtitleSelectedMedia?.title?.takeIf(String::isNotBlank) ?: "Title",
+                                        color = AliflixAccentSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 110.dp),
+                                    )
+                                }
+                            }
+                            TextButton(onClick = onSubtitleSearch) { Text("Search", color = AliflixAccentSecondary) }
+                        }
+                        if (state.isLocalMedia && state.localSubtitleSearchOpen) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color.White.copy(alpha = 0.04f))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = state.localSubtitleQuery,
+                                    onValueChange = onLocalSubtitleQueryChange,
+                                    placeholder = { Text("Title") },
+                                    singleLine = true,
+                                    shape = AliflixCorners.Small,
+                                    colors = AliflixSurfaceDefaults.textFieldColors(),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { onLocalSubtitleSearchSubmit() }),
+                                    trailingIcon = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (state.localSubtitleQuery.isNotEmpty()) {
+                                                IconButton(onClick = { onLocalSubtitleQueryChange("") }, modifier = Modifier.size(36.dp)) {
+                                                    Icon(Icons.Rounded.Close, "Clear", tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                            IconButton(onClick = onLocalSubtitleSearchSubmit, modifier = Modifier.size(36.dp)) {
+                                                Icon(Icons.Rounded.Search, "Search", tint = AliflixAccentSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (state.localSubtitleSearching) {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth(), color = AliflixAccentPrimary)
+                                }
+                                if (state.localSubtitleMatches.isNotEmpty()) {
+                                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        state.localSubtitleMatches.forEach { match ->
+                                            val label = buildString {
+                                                append(match.title)
+                                                if (match.year.isNotBlank()) {
+                                                    append(" · ")
+                                                    append(match.year)
+                                                }
+                                            }
+                                            FilterChip(
+                                                selected = state.localSubtitleSelectedMedia?.id == match.id &&
+                                                    state.localSubtitleSelectedMedia.type == match.type,
+                                                onClick = { onSelectLocalSubtitleMedia(match) },
+                                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                                border = null,
+                                                colors = AliflixSurfaceDefaults.filterChipColors(),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (state.localSubtitleSelectedMedia?.type == MediaType.TV) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        LocalEpisodeStepperChip(
+                                            prefix = "S",
+                                            value = state.localSubtitleSeason,
+                                            onStep = { delta ->
+                                                val nextSeason = (state.localSubtitleSeason + delta).coerceAtLeast(1)
+                                                onLocalSubtitleEpisodeChange(nextSeason, state.localSubtitleEpisode)
+                                            },
+                                        )
+                                        LocalEpisodeStepperChip(
+                                            prefix = "E",
+                                            value = state.localSubtitleEpisode,
+                                            onStep = { delta ->
+                                                val nextEpisode = (state.localSubtitleEpisode + delta).coerceAtLeast(1)
+                                                onLocalSubtitleEpisodeChange(state.localSubtitleSeason, nextEpisode)
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                         val loadingTracks = state.subtitleLoading || state.subtitleCatalogueLoading
@@ -1394,4 +1490,34 @@ internal fun playerTime(ms: Long): String {
     val seconds = ms.coerceAtLeast(0) / 1000
     return if (seconds >= 3600) "%d:%02d:%02d".format(Locale.ROOT, seconds / 3600, seconds / 60 % 60, seconds % 60)
     else "%d:%02d".format(Locale.ROOT, seconds / 60, seconds % 60)
+}
+
+@Composable
+private fun LocalEpisodeStepperChip(
+    prefix: String,
+    value: Int,
+    onStep: (Int) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .padding(horizontal = 4.dp),
+    ) {
+        IconButton(onClick = { onStep(-1) }, enabled = value > 1, modifier = Modifier.size(36.dp)) {
+            Text("−", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(
+            text = "$prefix$value",
+            color = AliflixAccentSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        IconButton(onClick = { onStep(1) }, modifier = Modifier.size(36.dp)) {
+            Text("+", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
 }

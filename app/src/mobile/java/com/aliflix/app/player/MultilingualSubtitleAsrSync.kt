@@ -3,11 +3,17 @@ package com.aliflix.app.player
 import android.content.Context
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -15,6 +21,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -30,6 +37,7 @@ import kotlin.math.abs
  *    different language than the spoken audio (e.g. Arabic subtitles on English/German audio).
  */
 internal object MultilingualSubtitleAsrSync {
+    private val onDeviceMutex = Mutex()
     private val ISO_639_2_TO_1 = mapOf(
         "ara" to "ar",
         "eng" to "en",
@@ -56,30 +64,114 @@ internal object MultilingualSubtitleAsrSync {
             ?: normalizeIso1(originalLanguage)
     }
 
+    internal data class ClipTranscript(
+        val clip: PlayedDialoguePcm,
+        val detectedLanguage: String?,
+        val words: List<HeardWord>,
+    )
+
+    internal fun explicitAudioIso1(audioLanguage: String): String? {
+        val base = audioLanguage.trim().lowercase().substringBefore('-').substringBefore('_')
+        if (base.isEmpty() || base in setOf("und", "unknown", "mul")) return null
+        val mapped = ISO_639_2_TO_1[base] ?: base
+        return mapped.takeIf { it.length == 2 && it.all { ch -> ch in 'a'..'z' } }
+    }
+
     internal fun buildCandidateClips(
         livePcm: PlayedDialoguePcm?,
         probedPcmClips: List<PlayedDialoguePcm>,
         speechWindows: List<SpeechWindow>,
     ): List<PlayedDialoguePcm> {
+        fun normalizeClip(clip: PlayedDialoguePcm): PlayedDialoguePcm? {
+            if (clip.frames.size < 200) return null
+            if (clip.frames.size <= 1_000) return clip
+            val trimmed = clip.frames.takeLast(1_000)
+            val start = clip.start + (clip.frames.size - trimmed.size) * 0.02
+            return PlayedDialoguePcm(start, trimmed)
+        }
+
         val candidates = mutableListOf<PlayedDialoguePcm>()
         livePcm?.let { pcm ->
             val sliced = dialogueRecoverySamples(pcm, speechWindows)
             if (sliced.isNotEmpty()) {
-                candidates.addAll(sliced)
-            } else if (pcm.frames.size >= 200) {
-                val tailFrames = pcm.frames.takeLast(minOf(1_000, pcm.frames.size))
-                val tailStart = pcm.start + (pcm.frames.size - tailFrames.size) * 0.02
-                candidates.add(PlayedDialoguePcm(tailStart, tailFrames))
+                sliced.mapNotNull(::normalizeClip).forEach { clip ->
+                    if (candidates.none { abs(it.start - clip.start) < 6.0 }) {
+                        candidates.add(clip)
+                    }
+                }
+            }
+            if (candidates.isEmpty() && pcm.frames.size >= 200) {
+                normalizeClip(pcm)?.let { candidates.add(it) }
             }
         }
-        for (clip in probedPcmClips) {
-            if (clip.frames.size in 200..1_000 &&
-                candidates.none { abs(it.start - clip.start) < 6.0 }
-            ) {
+        val normalizedProbe = probedPcmClips.mapNotNull(::normalizeClip).sortedBy { it.start }
+        // Spread selection across early, middle, and late anchors so multi-clip ASR detects 25fps drift too.
+        val spreadOrder = if (normalizedProbe.size <= 4) {
+            normalizedProbe
+        } else {
+            val picked = linkedSetOf(
+                normalizedProbe.first(),
+                normalizedProbe[normalizedProbe.size / 3],
+                normalizedProbe[(normalizedProbe.size * 2) / 3],
+                normalizedProbe.last(),
+            )
+            (picked + normalizedProbe).toList()
+        }
+        for (clip in spreadOrder) {
+            if (candidates.none { abs(it.start - clip.start) < 6.0 }) {
                 candidates.add(clip)
             }
         }
         return candidates.take(6)
+    }
+
+    internal suspend fun transcribeParallelClips(
+        context: Context,
+        clips: List<PlayedDialoguePcm>,
+        explicitAudioLanguage: String?,
+        fallbackRecognitionLanguage: String?,
+        baseUrl: String,
+        cancelled: () -> Unit,
+    ): List<ClipTranscript> {
+        if (clips.isEmpty()) return emptyList()
+        val hint = explicitAudioIso1(explicitAudioLanguage.orEmpty())
+        val gate = Semaphore(3)
+        val onDeviceUnavailable = AtomicBoolean(false)
+        val targets = clips.take(5)
+        return coroutineScope {
+            targets.map { clip ->
+                async {
+                    gate.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        cancelled()
+                        val json = withTimeoutOrNull(9_500L) {
+                            transcribeAudioTimingWav(
+                                wavBytes = dialogueWav(clip, normalizeQuietAudio = true),
+                                languageHint = hint,
+                                baseUrl = baseUrl,
+                            )
+                        }
+                        val detected = FuzzyTranscriptAligner.whisperLanguageToIso(json?.optString("language")) ?: hint
+                        val workerWords = json?.let { parseGroqDialogue(it, clip) }.orEmpty()
+                        // Only invoke on-device fallback when Worker ASR failed/timed out (json == null),
+                        // serialized so Android's single SpeechRecognizer never throws ERROR_RECOGNIZER_BUSY (8).
+                        val words = when {
+                            workerWords.isNotEmpty() -> workerWords
+                            json == null && !onDeviceUnavailable.get() -> onDeviceMutex.withLock {
+                                if (onDeviceUnavailable.get()) {
+                                    emptyList()
+                                } else {
+                                    onDeviceFallbackWords(context, fallbackRecognitionLanguage ?: detected, clip)
+                                        .also { if (it.isEmpty()) onDeviceUnavailable.set(true) }
+                                }
+                            }
+                            else -> emptyList()
+                        }
+                        ClipTranscript(clip = clip, detectedLanguage = detected, words = words)
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     internal suspend fun transcribeAudioTimingWav(

@@ -8,6 +8,7 @@ import com.aliflix.app.data.AndroidCatalogCacheStore
 import com.aliflix.app.data.CatalogClient
 import com.aliflix.app.data.hasInternetConnection
 import com.aliflix.app.model.Media
+import com.aliflix.app.toMedia
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -208,8 +209,18 @@ internal data class LocalVideoEnrichmentResult(
 )
 
 private class DefaultCatalogSearchGateway(context: Context) : LocalCatalogSearchGateway {
+    private val aiClient by lazy {
+        com.aliflix.app.recommendation.RecommendationAiClient(
+            com.aliflix.app.BuildConfig.RECOMMENDATION_AI_BASE_URL,
+        )
+    }
     private val client by lazy { CatalogClient(AndroidCatalogCacheStore(context)) }
-    override suspend fun search(query: String): List<Media> = client.search(query)
+    override suspend fun search(query: String): List<Media> {
+        val worker = runCatching {
+            aiClient.searchTitles(query).map { it.toMedia() }
+        }.getOrDefault(emptyList())
+        return worker.ifEmpty { client.search(query) }
+    }
 }
 
 private class AndroidVideoProbeGateway(private val context: Context) : LocalVideoProbeGateway {

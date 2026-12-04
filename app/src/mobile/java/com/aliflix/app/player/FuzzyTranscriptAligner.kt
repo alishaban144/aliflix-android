@@ -1,0 +1,674 @@
+package com.aliflix.app.player
+
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Root-up multilingual transcript + cross-lingual reference sync engine:
+ * - Engine W1 (`alignWordsToCues`): IDF-weighted unbounded Hough offset voting +
+ *   ordered DP sequence alignment across flattened dialogue words, tolerating split/merged
+ *   cues, Whisper proper-noun typos, Arabic harakat/clitics, and German umlauts/compounds.
+ * - Engine W2 (`alignSubtitleToReference`): Noise-free cadence + gap alignment from any
+ *   target subtitle (e.g. Arabic/German/English 25fps PAL) onto a Whisper-verified spoken
+ *   reference subtitle, then composing target -> reference -> audio.
+ * - Engine W3 (`whisperSpeechWindows`): Pure speech-only SpeechWindows rasterized from
+ *   Whisper word timestamps, stripping background score/choir from acoustic sync.
+ */
+internal object FuzzyTranscriptAligner {
+    private val tokenRegex = Regex("[\\p{L}\\p{N}']+")
+    private val arabicDiacritics = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
+    private val bidiRegex = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+    private val fillers = setOf("um", "uh", "erm", "äh", "ähm", "hm", "يعني", "آه", "اه", "امم")
+    private val commonStopwords = setOf(
+        "the", "and", "that", "have", "for", "not", "with", "you", "this", "but", "his", "from", "they",
+        "say", "her", "she", "will", "one", "all", "would", "there", "their", "what", "out", "about", "who",
+        "get", "which", "when", "make", "can", "like", "time", "just", "him", "know", "take", "into", "year",
+        "your", "good", "some", "could", "them", "see", "other", "than", "then", "now", "look", "only", "come",
+        "its", "over", "think", "also", "back", "after", "use", "two", "how", "our", "work", "first", "well",
+        "way", "even", "new", "want", "because", "any", "these", "give", "day", "most", "here", "doing", "wait",
+        "are", "was", "were", "been", "being", "has", "had", "did", "does", "don", "ain",
+        "der", "die", "das", "und", "ein", "eine", "einen", "einem", "einer", "nicht", "ich", "du", "wir", "ihr",
+        "sie", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben", "hab", "mit", "auf", "für", "fur",
+        "von", "zu", "zum", "zur", "aus", "bei", "nach", "über", "ueber", "noch", "auch", "aber", "oder", "wenn",
+        "wie", "was", "wer", "wo", "hier", "dort", "mal", "nur", "schon", "jetzt", "dann", "doch", "denn", "mein",
+        "dein", "sein", "euch", "uns", "mich", "dich", "sich", "machst", "eigentlich", "gestern",
+        "من", "في", "على", "إلى", "الى", "عن", "أن", "ان", "إن", "لا", "ما", "هذا", "هذه", "ذلك", "تلك", "هو",
+        "هي", "هم", "هن", "أنا", "انا", "أنت", "انت", "نحن", "كان", "كانت", "يكون", "تكون", "قد", "لقد", "هل",
+        "كيف", "أين", "اين", "لماذا", "ماذا", "متى", "كل", "بعض", "غير", "هنا", "هناك", "تفعل", "علينا", "اليوم",
+    )
+
+    private val whisperLangMap = mapOf(
+        "english" to "en", "en" to "en", "eng" to "en",
+        "arabic" to "ar", "ar" to "ar", "ara" to "ar",
+        "german" to "de", "de" to "de", "deu" to "de", "ger" to "de",
+        "french" to "fr", "fr" to "fr", "fra" to "fr", "fre" to "fr",
+        "spanish" to "es", "es" to "es", "spa" to "es",
+        "italian" to "it", "it" to "it", "ita" to "it",
+        "portuguese" to "pt", "pt" to "pt", "por" to "pt",
+        "japanese" to "ja", "ja" to "ja", "jpn" to "ja",
+        "korean" to "ko", "ko" to "ko", "kor" to "ko",
+        "russian" to "ru", "ru" to "ru", "rus" to "ru",
+        "turkish" to "tr", "tr" to "tr", "tur" to "tr",
+        "hindi" to "hi", "hi" to "hi", "hin" to "hi",
+        "chinese" to "zh", "zh" to "zh", "zho" to "zh", "chi" to "zh",
+    )
+
+    internal fun whisperLanguageToIso(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim().lowercase().substringBefore('-').substringBefore('_')
+        return whisperLangMap[cleaned]
+            ?: cleaned.takeIf { it.length == 2 && it.all { ch -> ch in 'a'..'z' } }
+    }
+
+    internal fun normalizeTokens(raw: String): List<String> {
+        val cleaned = raw
+            .replace(bidiRegex, "")
+            .replace(arabicDiacritics, "")
+            .lowercase()
+        if (cleaned.isBlank()) return emptyList()
+        return tokenRegex.findAll(cleaned).flatMap { match ->
+            expandAndNormalizeToken(match.value).asSequence()
+        }.filter { it.isNotEmpty() && it !in fillers }.toList()
+    }
+
+    private fun expandAndNormalizeToken(word: String): List<String> = when (word) {
+        "i'm" -> listOf("i", "am")
+        "it's" -> listOf("it", "is")
+        "he's" -> listOf("he", "is")
+        "she's" -> listOf("she", "is")
+        "that's" -> listOf("that", "is")
+        "what's" -> listOf("what", "is")
+        "there's" -> listOf("there", "is")
+        "here's" -> listOf("here", "is")
+        "don't" -> listOf("do", "not")
+        "can't" -> listOf("can", "not")
+        "won't" -> listOf("will", "not")
+        "didn't" -> listOf("did", "not")
+        "doesn't" -> listOf("does", "not")
+        "isn't" -> listOf("is", "not")
+        "aren't" -> listOf("are", "not")
+        "wasn't" -> listOf("was", "not")
+        "weren't" -> listOf("were", "not")
+        "we're" -> listOf("we", "are")
+        "you're" -> listOf("you", "are")
+        "they're" -> listOf("they", "are")
+        "i'll" -> listOf("i", "will")
+        "you'll" -> listOf("you", "will")
+        "we'll" -> listOf("we", "will")
+        "i've" -> listOf("i", "have")
+        "you've" -> listOf("you", "have")
+        "we've" -> listOf("we", "have")
+        "ich's" -> listOf("ich", "es")
+        "geht's" -> listOf("geht", "es")
+        "gibt's" -> listOf("gibt", "es")
+        "war's" -> listOf("war", "es")
+        "ist's" -> listOf("ist", "es")
+        "hab's" -> listOf("habe", "es")
+        else -> {
+            val folded = word
+                .replace(arabicDiacritics, "")
+                .replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+                .replace('ى', 'ي').replace('ة', 'ه')
+                .replace("ß", "ss")
+                .replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+                .replace("'", "")
+            if (folded.isEmpty()) emptyList() else {
+                val deAl = if (folded.startsWith("ال") && folded.length >= 5) folded.removePrefix("ال") else folded
+                val canonical = if (deAl.length > 5 && deAl.endsWith("s") && !deAl.endsWith("ss")) deAl.dropLast(1) else deAl
+                listOf(canonical)
+            }
+        }
+    }
+
+    private fun umlautPlain(word: String): String =
+        word.replace("ae", "a").replace("oe", "o").replace("ue", "u")
+
+    private fun stripArabicClitic(word: String): String {
+        if (word.length < 5) return word
+        for (prefix in arrayOf("وال", "فال", "بال", "كال")) {
+            if (word.startsWith(prefix) && word.length - prefix.length >= 3) return word.removePrefix(prefix)
+        }
+        val first = word[0]
+        if (first in charArrayOf('و', 'ف', 'ب') && word.length >= 5) return word.substring(1)
+        return word
+    }
+
+    internal fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
+        if (abs(a.length - b.length) > maxDist) return maxDist + 1
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = curr[0]
+            val ai = a[i - 1]
+            for (j in 1..b.length) {
+                val cost = if (ai == b[j - 1]) 0 else 1
+                var best = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                if (i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == b[j - 1]) {
+                    // Optimal string alignment transposition bonus handled via adjacent swap below if needed;
+                    // handled below with two-row history? Even simpler: keep len>=8 <=2 edit distance!
+                    best = min(best, prev[j - 1] + cost)
+                }
+                curr[j] = best
+                if (best < rowMin) rowMin = best
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            val tmp = prev; prev = curr; curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    internal fun tokenSimilarity(a: String, b: String): Double {
+        if (a == b) return 1.0
+        if (umlautPlain(a) == umlautPlain(b)) return 0.98
+        val aC = stripArabicClitic(a)
+        val bC = stripArabicClitic(b)
+        if (aC == bC || aC == b || a == bC) return 0.90
+        if (a.length < 4 || b.length < 4) return 0.0
+        val maxEdits = if (min(a.length, b.length) >= 7) 2 else 1
+        val d = boundedEditDistance(a, b, maxEdits)
+        return when {
+            d <= 1 -> 0.85
+            d == 2 && min(a.length, b.length) >= 7 -> 0.78
+            else -> 0.0
+        }
+    }
+
+    private data class SubTok(
+        val word: String,
+        val start: Double,
+        val end: Double,
+        val cueIdx: Int,
+        val idf: Double,
+        val isContent: Boolean,
+    )
+    private data class HeardTok(val word: String, val start: Double, val end: Double)
+    private data class ClipHypothesis(
+        val clipIndex: Int,
+        val audioTime: Double,
+        val subTime: Double,
+        val offset: Double,
+        val weight: Double,
+        val matchedWords: Int,
+        val contentWords: Int,
+        val medianAbsErr: Double,
+        val uniquenessRatio: Double,
+    )
+
+    private fun median(values: List<Double>): Double {
+        val sorted = values.sorted()
+        val n = sorted.size
+        return if (n % 2 == 1) sorted[n / 2] else 0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+
+    /**
+     * Engine W1: Match one or more Whisper word clips against flattened subtitle dialogue.
+     * Supports arbitrary constant shifts (±1800s), PAL/NTSC/Cinema FPS ratios, commercial cuts
+     * with playhead-local fallback, and single rich-scene rescue.
+     */
+    fun alignWordsToCues(
+        cues: List<SubtitleCue>,
+        clips: List<List<HeardWord>>,
+        currentPositionSeconds: Double = Double.NaN,
+        requireWideClock: Boolean = false,
+        maxOffsetSeconds: Double = 1_800.0,
+        cancelled: () -> Unit = {},
+    ): SyncResult? {
+        if (cues.size < 4 || clips.isEmpty()) return null
+        cancelled()
+
+        // 1. Tokenize cleaned cues and compute IDF across dialogue cues.
+        val cueTokens = ArrayList<Pair<Int, List<String>>>(cues.size)
+        val df = HashMap<String, Int>(2048)
+        for (i in cues.indices) {
+            if (i % 64 == 0) cancelled()
+            val cue = cues[i]
+            if (!cue.startSeconds.isFinite() || !cue.endSeconds.isFinite() ||
+                cue.endSeconds <= cue.startSeconds || cue.endSeconds > SubtitleSpeechTimeline.MAX_TIMELINE_SECONDS) continue
+            val clean = SubtitleSpeechTimeline.cleanDialogueText(cue.text)
+            if (clean.isEmpty()) continue
+            val toks = normalizeTokens(clean)
+            if (toks.isEmpty()) continue
+            cueTokens.add(i to toks)
+            for (t in toks.distinct()) {
+                df[t] = (df[t] ?: 0) + 1
+            }
+        }
+        val cueCount = cueTokens.size
+        if (cueCount < 3) return null
+
+        val subStream = ArrayList<SubTok>(cueCount * 7)
+        val exactIndex = HashMap<String, MutableList<Int>>(2048)
+        for ((cueIdx, toks) in cueTokens) {
+            val cue = cues[cueIdx]
+            val dur = (cue.endSeconds - cue.startSeconds).coerceIn(0.25, 14.0)
+            val m = toks.size
+            for (k in 0 until m) {
+                val w = toks[k]
+                val tMid = cue.startSeconds + dur * (k + 0.5) / m
+                val docFreq = df[w] ?: 1
+                val isContent = w.length >= 4 && w !in commonStopwords && docFreq.toDouble() / cueCount <= 0.35
+                val rawIdf = ln((cueCount + 1.0) / (docFreq + 0.5))
+                val idf = (if (isContent) max(2.1, rawIdf) else min(1.3, rawIdf)).coerceIn(0.65, 5.5)
+                val sIdx = subStream.size
+                subStream.add(SubTok(w, tMid - 0.15, tMid + 0.15, cueIdx, idf, isContent))
+                exactIndex.getOrPut(w) { mutableListOf() }.add(sIdx)
+            }
+        }
+        if (subStream.size < 6) return null
+
+        val vocabList = exactIndex.keys.toList()
+        val perClipHypotheses = mutableListOf<List<ClipHypothesis>>()
+
+        for ((clipIdx, rawClip) in clips.withIndex()) {
+            cancelled()
+            if (rawClip.size < 4) continue
+            val heard = rawClip.flatMap { hw ->
+                if (!hw.start.isFinite() || !hw.end.isFinite() || hw.end < hw.start) emptyList()
+                else normalizeTokens(hw.text).map { tok -> HeardTok(tok, hw.start, max(hw.start + 0.04, hw.end)) }
+            }.fold(mutableListOf<HeardTok>()) { acc, tok ->
+                if (acc.lastOrNull()?.let { it.word == tok.word && tok.start - it.start < 0.25 } != true) acc.add(tok)
+                acc
+            }
+            if (heard.size < 4) continue
+
+            // Find candidate subtitle positions for each heard token (exact + fuzzy vocab fallback).
+            val pairs = ArrayList<Pair<Int, Int>>(heard.size * 12)
+            val pairSims = ArrayList<Double>(heard.size * 12)
+            val fuzzyCache = HashMap<String, List<Pair<String, Double>>>()
+
+            for (hIdx in heard.indices) {
+                val hw = heard[hIdx]
+                exactIndex[hw.word]?.forEach { sIdx ->
+                    if (abs(hw.start - subStream[sIdx].start) <= maxOffsetSeconds) {
+                        pairs.add(hIdx to sIdx)
+                        pairSims.add(1.0)
+                    }
+                }
+                if (hw.word.length >= 4 && (exactIndex[hw.word]?.isEmpty() != false)) {
+                    val similarWords = fuzzyCache.getOrPut(hw.word) {
+                        vocabList.mapNotNull { v ->
+                            val s = tokenSimilarity(hw.word, v)
+                            if (s >= 0.78) v to s else null
+                        }
+                    }
+                    for ((vWord, sim) in similarWords) {
+                        exactIndex[vWord]?.forEach { sIdx ->
+                            if (abs(hw.start - subStream[sIdx].start) <= maxOffsetSeconds) {
+                                pairs.add(hIdx to sIdx)
+                                pairSims.add(sim)
+                            }
+                        }
+                    }
+                }
+            }
+            if (pairs.size < 4) continue
+
+            // Unbounded Hough binning at 0.5 s resolution with neighbor spill.
+            val hist = HashMap<Int, Double>(pairs.size)
+            for (pIdx in pairs.indices) {
+                val (hIdx, sIdx) = pairs[pIdx]
+                val delta = heard[hIdx].start - subStream[sIdx].start
+                val bin = (delta * 2.0).roundToInt()
+                val weight = pairSims[pIdx] * subStream[sIdx].idf
+                hist[bin] = (hist[bin] ?: 0.0) + weight
+                hist[bin - 1] = (hist[bin - 1] ?: 0.0) + weight * 0.45
+                hist[bin + 1] = (hist[bin + 1] ?: 0.0) + weight * 0.45
+            }
+
+            // Extract top 8 distinct peak centers >= 2.5 s apart.
+            val centers = mutableListOf<Double>()
+            for ((bin, _) in hist.entries.sortedByDescending { it.value }) {
+                val off = bin / 2.0
+                if (centers.none { abs(it - off) < 2.5 }) {
+                    centers.add(off)
+                    if (centers.size >= 8) break
+                }
+            }
+
+            val scoredPeaks = mutableListOf<ClipHypothesis>()
+            for (center in centers) {
+                // Collect pairs within ±3.2 s of center offset and run ordered monotonic DP.
+                val localMatches = ArrayList<Triple<Int, Int, Double>>()
+                for (pIdx in pairs.indices) {
+                    val (hIdx, sIdx) = pairs[pIdx]
+                    val d = heard[hIdx].start - subStream[sIdx].start
+                    if (abs(d - center) <= 3.2) {
+                        localMatches.add(Triple(hIdx, sIdx, pairSims[pIdx]))
+                    }
+                }
+                if (localMatches.size < 3) continue
+                localMatches.sortWith(compareBy<Triple<Int, Int, Double>> { it.first }.thenBy { it.second })
+
+                // Ordered DAG DP: maximize total IDF-weighted score minus time residual penalty.
+                val nM = localMatches.size
+                val dp = DoubleArray(nM)
+                val parent = IntArray(nM) { -1 }
+                for (i in 0 until nM) {
+                    val (hI, sI, simI) = localMatches[i]
+                    val idfI = subStream[sI].idf
+                    var bestScore = simI * idfI
+                    var bestPrev = -1
+                    for (j in i - 1 downTo max(0, i - 48)) {
+                        val (hJ, sJ, _) = localMatches[j]
+                        if (hJ >= hI || sJ >= sI) continue
+                        val dAudio = heard[hI].start - heard[hJ].start
+                        val dSub = subStream[sI].start - subStream[sJ].start
+                        val driftErr = abs(dAudio - dSub)
+                        if (driftErr > 1.8 || dSub > 28.0) continue
+                        val cand = dp[j] + simI * idfI - driftErr * 0.4
+                        if (cand > bestScore) {
+                            bestScore = cand
+                            bestPrev = j
+                        }
+                    }
+                    dp[i] = bestScore
+                    parent[i] = bestPrev
+                }
+                var endIdx = 0
+                for (i in 1 until nM) if (dp[i] > dp[endIdx]) endIdx = i
+                val chain = mutableListOf<Triple<Int, Int, Double>>()
+                var cur = endIdx
+                while (cur >= 0) {
+                    chain.add(localMatches[cur])
+                    cur = parent[cur]
+                }
+                if (chain.size < 3) continue
+
+                val rawDeltas = chain.map { (h, s, _) -> heard[h].start - subStream[s].start }
+                val med = median(rawDeltas)
+                val residuals = rawDeltas.map { abs(it - med) }
+                val cleanChain = chain.filterIndexed { idx, _ -> residuals[idx] <= 1.1 }
+                if (cleanChain.size < 3) continue
+
+                val finalDeltas = cleanChain.map { (h, s, _) -> heard[h].start - subStream[s].start }
+                val finalOff = median(finalDeltas)
+                val medErr = median(finalDeltas.map { abs(it - finalOff) })
+                val totalIdf = cleanChain.sumOf { (_, s, sim) -> sim * subStream[s].idf }
+                val contentWords = cleanChain.count { (_, s, _) -> subStream[s].isContent }
+                val minWordsRequired = if (totalIdf >= 10.5 && contentWords >= 2) 3 else 4
+                if (cleanChain.size >= minWordsRequired && contentWords >= 2 && totalIdf >= 7.5 && medErr <= 0.65) {
+                    val midAudio = median(cleanChain.map { (h, _, _) -> heard[h].start })
+                    val midSub = median(cleanChain.map { (_, s, _) -> subStream[s].start })
+                    if (scoredPeaks.none { abs(it.offset - finalOff) < 2.0 }) {
+                        scoredPeaks.add(
+                            ClipHypothesis(
+                                clipIndex = clipIdx,
+                                audioTime = midAudio,
+                                subTime = midSub,
+                                offset = finalOff,
+                                weight = totalIdf,
+                                matchedWords = cleanChain.size,
+                                contentWords = contentWords,
+                                medianAbsErr = medErr,
+                                uniquenessRatio = 1.0,
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (scoredPeaks.isEmpty()) continue
+            val sorted = scoredPeaks.sortedByDescending { it.weight }
+            val top = sorted.first()
+            val rival = sorted.drop(1).firstOrNull { abs(it.offset - top.offset) > 2.5 }
+            val uniq = if (rival == null || rival.weight <= 0.0) 9.9 else top.weight / rival.weight
+            perClipHypotheses.add(
+                sorted.take(2).mapIndexed { idx, h ->
+                    if (idx == 0) h.copy(uniquenessRatio = uniq) else h
+                }
+            )
+        }
+
+        val strongFirsts = perClipHypotheses.map { it.first() }
+        if (strongFirsts.isEmpty()) return null
+
+        // 2. Single-clip fallback when multi-clip wide spans aren't available.
+        val allAnchors = perClipHypotheses.flatten()
+        val timeSpread = if (strongFirsts.size >= 2) {
+            strongFirsts.maxOf { it.audioTime } - strongFirsts.minOf { it.audioTime }
+        } else 0.0
+
+        if (!requireWideClock && (strongFirsts.size == 1 || timeSpread < 35.0)) {
+            val anchor = if (currentPositionSeconds.isFinite()) {
+                strongFirsts.minBy { abs(it.audioTime - currentPositionSeconds) }
+            } else {
+                strongFirsts.maxBy { it.weight }
+            }
+            if (anchor.matchedWords >= 5 && anchor.contentWords >= 2 && anchor.weight >= 14.0 && anchor.uniquenessRatio >= 1.55 && anchor.medianAbsErr <= 0.55) {
+                val conf = (0.72 + min(0.25, anchor.weight / 80.0)).coerceIn(0.72, 0.97)
+                return SyncResult(
+                    status = SyncStatus.SYNCED,
+                    correction = AudioSubtitleCorrection(anchor.offset, 1.0, conf, model = "asr_fuzzy_scene"),
+                    reason = "asr_fuzzy_scene",
+                    windowsUsed = clips.size,
+                    agreeingWindows = 1,
+                    score = min(0.95, anchor.weight / 25.0),
+                    psr = 6.5,
+                    margin = 0.25,
+                )
+            }
+        }
+
+        // 3. Multi-clip joint model fitting: rate = 1.0, standard FPS ratios, and optional bounded OLS.
+        val ratesToTest = buildList {
+            add(1.0)
+            for (r in SubtitleAudioSyncEngine.STANDARD_RATES) if (r != 1.0) add(r)
+            if (allAnchors.size >= 3) {
+                for (i in allAnchors.indices) {
+                    for (j in i + 1 until allAnchors.size) {
+                        val a1 = allAnchors[i]
+                        val a2 = allAnchors[j]
+                        if (a1.clipIndex == a2.clipIndex) continue
+                        val ds = a2.subTime - a1.subTime
+                        if (abs(ds) < 60.0) continue
+                        val r = (a2.audioTime - a1.audioTime) / ds
+                        if (r in 0.94..1.06 && abs(r - 1.0) >= 0.0004 && none { abs(it - r) < 0.00025 }) {
+                            add(r)
+                        }
+                    }
+                }
+            }
+        }
+
+        data class JointModel(
+            val rate: Double,
+            val offset: Double,
+            val totalWeight: Double,
+            val clipCount: Int,
+            val span: Double,
+            val maxResidual: Double,
+            val score: Double,
+        )
+
+        val candidates = mutableListOf<JointModel>()
+        for (rate in ratesToTest) {
+            for (seed in allAnchors) {
+                val seedOff = seed.audioTime - seed.subTime * rate
+                val matchedPerClip = HashMap<Int, Pair<ClipHypothesis, Double>>()
+                for (hyp in allAnchors) {
+                    val residual = hyp.audioTime - (hyp.subTime * rate + seedOff)
+                    if (abs(residual) <= 1.25) {
+                        val prev = matchedPerClip[hyp.clipIndex]
+                        if (prev == null || hyp.weight > prev.first.weight) {
+                            matchedPerClip[hyp.clipIndex] = hyp to (hyp.audioTime - hyp.subTime * rate)
+                        }
+                    }
+                }
+                if (matchedPerClip.size < 2) continue
+                val refinedOff = median(matchedPerClip.values.map { it.second })
+                val span = matchedPerClip.values.maxOf { it.first.audioTime } - matchedPerClip.values.minOf { it.first.audioTime }
+                if (requireWideClock && span < 45.0) continue
+                if (span < 35.0 && abs(rate - 1.0) > 0.0002) continue
+                if (abs(rate - 1.0) > 0.0002 && span * abs(rate - 1.0) < 0.45 && matchedPerClip.size < 3) continue
+                val maxRes = matchedPerClip.values.maxOf { abs(it.second - refinedOff) }
+                if (maxRes > 0.85) continue
+
+                val totalW = matchedPerClip.values.sumOf { it.first.weight }
+                val ocBonus = when {
+                    rate == 1.0 -> 3.0
+                    rate in SubtitleAudioSyncEngine.STANDARD_RATES -> 1.5
+                    else -> 0.0
+                }
+                val modelScore = totalW + matchedPerClip.size * 5.0 + ocBonus - maxRes * 4.0
+                candidates.add(JointModel(rate, refinedOff, totalW, matchedPerClip.size, span, maxRes, modelScore))
+            }
+        }
+
+        val bestModel = candidates.maxByOrNull { it.score }
+        if (bestModel != null) {
+            val contradiction = strongFirsts.count { a ->
+                abs(a.audioTime - (a.subTime * bestModel.rate + bestModel.offset)) > 1.8 && a.weight >= 14.0
+            }
+            if (contradiction == 0 || bestModel.clipCount >= contradiction * 2) {
+                val conf = (0.78 + min(0.20, bestModel.totalWeight / 120.0)).coerceIn(0.78, 0.98)
+                return SyncResult(
+                    status = SyncStatus.SYNCED,
+                    correction = AudioSubtitleCorrection(
+                        bestModel.offset,
+                        bestModel.rate,
+                        conf,
+                        model = if (abs(bestModel.rate - 1.0) < 0.0002) "asr_fuzzy" else "asr_fuzzy_drift",
+                    ),
+                    reason = "asr_fuzzy_${bestModel.clipCount}clips",
+                    windowsUsed = clips.size,
+                    agreeingWindows = bestModel.clipCount,
+                    score = min(0.98, bestModel.totalWeight / 30.0),
+                    psr = 7.0,
+                    margin = 0.30,
+                )
+            }
+        }
+
+        // 4. Playhead-local cut rescue (e.g. broadcast cut between distant acts): use unmistakable local anchor.
+        val local = if (currentPositionSeconds.isFinite()) {
+            strongFirsts.minBy { abs(it.audioTime - currentPositionSeconds) }
+        } else strongFirsts.maxBy { it.weight }
+        if (local.matchedWords >= 5 && local.contentWords >= 2 && local.weight >= 14.0 && local.uniquenessRatio >= 1.55) {
+            return SyncResult(
+                status = SyncStatus.SYNCED,
+                correction = AudioSubtitleCorrection(local.offset, 1.0, 0.80, model = "asr_fuzzy_local"),
+                reason = "asr_fuzzy_local",
+                windowsUsed = clips.size,
+                agreeingWindows = 1,
+                score = 0.85,
+                psr = 6.0,
+                margin = 0.25,
+                isLocalSceneOnly = true,
+            )
+        }
+        return null
+    }
+
+    /**
+     * Engine W2: Align any target-language subtitle [targetCues] onto a Whisper-verified
+     * spoken-language reference [referenceCues] whose own audio alignment is [refToAudio].
+     * Handles split/merged translations AND 25fps/24fps/23.976fps differences reliably
+     * because reference speech windows have zero music/choir pollution.
+     */
+    fun alignSubtitleToReference(
+        targetCues: List<SubtitleCue>,
+        referenceCues: List<SubtitleCue>,
+        refToAudio: AudioSubtitleCorrection,
+        cancelled: () -> Unit = {},
+    ): SyncResult? {
+        if (targetCues.size < 4 || referenceCues.size < 8) return null
+        if (refToAudio.regions.isNotEmpty()) return null
+        cancelled()
+
+        val targetToRef: AudioSubtitleCorrection = TranslatedSubtitleSync.prepare(targetCues, referenceCues, cancelled)
+            ?.targetToReference
+            ?: run {
+                val refIntervals = SubtitleSpeechTimeline.sanitizeDialogueIntervals(referenceCues)
+                if (refIntervals.size < 6) return null
+                val firstT = refIntervals.first().startSeconds
+                val lastT = refIntervals.last().endSeconds
+                val refSpan = lastT - firstT
+                if (refSpan < 40.0) return null
+
+                // Sample up to 14 noiseless 40 s dialogue windows centered around actual cue clusters in refCues.
+                val winSec = 40.0
+                val bins = (winSec * SPEECH_HZ).roundToInt()
+                val step = max(1, refIntervals.size / 14)
+                val refWindows = mutableListOf<SpeechWindow>()
+                for (anchorIdx in refIntervals.indices step step) {
+                    val start = (refIntervals[anchorIdx].startSeconds - 2.0).coerceAtLeast(firstT)
+                    if (refWindows.any { abs(it.start - start) < winSec * 0.75 }) continue
+                    val raw = DoubleArray(bins)
+                    val end = start + winSec
+                    for (c in refIntervals) {
+                        if (c.endSeconds <= start) continue
+                        if (c.startSeconds >= end) break
+                        val f = floor((c.startSeconds - start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                        val t = ceil((c.endSeconds - start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                        for (b in f until t) raw[b] = 1.0
+                    }
+                    val active = raw.count { it > 0.5 }
+                    if (active in (2 * SPEECH_HZ)..(bins - 2 * SPEECH_HZ)) {
+                        refWindows.add(SpeechWindow(start, raw))
+                    }
+                    if (refWindows.size >= 14) break
+                }
+                if (refWindows.size < 3) return null
+
+                val sync = SubtitleAudioSyncEngine.align(
+                    SyncRequest(
+                        cues = targetCues,
+                        windows = refWindows,
+                        mediaDurationSeconds = lastT + 10.0,
+                        maxOffsetSeconds = 600.0,
+                        allowLocalSceneFallback = false,
+                        requireWideSpan = refSpan >= 180.0 && refWindows.size >= 4,
+                    ),
+                    cancelled = cancelled,
+                )
+                sync.takeIf { it.status == SyncStatus.SYNCED }?.correction ?: return null
+            }
+
+        val composed = composeSubtitleClocks(targetToRef, refToAudio) ?: return null
+        return SyncResult(
+            status = SyncStatus.SYNCED,
+            correction = composed.copy(model = "verified_translation"),
+            reason = "asr_verified_ref_bridge",
+            windowsUsed = 1,
+            agreeingWindows = 1,
+            score = composed.confidence,
+            psr = 7.0,
+            margin = 0.30,
+        )
+    }
+
+    /**
+     * Engine W3: Rasterize clean Whisper spoken word timestamps into pure speech-only [SpeechWindow]s.
+     * Strips background music, singing choirs, and score that fool neural VAD.
+     */
+    fun whisperSpeechWindows(
+        clips: List<PlayedDialoguePcm>,
+        recognizedWords: List<List<HeardWord>>,
+    ): List<SpeechWindow> {
+        val result = mutableListOf<SpeechWindow>()
+        for (idx in clips.indices) {
+            val clip = clips[idx]
+            val words = recognizedWords.getOrNull(idx) ?: continue
+            if (words.isEmpty() || clip.frames.isEmpty()) continue
+            val bins = clip.frames.size
+            val speech = DoubleArray(bins)
+            for (w in words) {
+                if (!w.start.isFinite() || !w.end.isFinite() || w.end <= w.start) continue
+                val from = floor((w.start - 0.04 - clip.start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                val to = ceil((w.end + 0.06 - clip.start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                for (b in from until to) speech[b] = 1.0
+            }
+            val active = speech.count { it > 0.5 }
+            if (active in (SPEECH_HZ / 2)..(bins - SPEECH_HZ / 2)) {
+                result.add(SpeechWindow(clip.start, speech))
+            }
+        }
+        return result
+    }
+}

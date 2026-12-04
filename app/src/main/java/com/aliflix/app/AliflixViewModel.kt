@@ -61,7 +61,7 @@ enum class SearchMode {
     AI,
 }
 
-private fun V3CatalogMedia.toMedia(fallback: Media? = null): Media {
+internal fun V3CatalogMedia.toMedia(fallback: Media? = null): Media {
     val type = MediaType.from(mediaType)
     return (fallback ?: Media(id = tmdbId, type = type, title = title)).copy(
         id = tmdbId,

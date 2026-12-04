@@ -138,6 +138,112 @@ internal object MultiWindowProbePlanner {
     }
 
     /**
+     * Plan anchors anchored on actual spoken-cue density when subtitles exist,
+     * skipping long silent/music openings (e.g. Coraline's 4+ minute intro) and
+     * end credits so every probe anchor captures real spoken dialogue.
+     */
+    fun planDialogueAwareAnchors(
+        cues: List<SubtitleCue>,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        existingWindows: List<SpeechWindow>,
+        isLocalOrOffline: Boolean,
+    ): List<ProbeAnchor> {
+        val clean = SubtitleSpeechTimeline.sanitizeDialogueIntervals(cues)
+        if (clean.size < 6) return planAnchors(positionSeconds, durationSeconds, existingWindows, isLocalOrOffline)
+
+        val pos = if (positionSeconds.isFinite() && positionSeconds >= 0.0) positionSeconds else 0.0
+        val hasDuration = durationSeconds.isFinite() && durationSeconds > 1.0
+        val effectiveDur = if (hasDuration) durationSeconds else (clean.last().endSeconds + 15.0)
+        if (hasDuration && effectiveDur < 90.0) {
+            return listOf(ProbeAnchor(0.0, effectiveDur, priority = 0))
+        }
+
+        val anchorDur = if (isLocalOrOffline) 24.0 else 20.0
+        val maxStart = (effectiveDur - anchorDur).coerceAtLeast(0.0)
+        val firstCue = clean.first().startSeconds
+        val lastCue = clean.last().endSeconds
+        val activeStart = firstCue.coerceIn(0.0, maxStart)
+        val activeEnd = lastCue.coerceIn(activeStart + anchorDur, effectiveDur)
+        val activeSpan = (activeEnd - activeStart).coerceAtLeast(anchorDur)
+
+        fun densityAt(winStart: Double): Pair<Double, Int> {
+            val winEnd = winStart + anchorDur
+            var spoken = 0.0
+            var turns = 0
+            for (c in clean) {
+                if (c.endSeconds <= winStart) continue
+                if (c.startSeconds >= winEnd) break
+                val ov = min(c.endSeconds, winEnd) - max(c.startSeconds, winStart)
+                if (ov > 0.0) {
+                    spoken += ov
+                    turns++
+                }
+            }
+            return spoken to turns
+        }
+
+        fun pickDensestNear(targetCenter: Double, radius: Double): ProbeAnchor {
+            val lo = max(0.0, targetCenter - radius - anchorDur * 0.5).coerceAtMost(maxStart)
+            val hi = min(maxStart, targetCenter + radius - anchorDur * 0.5)
+            var bestStart = (targetCenter - anchorDur * 0.5).coerceIn(0.0, maxStart)
+            var bestScore = -1.0
+            var s = lo
+            while (s <= hi + 0.01) {
+                val (spoken, turns) = densityAt(s)
+                if (turns >= 2) {
+                    val idealFill = 1.0 - abs(spoken / anchorDur - 0.50)
+                    val centerDist = abs((s + anchorDur * 0.5) - targetCenter) / radius.coerceAtLeast(1.0)
+                    val score = turns * 1.4 + idealFill * 2.5 - centerDist * 0.6
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestStart = s
+                    }
+                }
+                s += 8.0
+            }
+            return ProbeAnchor(bestStart, min(anchorDur, (effectiveDur - bestStart).coerceAtLeast(6.0)), priority = 1)
+        }
+
+        val anchors = mutableListOf<ProbeAnchor>()
+        val coveredCenters = existingWindows
+            .filter { isWindowInformative(it) }
+            .map { it.start + it.speech.size / (2.0 * SPEECH_HZ) }
+
+        fun isAlreadyCovered(anchor: ProbeAnchor): Boolean {
+            val mid = anchor.startSeconds + anchor.durationSeconds * 0.5
+            return coveredCenters.any { abs(it - mid) < 28.0 } ||
+                anchors.any { abs((it.startSeconds + it.durationSeconds * 0.5) - mid) < 40.0 }
+        }
+
+        // Priority 0: around current playhead (reuses live cache, nudging onto nearby dialogue if paused on silence).
+        val localHasSpeech = existingWindows.any { w ->
+            val wEnd = w.start + w.speech.size.toDouble() / SPEECH_HZ
+            w.start <= pos + 5.0 && wEnd >= pos - 22.0 && w.speech.size >= 14 * SPEECH_HZ && isWindowInformative(w)
+        }
+        if (!localHasSpeech) {
+            val localCandidate = pickDensestNear(pos.coerceAtLeast(10.0), radius = 40.0)
+            val useStart = if (densityAt(localCandidate.startSeconds).second >= 2) {
+                localCandidate.startSeconds
+            } else {
+                (pos - 8.0).coerceIn(0.0, maxStart)
+            }
+            val dur = min(24.0, (effectiveDur - useStart).coerceAtLeast(6.0))
+            if (dur >= 6.0) anchors.add(ProbeAnchor(useStart, dur, priority = 0))
+        }
+
+        val fractions = if (isLocalOrOffline) listOf(0.16, 0.42, 0.68, 0.86) else listOf(0.18, 0.48, 0.78)
+        for ((idx, frac) in fractions.withIndex()) {
+            val targetCenter = activeStart + activeSpan * frac
+            val candidate = pickDensestNear(targetCenter, radius = 110.0).copy(priority = idx + 1)
+            if (candidate.durationSeconds >= 8.0 && !isAlreadyCovered(candidate)) {
+                anchors.add(candidate)
+            }
+        }
+        return if (anchors.isNotEmpty()) anchors.take(5) else planAnchors(positionSeconds, durationSeconds, existingWindows, isLocalOrOffline)
+    }
+
+    /**
      * When a probe anchor lands in silence or flat continuous music, propose a shifted
      * neighbor (+35 s, or -35 s near the end of media) that does not overlap visited anchors.
      */
@@ -213,7 +319,7 @@ internal object MultiWindowProbePlanner {
         }
 
         // 4. Sole audio track fallback: allow ONLY when expectedFingerprint is blank or is a
-        // structurally valid 6-field fingerprint with compatible language & label.
+        // structurally valid 6-field fingerprint with compatible language.
         if (candidates.size == 1) {
             if (expectedFingerprint.isBlank()) return candidates[0].first
             val parts = expectedFingerprint.split('|')
@@ -222,10 +328,7 @@ internal object MultiWindowProbePlanner {
                 val expLang = normalizedAudioLanguage(parts[1].takeUnless { it == "null" })
                 val soleLang = normalizedAudioLanguage(sole.language)
                 val langCompatible = expLang.isBlank() || soleLang.isBlank() || expLang == soleLang
-                val expLabel = parts[5].takeUnless { it == "null" }.orEmpty().trim()
-                val soleLabel = sole.label.orEmpty().trim()
-                val labelCompatible = expLabel.isBlank() || soleLabel.isBlank() || expLabel.equals(soleLabel, ignoreCase = true)
-                if (langCompatible && labelCompatible) return candidates[0].first
+                if (langCompatible) return candidates[0].first
             }
         }
         return null
@@ -276,6 +379,40 @@ internal object MultiWindowAudioProbe {
      * with the merged soft-probability speech windows. Return `true` from [onProgress] to stop
      * probing immediately once alignment has succeeded.
      */
+    /** Extract up to 16 s of active non-silent 16 kHz PCM from an anchor, even under background music. */
+    private fun extractUsableClip(rawPcm: PlayedDialoguePcm, evidence: List<SpeechWindow>): PlayedDialoguePcm? {
+        dialogueRecoverySample(rawPcm, evidence)?.let { return it }
+        if (rawPcm.frames.size < 200) return null
+        val targetLen = minOf(800, rawPcm.frames.size)
+        val step = 50
+        var bestStart = 0
+        var bestEnergy = 0.0
+        var start = 0
+        while (start + targetLen <= rawPcm.frames.size) {
+            var sumSq = 0.0
+            var count = 0
+            for (f in start until start + targetLen step 2) {
+                val samples = rawPcm.frames[f]
+                for (k in 0 until samples.size step 4) {
+                    val s = samples[k] / 32768.0
+                    sumSq += s * s
+                    count++
+                }
+            }
+            val rms = sqrt(sumSq / count.coerceAtLeast(1))
+            if (rms > bestEnergy) {
+                bestEnergy = rms
+                bestStart = start
+            }
+            start += step
+        }
+        if (bestEnergy < 0.004) return null
+        return PlayedDialoguePcm(
+            rawPcm.start + bestStart * 0.02,
+            rawPcm.frames.subList(bestStart, bestStart + targetLen),
+        )
+    }
+
     suspend fun probe(
         context: Context,
         request: NativePlaybackRequest,
@@ -284,13 +421,15 @@ internal object MultiWindowAudioProbe {
         positionSeconds: Double,
         knownDurationSeconds: Double = Double.NaN,
         existingWindows: List<SpeechWindow> = emptyList(),
-        budgetMs: Long = 12_000L,
+        cues: List<SubtitleCue> = emptyList(),
+        budgetMs: Long = 14_000L,
         onProgress: suspend (ProbeProgress) -> Boolean,
     ) = withContext(Dispatchers.Main.immediate) {
         if (!positionSeconds.isFinite()) return@withContext
         val sourceKind = MultiWindowProbePlanner.classifySource(request)
         val isLocalOrOffline = sourceKind == ProbeSourceKind.LOCAL_URI || sourceKind == ProbeSourceKind.OFFLINE_DOWNLOAD
-        val initialAnchors = MultiWindowProbePlanner.planAnchors(
+        val initialAnchors = MultiWindowProbePlanner.planDialogueAwareAnchors(
+            cues = cues,
             positionSeconds = positionSeconds,
             durationSeconds = knownDurationSeconds,
             existingWindows = existingWindows,
@@ -327,6 +466,10 @@ internal object MultiWindowAudioProbe {
             .setHandleAudioBecomingNoisy(false)
             .build()
 
+        val collectedPcmClips = mutableListOf<PlayedDialoguePcm>()
+        var latestDuration = knownDurationSeconds
+        var currentFloor = 0.0
+        var currentAnchorEnd = initialAnchors.first().endSeconds
         try {
             withTimeout(budgetMs) {
                 withContext(Dispatchers.IO) { capture.awaitNeuralReady() }
@@ -371,13 +514,13 @@ internal object MultiWindowAudioProbe {
                 val resolvedDuration = scanner.duration.takeIf { it > 0L && it != C.TIME_UNSET }
                     ?.let { it / 1_000.0 }
                     ?: knownDurationSeconds
+                latestDuration = resolvedDuration
                 val queue = ArrayDeque(
                     if (!knownDurationSeconds.isFinite() && resolvedDuration.isFinite()) {
-                        MultiWindowProbePlanner.planAnchors(positionSeconds, resolvedDuration, existingWindows, isLocalOrOffline)
+                        MultiWindowProbePlanner.planDialogueAwareAnchors(cues, positionSeconds, resolvedDuration, existingWindows, isLocalOrOffline)
                     } else initialAnchors
                 )
                 val visited = mutableListOf<ProbeAnchor>()
-                val pcmClips = mutableListOf<PlayedDialoguePcm>()
                 var silenceSkips = 0
                 var completed = 0
                 val totalPlanned = queue.size
@@ -390,7 +533,9 @@ internal object MultiWindowAudioProbe {
                 while (isActive && queue.isNotEmpty()) {
                     val anchor = queue.removeFirst()
                     visited.add(anchor)
-                    val preSeekFloor = (anchor.startSeconds - 2.0).coerceAtLeast(0.0)
+                    val preSeekFloor = (anchor.startSeconds - 5.0).coerceAtLeast(0.0)
+                    currentFloor = preSeekFloor
+                    currentAnchorEnd = anchor.endSeconds
                     scanSink.resetDecodedHorizon(anchor.endSeconds, preSeekFloor)
                     if (!firstSeekDone || abs(anchor.startSeconds - firstAnchor.startSeconds) > 1.0) {
                         selectedAudioReady.set(false)
@@ -402,7 +547,7 @@ internal object MultiWindowAudioProbe {
                     }
                     firstSeekDone = false
 
-                    val anchorLimitMs = if (isLocalOrOffline) 3_500L else 4_500L
+                    val anchorLimitMs = if (isLocalOrOffline) 3_500L else 5_000L
                     val anchorStartWall = android.os.SystemClock.elapsedRealtime()
                     var lastFrameWall = anchorStartWall
                     var lastDecoded = Double.NaN
@@ -418,7 +563,7 @@ internal object MultiWindowAudioProbe {
                         }
                         val reachedHorizon = decoded.isFinite() && decoded >= anchor.endSeconds - 0.15
                         val ended = scanner.playbackState == Player.STATE_ENDED
-                        val stalled = now - lastFrameWall >= 1_800L && decoded.isFinite()
+                        val stalled = now - lastFrameWall >= 2_200L && decoded.isFinite()
                         val timedOut = now - anchorStartWall >= anchorLimitMs
                         if (reachedHorizon || ended || stalled || timedOut) break
 
@@ -428,7 +573,7 @@ internal object MultiWindowAudioProbe {
                             val bins = partial.sumOf { it.speech.size }
                             if (bins - lastEmittedBins >= 8 * SPEECH_HZ) {
                                 lastEmittedBins = bins
-                                if (onProgress(ProbeProgress(existingWindows + partial, completed, totalPlanned, resolvedDuration, pcmClips.toList()))) {
+                                if (onProgress(ProbeProgress(existingWindows + partial, completed, totalPlanned, resolvedDuration, collectedPcmClips.toList()))) {
                                     return@withTimeout
                                 }
                             }
@@ -440,15 +585,16 @@ internal object MultiWindowAudioProbe {
                     val probedWindows = withContext(Dispatchers.Default) { capture.softSpeechWindows(minRunSeconds = 4.5) }
                     completed++
 
-                    // Check if this anchor landed in silence/drone; if so, enqueue one neighbor skip.
                     val anchorEvidence = probedWindows.filter { w ->
                         val wEnd = w.start + w.speech.size.toDouble() / SPEECH_HZ
-                        wEnd >= anchor.startSeconds && w.start <= anchor.endSeconds
+                        wEnd >= anchor.startSeconds - 2.0 && w.start <= anchor.endSeconds
                     }
-                    if (anchorEvidence.any { MultiWindowProbePlanner.isWindowInformative(it) } && pcmClips.size < 4) {
+                    if (collectedPcmClips.size < 5) {
                         capture.decodedDialoguePcm(preSeekFloor, anchor.endSeconds + 1.0)?.let { rawPcm ->
-                            dialogueRecoverySample(rawPcm, anchorEvidence)?.let { clip ->
-                                if (pcmClips.none { kotlin.math.abs(it.start - clip.start) < 6.0 }) pcmClips.add(clip)
+                            extractUsableClip(rawPcm, anchorEvidence)?.let { clip ->
+                                if (collectedPcmClips.none { kotlin.math.abs(it.start - clip.start) < 8.0 }) {
+                                    collectedPcmClips.add(clip)
+                                }
                             }
                         }
                     }
@@ -465,7 +611,7 @@ internal object MultiWindowAudioProbe {
                             anchorsCompleted = completed,
                             totalAnchors = max(totalPlanned, completed + queue.size),
                             mediaDurationSeconds = resolvedDuration,
-                            pcmClips = pcmClips.toList(),
+                            pcmClips = collectedPcmClips.toList(),
                         )
                     )
                     if (done) return@withTimeout
@@ -474,15 +620,32 @@ internal object MultiWindowAudioProbe {
         } catch (_: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             val finalWindows = withContext(Dispatchers.Default) { capture.softSpeechWindows(minRunSeconds = 4.5) }
-            if (finalWindows.isNotEmpty()) {
-                onProgress(ProbeProgress(existingWindows + finalWindows, 1, 1, knownDurationSeconds))
+            if (collectedPcmClips.size < 5) {
+                capture.decodedDialoguePcm(currentFloor, currentAnchorEnd + 2.0)?.let { rawPcm ->
+                    extractUsableClip(rawPcm, finalWindows)?.let { clip ->
+                        if (collectedPcmClips.none { kotlin.math.abs(it.start - clip.start) < 8.0 }) {
+                            collectedPcmClips.add(clip)
+                        }
+                    }
+                }
+            }
+            if (finalWindows.isNotEmpty() || collectedPcmClips.isNotEmpty()) {
+                onProgress(
+                    ProbeProgress(
+                        windows = existingWindows + finalWindows,
+                        anchorsCompleted = 1,
+                        totalAnchors = 1,
+                        mediaDurationSeconds = latestDuration,
+                        pcmClips = collectedPcmClips.toList(),
+                    )
+                )
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             android.util.Log.i("AliflixAudioSync", "multi_window_probe_error:${error.javaClass.simpleName}")
         } finally {
-            android.util.Log.i("AliflixAudioSync", "multi_window_probe_complete:${capture.diagnostics()}")
+            android.util.Log.i("AliflixAudioSync", "multi_window_probe_complete:${capture.diagnostics()},clips=${collectedPcmClips.size}")
             scanner.release()
             capture.close()
         }

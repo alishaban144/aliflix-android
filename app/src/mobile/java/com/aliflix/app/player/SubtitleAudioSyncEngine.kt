@@ -218,11 +218,9 @@ internal object SubtitleAudioSyncEngine {
             }
         }
 
-        // Fallback 2: Commercial-break / edit-cut scene-local recovery when distant anchors
-        // disagree cleanly (strong bimodal contradiction) while local windows around playhead agree.
-        if (request.allowLocalSceneFallback &&
-            request.currentPositionSeconds.isFinite() &&
-            globalResult.reason.contains("contradiction")) {
+        // Fallback 2: Commercial-break / edit-cut scene-local recovery when global alignment fails
+        // while local windows around playhead agree uniquely.
+        if (request.allowLocalSceneFallback && request.currentPositionSeconds.isFinite()) {
             val local = solveLocalScene(
                 intervals = dialogueIntervals,
                 allPrepared = allPrepared,
@@ -265,7 +263,10 @@ internal object SubtitleAudioSyncEngine {
             cancelled()
             if (rate != 1.0) {
                 val minDrift = if (abs(rate - 1.0) < 0.002) 0.35 else 0.65
-                if (fitting.size < 3 || span * abs(rate - 1.0) < minDrift) continue
+                // Allow standard FPS drift detection across 2 widely separated windows (>= 120 s span)
+                // when slow streams only delivered 2 distant dialogue pockets.
+                val minWindowsForRate = if (rate in STANDARD_RATES && span >= 120.0) 2 else 3
+                if (fitting.size < minWindowsForRate || span * abs(rate - 1.0) < minDrift) continue
             }
 
             val curves = fitting.map { computeCoarseCurve(intervals, it, rate, radiusSeconds, cancelled) }
@@ -423,7 +424,7 @@ internal object SubtitleAudioSyncEngine {
         val curves = localWindows.map { computeCoarseCurve(intervals, it, 1.0, radiusSeconds, cancelled) }
         val peaks = findCoarseConsensusPeaks(curves, cancelled)
         for (peak in peaks) {
-            if (peak.psr < 5.5 || peak.rivalMargin < 0.075) continue
+            if (peak.psr < 4.8 || peak.rivalMargin < 0.075) continue
             val eval = evaluateFineCandidate(
                 intervals = intervals,
                 curves = curves,

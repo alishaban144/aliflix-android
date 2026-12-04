@@ -20,9 +20,9 @@ For development, start with the [code map](docs/ARCHITECTURE.md), then use the [
 
 ## Downloads, Ask, and playback
 
-- **My Space → Downloads** shows each item's date. Open **Properties** from the item's menu for the full file name, size, format, and available media details. The Share action works with on-device videos and supported Aliflix downloads. Aliflix can package compatible offline HLS tracks as an MP4 for sharing.
+- **My Space → Downloads** counts only Aliflix-downloaded items in the Downloads header, shows each item's date, and offers **Properties** in the overflow menu with file name, size, format, and media details. Share works with on-device videos and supported Aliflix downloads (packaging compatible offline HLS tracks as MP4). On-device local videos can also search, download, and save online TMDB subtitles for offline playback.
 - **Ask Aliflix** and **Talk** use Gemini 4 Live for model-generated recommendations and conversations. The Worker verifies recommended titles against TMDB. Talk's text mode uses the Live transcript and keeps model audio muted.
-- **Sync With Audio** supports Arabic, English, and German dialogue and subtitles. It checks offset and timing drift against speech and subtitle cues before applying a correction. Sync depends on usable audio and subtitle evidence for the selected edition.
+- **Sync With Audio** runs without a blocking progress bar and supports Arabic, English, and German audio and subtitles — including silent/choir intros via dialogue-aware audio probing, parallel Whisper ASR fuzzy matching, acoustic + lexical reference bridging for dubbed/cross-lingual editions and 24/23.976/25 fps drift, and automatic same-language candidate switching when an active track is broken or forced.
 - **Settings → Update → Share APK** opens the Android share sheet with the installed Aliflix APK.
 
 ## Ratings & Metadata Resolution
