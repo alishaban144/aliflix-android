@@ -210,7 +210,7 @@ internal class NativeStreamResolver(
     private suspend fun validateStream(selection: PlaybackSelection, request: NativePlaybackRequest) {
         val original = normalizedAudioLanguage(selection.media.originalLanguage)
         StartupStreamCache.awaitPlayable(activity, request, audioLanguage = startupAudioLanguage,
-            expectedDuration = indianNativeDurationRange(selection),
+            expectedDuration = nativeDurationRange(selection),
             requireAudioLanguage = startupAudioLanguage == "en" && original == "en")
     }
 

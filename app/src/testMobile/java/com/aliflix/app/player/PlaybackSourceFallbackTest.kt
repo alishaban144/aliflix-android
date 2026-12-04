@@ -12,6 +12,13 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 
 class PlaybackSourceFallbackTest {
+    @Test fun shorterSameNamedFilmRejectsAFeatureLengthStream() {
+        val selected = PlaybackSelection(Media(247620, MediaType.MOVIE, "Arrival", year = "2013", runtime = "35 min"))
+        val range = requireNotNull(nativeDurationRange(selected))
+        verifyNativeDuration(2_100_000, range)
+        assertThrows(IllegalStateException::class.java) { verifyNativeDuration(6_982_976, range) }
+        assertNull(nativeDurationRange(selected.copy(media = selected.media.copy(runtime = ""))))
+    }
     @Test fun alternateSourcesPreferTheRightCatalogueAndPreserveContent() {
         val movie = Media(550, MediaType.MOVIE, "Fight Club")
         val series = Media(1396, MediaType.TV, "Breaking Bad")

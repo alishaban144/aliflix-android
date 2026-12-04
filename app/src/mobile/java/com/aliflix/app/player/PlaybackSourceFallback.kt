@@ -80,18 +80,19 @@ internal fun alternativePlaybackSources(
 
 private val runtimeMinutes = Regex("""^(\d{1,3})\s*min(?:utes?)?$""", RegexOption.IGNORE_CASE)
 
-internal fun indianNativeDurationRange(selection: PlaybackSelection): LongRange? {
-    if (!selection.media.isIndianTitle) return null
+internal fun nativeDurationRange(selection: PlaybackSelection): LongRange? {
+    val indian = selection.media.isIndianTitle
     val length = if (selection.media.type == MediaType.MOVIE) selection.media.runtime else {
         selection.availableEpisodes.firstOrNull {
             it.seasonNumber == selection.seasonNumber && it.number == selection.episodeNumber
         }?.runtime.orEmpty()
     }
     val minutes = runtimeMinutes.matchEntire(length.trim())?.groupValues?.get(1)?.toLongOrNull()
-    if (minutes == null || minutes <= 0) return 10_000L..Long.MAX_VALUE
+    if (minutes == null || minutes <= 0) return if (indian) 10_000L..Long.MAX_VALUE else null
     val expected = minutes * 60_000L
     // Alternate cuts vary in length. Reject previews and grossly mismatched titles.
-    val tolerance = maxOf(90_000L, expected * 15 / 100)
+    val tolerance = if (indian) maxOf(90_000L, expected * 15 / 100)
+        else maxOf(180_000L, expected * 35 / 100)
     return (expected - tolerance).coerceAtLeast(10_000L)..(expected + tolerance)
 }
 

@@ -2019,7 +2019,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         ui = ui.copy(server = savedRoute.server)
                         val attempt = startNative(request)
                         withTimeout(4_000) { awaitNativeReady(request.url, attempt, restored.expectsAudio()) }
-                        verifyNativeDuration(controller?.duration ?: 0L, indianNativeDurationRange(restored))
+                        verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(restored))
                         intent.putExtra("selection", restored.nativeJson())
                         ui = ui.copy(stage = null, ready = true, error = null)
                         reconcileSyncedCaptions()
@@ -2122,7 +2122,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         val request = if (pinned) resolved else resolved.withMovieStartupAudio(candidate)
                         val attempt = startNative(request.copy(positionMs = resume, playing = false, preferEmbeddedSubtitles = auto, subtitleLanguage = language.lowercase()))
                         awaitNativeReady(resolved.url, attempt, candidate.expectsAudio())
-                        verifyNativeDuration(controller?.duration ?: 0L, indianNativeDurationRange(candidate))
+                        verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(candidate))
                         rememberSuccessfulRoute(candidate, server, resolved)
                         applyPreparedCaptions(candidate, resolved, auto, language)
                         intent.putExtra("selection", candidate.nativeJson())

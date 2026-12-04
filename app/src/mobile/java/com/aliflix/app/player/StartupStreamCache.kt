@@ -66,8 +66,10 @@ internal object StartupStreamCache {
     suspend fun awaitPlayable(context: Context, request: NativePlaybackRequest, audioLanguage: String = "",
         bufferMs: Long = 250, requireVideoFrame: Boolean = false, expectedDuration: LongRange? = null,
         requireAudioLanguage: Boolean = false) = withContext(Dispatchers.Main.immediate) { withTimeout(12_000) {
-        val expectsAudio = request.selectionJson.takeIf { it.isNotBlank() }
-            ?.let { runCatching { nativeSelection(it).expectsAudio() }.getOrDefault(false) } == true
+        val selection = request.selectionJson.takeIf { it.isNotBlank() }
+            ?.let { runCatching { nativeSelection(it) }.getOrNull() }
+        val expectsAudio = selection?.expectsAudio() == true
+        val durationRange = expectedDuration ?: selection?.let(::nativeDurationRange)
         val media = mediaFactory(context, request)
         val player = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request.referer == CineJoyNativeCatalog.REFERER }))
@@ -93,10 +95,10 @@ internal object StartupStreamCache {
             player.prepare()
             while (player.playbackState != Player.STATE_READY) {
                 player.playerError?.let { throw it }
-                verifyNativeDuration(player.duration, expectedDuration)
+                verifyNativeDuration(player.duration, durationRange)
                 delay(50)
             }
-            verifyNativeDuration(player.duration, expectedDuration)
+            verifyNativeDuration(player.duration, durationRange)
             while (player.bufferedPosition - player.currentPosition < bufferMs &&
                 player.bufferedPosition < player.duration) {
                 player.playerError?.let { throw it }
