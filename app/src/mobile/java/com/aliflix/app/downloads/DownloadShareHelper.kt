@@ -322,8 +322,6 @@ private object OfflineDownloadExporter {
 
             val totalSlices = streams.sumOf { it.slices.size }.coerceAtLeast(1)
             var completedSlices = 0
-            val muxerLock = Any()
-
             for ((streamIdx, stream) in streams.withIndex()) {
                 val streamOrigin = sharedOrigin ?: firstPtsByStream[streamIdx].takeIf { it != Long.MAX_VALUE } ?: 0L
                 val lastPtsByTrack = HashMap<Int, Long>()
@@ -331,21 +329,35 @@ private object OfflineDownloadExporter {
                 val adjuster = TimestampAdjuster(0L)
                 var currentInitKey: String? = null
                 var chunkExtractor: HlsMediaChunkExtractor? = null
+                val trackOutput = object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput {
+                        if (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO) return DiscardTrackOutput
+                        val targetIndex = muxerTrackMap[streamIdx to id] ?: return DiscardTrackOutput
+                        return MuxerTrackOutput { ptsUs, flags, data, size ->
+                            val normalized = (ptsUs - streamOrigin).coerceAtLeast(0L)
+                            val safePts = maxOf(normalized, (lastPtsByTrack[targetIndex] ?: -1L) + 1L)
+                            lastPtsByTrack[targetIndex] = safePts
+                            val sampleFlags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            val info = MediaCodec.BufferInfo().apply { set(0, size, safePts, sampleFlags) }
+                            muxer.writeSampleData(targetIndex, data, info)
+                        }
+                    }
+
+                    override fun endTracks() = Unit
+                    override fun seekMap(seekMap: SeekMap) = Unit
+                }
 
                 for (slice in stream.slices) {
                     currentCoroutineContext().ensureActive()
-                    val initKey = slice.initUri?.let { "$it@${slice.initOffset}:${slice.initLength}" }.orEmpty()
+                    val initKey = slice.initUri?.let { "$it@${slice.initOffset}:${slice.initLength}" }
                     val initUri = slice.initUri
-                    val needInit = initUri != null && initKey != currentInitKey
-                    if (chunkExtractor == null || !chunkExtractor.isReusable || needInit) {
+                    if (chunkExtractor?.isReusable != true || initKey != currentInitKey) {
                         chunkExtractor = null
-                        currentInitKey = initKey
-                    } else {
-                        chunkExtractor = chunkExtractor.recreate()
                     }
+                    currentInitKey = initKey
 
                     val segmentSpecs = buildList {
-                        if (needInit && initUri != null) {
+                        if (chunkExtractor == null && initUri != null) {
                             add(
                                 DataSpec.Builder()
                                     .setUri(initUri)
@@ -374,39 +386,10 @@ private object OfflineDownloadExporter {
                             emptyMap(),
                             input,
                             PlayerId.UNSET,
-                        ).also { chunkExtractor = it }
-
-                        extractor.init(object : ExtractorOutput {
-                            override fun track(id: Int, type: Int): TrackOutput {
-                                val targetIndex = muxerTrackMap[streamIdx to id]
-                                return if (targetIndex == null || (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO)) {
-                                    DiscardTrackOutput
-                                } else {
-                                    MuxerTrackOutput { ptsUs, flags, data, size ->
-                                        val normalized = (ptsUs - streamOrigin).coerceAtLeast(0L)
-                                        val prev = lastPtsByTrack[targetIndex] ?: -1L
-                                        val safePts = if (normalized <= prev) prev + 1L else normalized
-                                        lastPtsByTrack[targetIndex] = safePts
-                                        val info = MediaCodec.BufferInfo().apply {
-                                            this.offset = 0
-                                            this.size = size
-                                            this.presentationTimeUs = safePts
-                                            this.flags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) {
-                                                MediaCodec.BUFFER_FLAG_KEY_FRAME
-                                            } else {
-                                                0
-                                            }
-                                        }
-                                        synchronized(muxerLock) {
-                                            muxer.writeSampleData(targetIndex, data, info)
-                                        }
-                                    }
-                                }
-                            }
-
-                            override fun endTracks() = Unit
-                            override fun seekMap(seekMap: SeekMap) = Unit
-                        })
+                        ).also { created ->
+                            chunkExtractor = created
+                            created.init(trackOutput)
+                        }
 
                         while (true) {
                             currentCoroutineContext().ensureActive()
@@ -419,6 +402,8 @@ private object OfflineDownloadExporter {
                     onProgress((0.05f + 0.92f * completedSlices.toFloat() / totalSlices).coerceIn(0.05f, 0.97f))
                 }
             }
+            muxerStarted = false
+            muxer.stop()
             onProgress(1f)
         } finally {
             if (muxerStarted) runCatching { muxer.stop() }
@@ -660,7 +645,6 @@ private class MuxerTrackOutput(
     private val onSample: (ptsUs: Long, flags: Int, data: ByteBuffer, size: Int) -> Unit,
 ) : TrackOutput {
     private val buffer = ByteArrayOutputStream(64 * 1024)
-    private var writtenBytes = 0
 
     override fun format(format: Format) = Unit
 
@@ -674,7 +658,6 @@ private class MuxerTrackOutput(
             if (read == 0) break
             if (sampleDataPart == TrackOutput.SAMPLE_DATA_PART_MAIN) {
                 buffer.write(scratch, 0, read)
-                writtenBytes += read
             }
             total += read
             remaining -= read
@@ -685,7 +668,6 @@ private class MuxerTrackOutput(
     override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
         if (sampleDataPart == TrackOutput.SAMPLE_DATA_PART_MAIN) {
             buffer.write(data.data, data.position, length)
-            writtenBytes += length
         }
         data.skipBytes(length)
     }
@@ -693,10 +675,12 @@ private class MuxerTrackOutput(
     override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
         val raw = buffer.toByteArray()
         buffer.reset()
-        writtenBytes = 0
-        val start = raw.size - offset - size
+        val end = raw.size - offset
+        // Media3 may write bytes from the next sample before committing this one.
+        if (offset > 0 && end >= 0) buffer.write(raw, end, offset)
+        val start = end - size
         if (start >= 0 && size > 0 && timeUs != C.TIME_UNSET && cryptoData == null) {
-            onSample(timeUs, flags, ByteBuffer.wrap(raw, start, size), size)
+            onSample(timeUs, flags, ByteBuffer.wrap(raw, start, size).slice(), size)
         }
     }
 }

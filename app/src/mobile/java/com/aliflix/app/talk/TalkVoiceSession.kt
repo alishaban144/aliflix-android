@@ -397,8 +397,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val key = "$epoch:$providerContext:${scene.key}:${delivery.frames.joinToString { it.seconds.toString() }}"
             val includeFrames = key != sentSceneKey || SystemClock.elapsedRealtime() - sentSceneAt > 45_000
             val attention=JSONArray()
-            val freshStill=!playerVoiceTurn&&userOwned && !state.value.textMode && conversationContext.optInt("companionVersion")>=18 &&
+            if (!playerVoiceTurn && userOwned && !state.value.textMode && conversationContext.optInt("companionVersion") >= 18) {
                 addAttentionFrame(attention)
+            }
             val evidence=if(visualNow)JSONArray().put(JSONObject().put("text",buildString{
                 append("Current player context through ${scene.anchorSeconds} seconds. ")
                 append(if(exactFrame!=null||typedPause!=null)"The labeled pause image owns visual details. "
@@ -420,7 +421,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             if (includeFrames) sentSceneAt = SystemClock.elapsedRealtime()
             if (BuildConfig.DEBUG) {
                 debugSceneContext = scene.metadata
-                debugSceneFrames += (if (includeFrames) delivery.frames.size else 0) + recalledFrames.size + if(freshStill)1 else 0
+                debugSceneFrames += (0 until evidence.length()).count { index ->
+                    evidence.optJSONObject(index)?.optJSONObject("inlineData")?.optString("mimeType") == "image/jpeg"
+                }
             }
         }
         if(sceneParts==null&&userOwned&&!remoteSpeechActive&&TalkPlayerConnection.current()!=null)

@@ -63,6 +63,43 @@ class OfflineDownloadTest {
                     instrumentation.runOnMainSync { store.resume(paused) }
                 }
                 await { store.manager.downloadIndex.getDownload(id)?.state == Download.STATE_COMPLETED }
+                if (hls && !alternate && InstrumentationRegistry.getArguments().getString("verifyOfflineShare") == "true") {
+                    server.close()
+                    await { store.entries.value.any { item -> item.id == id && item.download.state == Download.STATE_COMPLETED } }
+                    lateinit var activity: com.aliflix.app.MainActivity
+                    it.onActivity { screen -> activity = screen }
+                    val savedDownload = store.entries.value.first { item -> item.id == id }
+                    val export = java.io.File(DownloadShareHelper.sharedDirectory(context), DownloadShareHelper.sanitizedOfflineFileName(savedDownload))
+                    export.delete()
+                    try {
+                        runBlocking { DownloadShareHelper.exportAndShareOfflineDownload(activity, store, savedDownload).getOrThrow() }
+                        val extractor = android.media.MediaExtractor()
+                        try {
+                            extractor.setDataSource(export.absolutePath)
+                            val video = (0 until extractor.trackCount).first { track ->
+                                extractor.getTrackFormat(track).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true
+                            }
+                            extractor.selectTrack(video)
+                            extractor.seekTo(7_000_000L, android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                            assertTrue("The MP4 must be seekable across later HLS segments: ${extractor.sampleTime}, ${extractor.getTrackFormat(video)}",
+                                extractor.sampleTime >= 3_000_000L)
+                        } finally {
+                            extractor.release()
+                        }
+                        await { instrumentation.uiAutomation.rootInActiveWindow?.packageName?.toString()?.contains("intentresolver") == true }
+                        instrumentation.uiAutomation.takeScreenshot()?.let { screenshot ->
+                            java.io.File(context.getExternalFilesDir(null), "offline-hls-share.png").outputStream().use { output ->
+                                screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+                            }
+                            screenshot.recycle()
+                        }
+                    } finally {
+                        instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_BACK").use { descriptor ->
+                            java.io.FileInputStream(descriptor.fileDescriptor).readBytes()
+                        }
+                        export.delete()
+                    }
+                }
             }
             if (!hls) assertEquals(bytes.size.toLong(), store.manager.downloadIndex.getDownload(id)!!.bytesDownloaded)
             server.close()

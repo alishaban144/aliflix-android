@@ -168,6 +168,7 @@ class Talk190SceneDeviceTest {
                 val conversationBefore=player.talkVoice.state.value.conversationId
                 val before=android.os.SystemClock.elapsedRealtime()
                 val speech=args.getString("sceneSpeechFixture")
+                assertEquals("Talk input mode must match the test", speech == null, player.talkVoice.state.value.textMode)
                 receipt.put("question", args.getString("sceneQuestion") ?: if(speech==null) "Explain why this happened using the earlier setup." else speech)
                 val targets=java.util.concurrent.CopyOnWriteArraySet<TalkFrameTarget>()
                 val gazeEvents=java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
@@ -235,6 +236,7 @@ class Talk190SceneDeviceTest {
                 val timely=first in 1..if(speech==null)12000 else 25000
                 receipt.put("latencyWithinBudget",timely)
                 if(speech!=null){assertTrue("Missing rendered spoken scene answer",player.talkVoice.debugRenderedSamples>10000);receipt.put("speechInput",true).put("renderedSamples",player.talkVoice.debugRenderedSamples).put("recognizedQuestion",player.talkVoice.state.value.lines.lastOrNull{it.role=="user"}?.text)}
+                else assertEquals("Text mode must stay silent", 0L, player.talkVoice.debugRenderedSamples)
                 assertTrue(player.talkVoice.debugSceneFrames>0)
                 if(args.getString("sceneSubtitles")=="off") {
                     assertNull("Talk changed the viewer subtitle choice",withContext(Dispatchers.Main) { player.talkSnapshot().opt("subtitles") }.takeUnless { it == JSONObject.NULL })

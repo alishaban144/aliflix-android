@@ -172,8 +172,8 @@ internal class LocalVideoStore internal constructor(
         }
     }
 
-    suspend fun importSafUris(context: Context, uris: List<Uri>): List<LocalVideoEntry> {
-        if (uris.isEmpty()) return emptyList()
+    suspend fun importSafUris(context: Context, uris: List<Uri>): List<LocalVideoEntry> = refreshMutex.withLock {
+        if (uris.isEmpty()) return@withLock emptyList()
         val imported = withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val added = mutableListOf<LocalVideoEntry>()
@@ -223,7 +223,7 @@ internal class LocalVideoStore internal constructor(
         if (autoEnrich && matcher != null) {
             scheduleEnrichment(imported)
         }
-        return imported
+        imported
     }
 
     suspend fun importEntryForTesting(entry: LocalVideoEntry) {
