@@ -4,6 +4,11 @@ import kotlin.math.*
 
 internal const val SPEECH_HZ = 50
 internal data class SpeechWindow(val start: Double, val speech: DoubleArray)
+
+internal fun List<SpeechWindow>.hasDialogueAfter(positionSeconds: Double): Boolean = any { window ->
+    val first = ((positionSeconds - window.start) * SPEECH_HZ).toInt().coerceIn(0, window.speech.size)
+    window.speech.asSequence().drop(first).filter { it >= 0.6 }.take(SPEECH_HZ).count() == SPEECH_HZ
+}
 internal data class TimingRegion(val firstCue: Int, val offset: Double)
 internal data class AudioSubtitleCorrection(
     val offset: Double, val rate: Double, val confidence: Double,

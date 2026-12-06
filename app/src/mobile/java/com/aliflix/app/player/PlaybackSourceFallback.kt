@@ -1,12 +1,32 @@
 package com.aliflix.app.player
 
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import com.aliflix.app.model.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY)
+
+/** Only retry faults that a fresh connection or manifest can change. */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun refreshablePlaybackFailure(error: Throwable, resolvedStream: Boolean): Boolean =
+    generateSequence(error) { it.cause }.take(8).any { cause ->
+        when (cause) {
+            is HttpDataSource.InvalidResponseCodeException ->
+                cause.responseCode == 408 || cause.responseCode in 500..599 ||
+                    resolvedStream && cause.responseCode in setOf(401, 403, 404, 410)
+            is PlaybackException -> cause.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                cause.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+            is TimeoutCancellationException, is java.net.SocketException, is java.net.SocketTimeoutException,
+            is java.net.UnknownHostException, is java.io.EOFException -> true
+            else -> false
+        }
+    }
 
 internal data class OfficialPlaybackLink(val provider: String, val url: String)
 

@@ -340,6 +340,23 @@ export default {
         });
       } catch (error) { return errorResponse(error); }
     }
+    const watchMatch = /^\/v3\/titles\/(movie|tv)\/([1-9]\d{0,8})\/watch$/.exec(url.pathname);
+    if (watchMatch) {
+      const region = url.searchParams.get('region') || '';
+      if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } });
+      if (!/^[A-Z]{2}$/.test(region)) return json({ error: { code: 'INVALID_REQUEST', retryable: false } }, 400);
+      const type = watchMatch[1] === 'movie' ? 'movie' : 'tv';
+      const id = Number(watchMatch[2]);
+      const key = new URL(url.pathname, url.origin);
+      key.searchParams.set('region', region);
+      try {
+        return await cachedCatalogue(key, METADATA_CACHE, ctx, async () => {
+          await enforceRateLimit(request, env);
+          const tmdb = new TmdbClient(env, 3, request.signal);
+          return { url: await tmdb.titleWatchLink(type, id, region) };
+        });
+      } catch (error) { return errorResponse(error); }
+    }
     const titleMatch = /^\/v3\/titles\/(movie|tv)\/(\d+)$/.exec(url.pathname);
     const seasonMatch = /^\/v3\/tv\/([1-9]\d{0,8})\/seasons(?:\/(\d{1,4}))?$/.exec(url.pathname);
     if (seasonMatch) {

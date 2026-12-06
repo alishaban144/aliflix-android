@@ -246,6 +246,41 @@ class NativeSubtitleRenderingTest {
         }
     }
 
+    @Test fun oneTapEnablesTheStreamsOwnCaptionsWithAutomaticCaptionsOff() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        grantNativeFixtureNetworkPermission()
+        context.getSharedPreferences(com.aliflix.app.data.PlaybackProviderRepository.PREFS_NAME, 0).edit()
+            .putBoolean(com.aliflix.app.data.PlaybackProviderRepository.KEY_AUTO_DISPLAY_SUBTITLES, false).commit()
+        val fixture = instrumentation.context.assets.open("cast-test-embedded.mkv").use { it.readBytes() }
+        NativeBackgroundPlaybackTest.FixtureServer(fixture).use { server ->
+            val request = NativePlaybackRequest(server.url, "video/x-matroska", "https://fixture.aliflix.test/",
+                "Aliflix test", "", "Sync from container", 3000, true, "")
+            val payload = File(context.cacheDir, "native-request-${java.util.UUID.randomUUID()}.json").apply { writeText(request.toJson()) }
+            try {
+                ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
+                    .putExtra("requestFile", payload.name), nativePhoneLaunchOptions()).use { scenario ->
+                    await("In-stream sync available") {
+                        var available = false
+                        scenario.onActivity { available = it.playbackUiState.audioSyncAvailable }
+                        available
+                    }
+                    scenario.onActivity {
+                        assertFalse(NativePlaybackService.embeddedSubtitlesActive)
+                        assertTrue(NativePlaybackService.originalSubtitles().isNullOrBlank())
+                        it.syncWithAudio()
+                        assertTrue(NativePlaybackService.embeddedSubtitlesActive)
+                        assertNull(it.playbackUiState.subtitleError)
+                    }
+                    awaitCaptions(scenario, "EMBEDDED MATCHED CAPTIONS")
+                }
+            } finally {
+                context.stopService(Intent(context, NativePlaybackService::class.java))
+                payload.delete()
+            }
+        }
+    }
+
     @Test fun opacityChangesRenderedPixelsAndSubtitleSettingsSurviveRecreation() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

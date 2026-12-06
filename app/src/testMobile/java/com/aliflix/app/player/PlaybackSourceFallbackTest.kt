@@ -12,6 +12,13 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 
 class PlaybackSourceFallbackTest {
+    @Test fun onlyTransientConnectionsQualifyForProviderRefresh() {
+        assertTrue(refreshablePlaybackFailure(java.net.SocketTimeoutException(), resolvedStream = false))
+        assertTrue(refreshablePlaybackFailure(IllegalStateException(java.net.UnknownHostException()), resolvedStream = true))
+        assertFalse(refreshablePlaybackFailure(NoNativeServersException(), resolvedStream = false))
+        assertFalse(refreshablePlaybackFailure(IllegalArgumentException("Video identity mismatch"), resolvedStream = true))
+    }
+
     @Test fun officialWatchPageBelongsToTheCorrectArrival() {
         val arrival = Media(247620, MediaType.MOVIE, "Arrival", year = "2013")
         assertEquals("https://www.anthillfilms.com/watch/arrival", officialPlaybackLink(PlaybackSelection(arrival))?.url)

@@ -273,7 +273,7 @@ internal object CineJoyNativeCatalog {
             } }, parallelism = 2)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            throw (error as? NoNativeServersException ?: NoNativeServersException())
+            throw (error as? NoNativeServersException ?: NoNativeServersException().apply { initCause(error) })
         }
         withContext(Dispatchers.Main.immediate) { onServer(serverLabel(winner.first)) }
         winner.second

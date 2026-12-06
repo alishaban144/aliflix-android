@@ -253,6 +253,31 @@ export class TmdbClient {
   watchProviders(type: MediaType, region: string): Promise<{ results: TmdbWatchProvider[] }> {
     return this.request(`/watch/providers/${type}`, { language: 'en-US', watch_region: region });
   }
+
+  async titleWatchLink(type: MediaType, id: number, region: string): Promise<string | null> {
+    const offers = await this.request<{ results?: Record<string, {
+      link?: string;
+      flatrate?: TmdbWatchProvider[];
+      free?: TmdbWatchProvider[];
+      ads?: TmdbWatchProvider[];
+      rent?: TmdbWatchProvider[];
+      buy?: TmdbWatchProvider[];
+    }> }>(`/${type}/${id}/watch/providers`, {}, 3600);
+    const market = offers.results?.[region];
+    if (!market?.link || ![market.flatrate, market.free, market.ads, market.rent, market.buy]
+      .some(list => list?.some(provider => provider.provider_id > 0))) return null;
+    try {
+      const link = new URL(market.link);
+      if (link.origin !== 'https://www.themoviedb.org' || link.username || link.password ||
+          !new RegExp(`^/${type}/${id}(?:-[^/]+)?/watch/?$`).test(link.pathname)) return null;
+      link.search = '';
+      link.searchParams.set('locale', region);
+      link.hash = '';
+      return link.href;
+    } catch {
+      return null;
+    }
+  }
   personCombinedCredits(id: number): Promise<TmdbCombinedCredits> {
     return this.request(`/person/${id}/combined_credits`, { language: 'en-US' });
   }

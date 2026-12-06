@@ -197,6 +197,17 @@ class RecommendationAiClient(
         V3TvNetworkFeed.fromJson(JSONObject(getJson("$baseUrl/v3/tv-networks?region=$safeRegion")))
     }
 
+    suspend fun getTitleWatchLink(media: com.aliflix.app.model.Media, region: String): String? = withContext(ioDispatcher) {
+        if (media.id !in 1..999_999_999 || !region.matches(Regex("[A-Z]{2}"))) return@withContext null
+        val path = "${media.type.routeName}/${media.id}"
+        val link = JSONObject(getJson("$baseUrl/v3/titles/$path/watch?region=$region")).optString("url")
+        val uri = runCatching { java.net.URI(link) }.getOrNull() ?: return@withContext null
+        link.takeIf {
+            uri.scheme == "https" && uri.host == "www.themoviedb.org" && uri.userInfo == null &&
+                uri.port == -1 && uri.path.orEmpty().matches(Regex("/$path(?:-[^/]+)?/watch/?"))
+        }
+    }
+
     private suspend fun getJson(url: String): String {
         var lastError: Throwable? = null
         repeat(2) { attempt ->

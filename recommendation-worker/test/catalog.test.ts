@@ -21,6 +21,32 @@ afterEach(() => {
 });
 
 describe('TMDB-backed mobile catalogue routes', () => {
+  it('returns regional viewing links only for the requested movie or series with offers', async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      const match = /^\/3\/(movie|tv)\/(\d+)\/watch\/providers$/.exec(url.pathname);
+      if (!match) throw new Error(`Unexpected URL ${url}`);
+      const [, type, id] = match;
+      return response({ results: {
+        DE: { link: `https://www.themoviedb.org/${type}/${id}-title/watch?locale=US`, rent: [{ provider_id: 8 }] },
+        US: { link: `https://www.themoviedb.org/${type}/${id}/watch`, flatrate: [] },
+        GB: { link: `https://www.themoviedb.org/${type}/999/watch`, ads: [{ provider_id: 9 }] },
+      } });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    for (const [type, id] of [['movie', 550], ['tv', 70523]]) {
+      for (const region of ['DE', 'US', 'GB']) {
+        const request = new Request(`https://worker.test/v3/titles/${type}/${id}/watch?region=${region}`);
+        const result = await worker.fetch(request, env);
+        expect(result.status).toBe(200);
+        expect(await result.json()).toEqual({
+          url: region === 'DE' ? `https://www.themoviedb.org/${type}/${id}-title/watch?locale=DE` : null,
+        });
+      }
+    }
+    expect(fetcher).toHaveBeenCalledTimes(6);
+  });
+
   it('searches canonical movie and TV titles through the Worker for Similar anchors', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));

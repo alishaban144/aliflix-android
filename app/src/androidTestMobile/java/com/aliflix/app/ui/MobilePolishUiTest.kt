@@ -276,6 +276,25 @@ class MobilePolishUiTest {
         compose.onNodeWithText("Retry").assertIsDisplayed()
     }
 
+    @Test fun regionalWatchLinkAppearsForAnyCatalogueTitleWhenInAppRoutesAreExhausted() {
+        val watch = "https://www.themoviedb.org/tv/70523-dark/watch?locale=DE"
+        var link: String? = null
+        var state by mutableStateOf(NativePlayerUi(
+            title = "Dark", error = ONLINE_SOURCES_UNAVAILABLE,
+            playbackSelection = PlaybackSelection(Media(70523, MediaType.TV, "Dark"), 1, 1),
+        ))
+        compose.setContent { AliflixMobileTheme {
+            NativePlayerScreen(state, null, onOpenOfficialPlayback = { link = it })
+        } }
+        compose.onNodeWithText("Where to Watch · JustWatch").assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(regionalWatchLink = watch) }
+        compose.onNodeWithText("Where to Watch · JustWatch").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Retry").assertIsDisplayed()
+        compose.onNodeWithText(ONLINE_SOURCES_UNAVAILABLE).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(watch, link); state = state.copy(error = null, regionalWatchLink = null) }
+        compose.onNodeWithText("Where to Watch · JustWatch").assertDoesNotExist()
+    }
+
     @Test fun downloadQualityChoicesMigrateInlineAndPreserveStreamingQuality() {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         val preferences=context.getSharedPreferences("offline-downloads",android.content.Context.MODE_PRIVATE)

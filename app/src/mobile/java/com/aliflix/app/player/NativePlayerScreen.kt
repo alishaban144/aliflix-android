@@ -215,6 +215,7 @@ internal data class NativePlayerUi(
     val message: String? = null,
     val segments: List<IntroSegment> = emptyList(),
     val playbackSelection: PlaybackSelection? = null,
+    val regionalWatchLink: String? = null,
     val sourceAudioOptions: List<SourceAudioOption> = emptyList(),
     val sourceAudioLanguage: String = "",
     val companionAudioId: String? = null,
@@ -632,6 +633,11 @@ internal fun NativePlayerScreen(
                     if (officialPlayback != null) {
                         FilledTonalButton(onClick = { onOpenOfficialPlayback(officialPlayback.url) }) {
                             Text("Watch on ${officialPlayback.provider}")
+                        }
+                    }
+                    if (chooseSource && officialPlayback == null && state.regionalWatchLink != null) {
+                        FilledTonalButton(onClick = { onOpenOfficialPlayback(state.regionalWatchLink) }) {
+                            Text("Where to Watch · JustWatch")
                         }
                     }
                     Row(

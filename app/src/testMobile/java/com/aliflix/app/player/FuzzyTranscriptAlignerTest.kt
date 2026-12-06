@@ -10,6 +10,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -19,6 +20,15 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 
 class FuzzyTranscriptAlignerTest {
+    @Test
+    fun silentOpeningRetryRequiresNewDialogue() {
+        val dialogue = SpeechWindow(0.0, DoubleArray(8 * SPEECH_HZ) { if (it < 4 * SPEECH_HZ) 0.9 else 0.0 })
+        assertFalse(listOf(dialogue).hasDialogueAfter(4.0))
+        val newScene = SpeechWindow(8.0, DoubleArray(6 * SPEECH_HZ) { if (it < SPEECH_HZ) 0.9 else 0.0 })
+        assertTrue(listOf(dialogue, newScene).hasDialogueAfter(8.0))
+        assertFalse(listOf(newScene).hasDialogueAfter(8.1))
+    }
+
 
     private fun coralineEnglishCues(rate: Double = 1.0, offsetSeconds: Double = 0.0): List<SubtitleCue> {
         val scenes = listOf(
