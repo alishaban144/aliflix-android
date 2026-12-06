@@ -19,6 +19,7 @@ internal data class SyncRequest(
     val maxOffsetSeconds: Double = SubtitleAudioSyncEngine.MAX_OFFSET_SECONDS,
     val allowLocalSceneFallback: Boolean = true,
     val requireWideSpan: Boolean = false,
+    val verifyLargeOffset: Boolean = false,
 )
 
 internal data class SyncResult(
@@ -52,6 +53,7 @@ internal object SubtitleAudioSyncEngine {
     // Similar speech cadences across distant scenes are easy to confuse. Use
     // the wider search only when an independent transcript or reference can anchor it.
     const val UNVERIFIED_OFFSET_RADIUS_SECONDS = 30.0
+    const val VERIFIED_OFFSET_RADIUS_SECONDS = 90.0
     private const val COARSE_HZ = 10
     private const val FINE_HZ = SPEECH_HZ // 50 Hz = 20 ms
     private const val FINE_RADIUS_SECONDS = 2.5
@@ -172,12 +174,19 @@ internal object SubtitleAudioSyncEngine {
             return SyncResult(SyncStatus.NO_DIALOGUE, reason = "no_informative_audio")
         }
 
-        val fitting = if (allPrepared.size <= MAX_FITTING_WINDOWS) allPrepared else {
+        val holdout = if (request.verifyLargeOffset) {
+            if (allPrepared.size < 5 || allPrepared.last().midSeconds - allPrepared.first().midSeconds < 90.0) {
+                return SyncResult(SyncStatus.NO_MATCH, reason = "insufficient_independent_speech")
+            }
+            listOf(allPrepared.first(), allPrepared.last())
+        } else emptyList()
+        val training = allPrepared.filter { it !in holdout }
+        val fitting = if (training.size <= MAX_FITTING_WINDOWS) training else {
             (0 until MAX_FITTING_WINDOWS).map { i ->
-                allPrepared[i * (allPrepared.size - 1) / (MAX_FITTING_WINDOWS - 1)]
+                training[i * (training.size - 1) / (MAX_FITTING_WINDOWS - 1)]
             }
         }
-        val extra = allPrepared.filterNot { w -> fitting.any { it === w } }
+        val extra = training.filterNot { w -> fitting.any { it === w } }
         val shortClip = effectiveDuration < 90.0 || cueSpan < 90.0 ||
             fitting.sumOf { it.durationSeconds } < 30.0
 
@@ -191,11 +200,14 @@ internal object SubtitleAudioSyncEngine {
             radiusSeconds = effectiveRadius,
             shortClip = shortClip,
             requireWideSpan = request.requireWideSpan,
+            holdout = holdout,
             cancelled = cancelled,
         )
         if (globalResult.status == SyncStatus.SYNCED || globalResult.status == SyncStatus.AMBIGUOUS) {
             return globalResult
         }
+
+        if (request.verifyLargeOffset) return globalResult
 
         // Fallback 1: Piecewise edit segmentation when a complete reference exists.
         if (request.completeReference != null && allPrepared.size >= 6) {
@@ -247,6 +259,7 @@ internal object SubtitleAudioSyncEngine {
         radiusSeconds: Double,
         shortClip: Boolean,
         requireWideSpan: Boolean,
+        holdout: List<AnalyzedWindow>,
         cancelled: () -> Unit,
     ): SyncResult {
         val span = if (fitting.size >= 2) fitting.last().midSeconds - fitting.first().midSeconds else 0.0
@@ -314,7 +327,11 @@ internal object SubtitleAudioSyncEngine {
                 )
                 if (evaluated != null) {
                     bestSeenScore = max(bestSeenScore, evaluated.fineScore)
-                    if (verifyExtraWindows(intervals, extra, evaluated.rate, evaluated.offset, cancelled)) {
+                    if (abs(evaluated.offset) > radiusSeconds) continue
+                    if (holdout.isNotEmpty() &&
+                        (abs(evaluated.offset) <= UNVERIFIED_OFFSET_RADIUS_SECONDS ||
+                            evaluated.agreeingCount < 3 || !verifyLargeOffset(intervals, holdout, evaluated, radiusSeconds, cancelled))) continue
+                    if (verifyExtraWindows(intervals, extra, evaluated.rate, evaluated.offset, radiusSeconds, cancelled)) {
                         acceptedModels.add(evaluated)
                     } else {
                         rejections.add("extra_window_contradiction:$rate")
@@ -1217,19 +1234,34 @@ internal object SubtitleAudioSyncEngine {
         )
     }
 
+    private fun verifyLargeOffset(
+        intervals: List<SubtitleCue>,
+        holdout: List<AnalyzedWindow>,
+        model: CandidateModel,
+        radiusSeconds: Double,
+        cancelled: () -> Unit,
+    ): Boolean = holdout.all { window ->
+        cancelled()
+        val curve = computeCoarseCurve(intervals, window, model.rate, radiusSeconds, cancelled)
+        val score = curve.scoreAt(model.offset)
+        curve.isCaptionedAtOffset(model.offset) && score >= 0.40 &&
+            (abs(curve.offsetOf(curve.peakIdx) - model.offset) <= 0.9 || curve.peakScore - score <= 0.04)
+    }
+
     /** Lightweight verification on any windows beyond MAX_FITTING_WINDOWS: reject only on strong contradiction. */
     private fun verifyExtraWindows(
         intervals: List<SubtitleCue>,
         extra: List<AnalyzedWindow>,
         rate: Double,
         offset: Double,
+        radiusSeconds: Double,
         cancelled: () -> Unit,
     ): Boolean {
         if (extra.isEmpty()) return true
         var contradictions = 0
         for (w in extra) {
             cancelled()
-            val coarse = computeCoarseCurve(intervals, w, rate, radiusSeconds = 60.0, cancelled = cancelled)
+            val coarse = computeCoarseCurve(intervals, w, rate, radiusSeconds = radiusSeconds, cancelled = cancelled)
             val local = coarse.scoreAt(offset)
             val alt = coarse.offsetOf(coarse.peakIdx)
             if (coarse.isCaptionedAtOffset(offset) &&

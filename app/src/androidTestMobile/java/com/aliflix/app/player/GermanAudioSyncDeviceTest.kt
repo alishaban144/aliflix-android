@@ -21,7 +21,7 @@ class GermanAudioSyncDeviceTest {
     private val saved = mutableListOf<Pair<android.content.SharedPreferences,Map<String,*>>>()
     @Before fun preservePreferences() {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
-        for(name in listOf(com.aliflix.app.data.PlaybackProviderRepository.PREFS_NAME,"serienstream-audio","native-subtitle-choice")) {
+        for(name in listOf(com.aliflix.app.data.PlaybackProviderRepository.PREFS_NAME,"serienstream-audio","native-subtitle-choice","native-audio-choice")) {
             val prefs=context.getSharedPreferences(name,0);saved.add(prefs to prefs.all.toMap())
         }
     }
@@ -116,6 +116,7 @@ class GermanAudioSyncDeviceTest {
             .putString(com.aliflix.app.data.PlaybackProviderRepository.KEY_PREFERRED_SUBTITLE_LANGUAGE, language.uppercase())
             .putBoolean(com.aliflix.app.data.PlaybackProviderRepository.KEY_AUTO_DISPLAY_SUBTITLES, true).commit()
         context.getSharedPreferences("serienstream-audio", 0).edit().putString(selection.media.key, expectedAudio).commit()
+        context.getSharedPreferences("native-audio-choice", 0).edit().putString("language", expectedAudio).commit()
         context.getSharedPreferences("native-subtitle-choice", 0).edit().clear().putString("language", language).putBoolean("enabled", true).commit()
         val output = File(context.getExternalFilesDir(null), "stream-sync-${selection.media.id}-${selection.episodeNumber}-$language").apply { mkdirs() }
         val observed = java.util.concurrent.atomic.AtomicReference<List<SpeechWindow>>(emptyList())

@@ -67,6 +67,8 @@ class TalkPlayerLaunchDeviceTest {
                             while (withContext(Dispatchers.Main) { (player.playbackController?.currentPosition ?: 0L) < 6216_000L }) delay(40)
                         }
                         val voice = player.talkVoice
+                        val digital = InstrumentationRegistry.getArguments().getString("digitalSpeech") == "true"
+                        if(digital)withContext(Dispatchers.Main){voice.debugEnableDigitalSpeech()}
                         if (node("Talk") == null) {
                             val display = instrumentation.targetContext.resources.displayMetrics
                             tap(display.widthPixels / 3, display.heightPixels / 2)
@@ -87,11 +89,21 @@ class TalkPlayerLaunchDeviceTest {
                         val question = talkValidationFixture("scene-206.pcm").readBytes()
                         val asked = SystemClock.elapsedRealtime()
                         android.util.Log.i("TalkLaunch207", "question ${System.currentTimeMillis()}")
-                        withContext(Dispatchers.Main) { voice.debugInjectMicrophonePcm(question) }
+                        withContext(Dispatchers.Main) {
+                            if(digital)voice.debugSendDigitalSpeech(question) else voice.debugInjectMicrophonePcm(question)
+                        }
+                        val inputEndedAt = SystemClock.elapsedRealtime()
+                        evidence.put("digitalSpeech",digital).put("recordSource",voice.debugAudioSnapshot().optInt("recordSource"))
+                        if(digital)check(evidence.getInt("recordSource")==-1)
                         withTimeout(60_000) {
                             while (voice.debugFirstAudioAt < asked || voice.state.value.sending ||
                                 voice.debugAudioSnapshot().optBoolean("speaking")) delay(55)
                         }
+                        evidence.put("firstAudioMs",voice.debugFirstAudioAt-asked)
+                        evidence.put("firstAudioAfterInputMs",(voice.debugFirstAudioAt-inputEndedAt).coerceAtLeast(0))
+                        evidence.put("tools",JSONObject(voice.debugToolCalls.toMap()))
+                        evidence.put("question",voice.state.value.lines.lastOrNull { it.role=="user" }?.text)
+                        evidence.put("answer",voice.state.value.lines.lastOrNull { it.role=="assistant" }?.text)
                         evidence.put("targets", voice.debugToolCalls["scene_attention_planned_targets"] ?: 0)
                         check(voice.state.value.lines.lastOrNull { it.role == "assistant" }?.text?.isNotBlank() == true)
                         android.util.Log.i("TalkLaunch207", "answer_complete ${System.currentTimeMillis()}")

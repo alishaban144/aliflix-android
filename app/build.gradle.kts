@@ -5,8 +5,8 @@ plugins {
 }
 
 val compatibilityBridge = providers.gradleProperty("aliflix.mobileCompatBridge").orNull == "true"
-val mobileVersionCode = 316
-val mobileVersionName = "3.1.226"
+val mobileVersionCode = 317
+val mobileVersionName = "3.1.227"
 val recommendationBaseUrl = providers.gradleProperty("ALIFLIX_RECOMMENDATION_BASE_URL")
     .orElse("https://aliflix-recommendations.equable-equipment.workers.dev")
     .get()

@@ -1,4 +1,4 @@
-import { configuredGeminiSlots, geminiProjectRequest, hasGeminiCredentials, markGeminiUnavailable, type GeminiKeySlot } from './geminiKeys';
+import { configuredGeminiSlots, geminiProjectRequest, hasGeminiCredentials, markGeminiUnavailable, startGeminiHedges, type GeminiKeySlot } from './geminiKeys';
 import { estimateGeminiInput } from './geminiQuota';
 import type { RecommendationEnv } from './types';
 
@@ -232,7 +232,7 @@ export async function raceGemini4LiveAcrossKeys<T>(
   timeoutMs: number,
   inputTokens: number,
   runAttempt: (socket: WebSocket, attemptSignal: AbortSignal) => Promise<T>,
-  hedgeDelayMs = 650,
+  hedgeDelayMs = 500,
 ): Promise<{ data: T; keySlot: GeminiKeySlot }> {
   if (!hasGeminiCredentials(env)) {
     throw new Gemini4LiveError('LIVE_UNAVAILABLE', 503, 'Gemini credentials not configured');
@@ -264,9 +264,6 @@ export async function raceGemini4LiveAcrossKeys<T>(
           const status = response.status || 503;
           void response.body?.cancel().catch(() => undefined);
           lastError = new Gemini4LiveError(status === 429 ? 'LIVE_QUOTA' : 'LIVE_UNAVAILABLE', status, `Gemini 4 Live HTTP ${status}`);
-          if ([401, 403, 408, 429].includes(status) || status >= 500) {
-            await markGeminiUnavailable(env, slot, GEMINI_LIVE_WS_URL, status);
-          }
           if (![401, 403, 408, 429].includes(status) && status < 500) {
             stopped = true;
             throw lastError;
@@ -280,31 +277,17 @@ export async function raceGemini4LiveAcrossKeys<T>(
       } catch (error) {
         if (signal.aborted) throw error;
         lastError = error;
-        if (error instanceof Gemini4LiveError && (error.status === 429 || error.status >= 500 || error.status === 401 || error.status === 403)) {
+        // Only actual provider quota/auth errors should cool a credential.
+        // A network timeout, invalid answer or local socket abort is retryable.
+        if (error instanceof Gemini4LiveError && [401, 403, 429].includes(error.status)) {
           await markGeminiUnavailable(env, slot, GEMINI_LIVE_WS_URL, error.status);
-          if (error.status === 429) {
-            await markGeminiUnavailable(env, slot, 'https://generativelanguage.googleapis.com/v1beta/auth_tokens', 429);
-          }
         }
       }
     }
     throw lastError;
   };
 
-  let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
-  let releaseHedge: (() => void) | undefined;
-  const attempts: Array<Promise<{ data: T; keySlot: GeminiKeySlot; controller: AbortController }>> = [tryQueue()];
-  if (slots.length > 1) {
-    attempts.push(
-      (hedgeDelayMs > 0
-        ? new Promise<void>(resolve => {
-            releaseHedge = resolve;
-            hedgeTimer = setTimeout(resolve, hedgeDelayMs);
-          })
-        : Promise.resolve()
-      ).then(tryQueue),
-    );
-  }
+  const { attempts, release } = startGeminiHedges(slots.length, hedgeDelayMs, tryQueue);
 
   try {
     const winner = await Promise.any(attempts);
@@ -317,8 +300,7 @@ export async function raceGemini4LiveAcrossKeys<T>(
     throw new Gemini4LiveError('LIVE_UNAVAILABLE', 503, raw instanceof Error ? raw.message : 'Gemini 4 Live failed');
   } finally {
     stopped = true;
-    if (hedgeTimer !== undefined) clearTimeout(hedgeTimer);
-    releaseHedge?.();
+    release();
     for (const c of controllers) {
       if (c !== keepController) c.abort();
     }

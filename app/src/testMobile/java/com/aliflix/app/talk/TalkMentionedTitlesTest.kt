@@ -36,4 +36,9 @@ class TalkMentionedTitlesTest {
         assertEquals(listOf(arrival.key,extra.key),reply.line().titles.map{it.key})
         assertEquals("Compare *Arrival* with *Project Hail Mary*.",reply.line().text)
     }
+    @Test fun spokenSynopsesYieldUnmarkedTitlesAndRetainEditionYears() {
+        assertEquals(listOf("Arrival (2016)", "Interstellar"), talkAnswerTitleNames(
+            "Arrival (2016) follows a linguist. Interstellar is about a voyage through a wormhole.", emptyList(),
+        ))
+    }
 }

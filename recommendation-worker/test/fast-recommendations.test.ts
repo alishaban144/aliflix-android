@@ -56,6 +56,32 @@ it('recovers a spoken turn without counting discarded audio against the structur
  expect(prompts).toHaveLength(2);
  expect(prompts[1]).toContain('recommend_titles');
 });
+it('uses a third live project if two connected projects stall and surfaces just one result',async()=>{
+ const keys=['primary','secondary','tertiary'].map(slot=>slot+'-'+crypto.randomUUID());
+ vi.spyOn(Math,'random').mockReturnValue(0);
+ const prompts:string[]=[];
+ vi.spyOn(globalThis,'fetch').mockImplementation(async (_url,init)=>{
+  const key=new Headers(init?.headers).get('x-goog-api-key')!;
+  const pair=new WebSocketPair();
+  pair[1].accept();
+  pair[1].addEventListener('message',event=>{
+   const message=JSON.parse(String(event.data));
+   if(message.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
+   if(!message.realtimeInput)return;
+   prompts.push(key);
+   if(key===keys[2])pair[1].send(JSON.stringify({toolCall:{functionCalls:[{
+    name:'recommend_titles',args:{candidates:[{title:'Sneakers',year:1992}]},
+   }]}}));
+  });
+  return new Response(null,{status:101,webSocket:pair[0]});
+ });
+ const credentials={...env,CURSOR_SIGNING_SECRET:'test-only',GEMINI_API_KEY:keys[0],GEMINI_API_KEY_SECONDARY:keys[1],GEMINI_API_KEY_TERTIARY:keys[2]};
+ const delivered:string[]=[];
+ const result=await liveRecommendationPicks(credentials,{query:'Technical capers'},AbortSignal.timeout(3000),pick=>delivered.push(pick.title));
+ expect(prompts).toEqual(keys);
+ expect(result.map(pick=>pick.title)).toEqual(['Sneakers']);
+ expect(delivered).toEqual(['Sneakers']);
+});
 it('uses actual Tavily titles during capacity failures, including unknown years for TMDB lookup',()=>{
  const picks=tavilyCandidatePicks('1. **Kingsman: The Secret Service** (2014)\n2. To Catch a Thief (1955)\n- The Grand Budapest Hotel — a stylish comedy',[]);
  expect(picks).toContainEqual({title:'Kingsman: The Secret Service',year:2014});

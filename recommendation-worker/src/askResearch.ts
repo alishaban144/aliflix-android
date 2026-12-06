@@ -1041,7 +1041,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       (this.recommendationWaiters.get(key) || 0) + 1,
     );
     this.controllers.set(job, controller);
-    const progressKey='stable-results-v15:'+key;
+    const progressKey='stable-results-v16:'+key;
     if(onProgress){const listeners=this.progressListeners.get(progressKey)||new Set();listeners.add(onProgress);this.progressListeners.set(progressKey,listeners);const latest=this.latestProgress.get(progressKey);if(latest)onProgress(latest);}
     try {
       if(externalSignal)remaining(externalSignal);
@@ -1082,7 +1082,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   }
   private async build(request: AskRequest, signal: AbortSignal, _editorial=false):Promise<ResearchResult> {
     const started=Date.now();
-    const key='stable-results-v15:'+await digest(generationIdentity(request));
+    const key='stable-results-v16:'+await digest(generationIdentity(request));
     const cached=this.read<ResearchResult>(key);
     if(cached?.results.length)return {...cached,cached:true};
     return this.single(key,async()=>{
@@ -1143,7 +1143,6 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const matched=new Map<number,RecommendationResult>();
       const published:RecommendationResult[]=[];
       const reasons=new Map<number,string>();
-      const catalogueSources=new Map<number,string>();
       const snapshot=()=>published.slice(0,Math.min(24,request.pageSize));
       const lanes=Array.from({length:6},()=>Promise.resolve());
       const pending:Array<{pick:{title:string;year:number;id?:number;why?:string};index:number}>=[];
@@ -1155,7 +1154,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         if(!passesHardFilters(c,filters))return;
         remaining(signal);
         if(published.some(v=>v.tmdbId===m.tmdbId))return;
-        const accepted={...m,finalScore:0,matchReasons:reasons.has(index)?[reasons.get(index)!]:[],retrievalSources:[...(catalogueSources.has(index)?[catalogueSources.get(index)!]:[]),...research.evidence.map(e=>e.url)]};
+        const accepted={...m,finalScore:0,matchReasons:reasons.has(index)?[reasons.get(index)!]:[],retrievalSources:[...new Set([`https://www.themoviedb.org/${request.mediaType}/${m.tmdbId}`,...research.evidence.map(e=>e.url)])]};
         matched.set(index,accepted);published.push(accepted);
         usage.firstResultsMs??=Date.now()-started;
         const progress={results:snapshot(),metrics:{...usage,elapsedMs:Date.now()-started},inProgress:true};
@@ -1164,7 +1163,9 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const flush=()=>{
         scheduled=false;
         while(pending.length){
-          const batch=pending.splice(0,4),lane=batchNumber++%lanes.length;
+          // The first ranked identities should not wait for a slow search in
+          // the same batch. The remaining lookups still share resolver calls.
+          const batch=pending.splice(0,batchNumber<3?1:4),lane=batchNumber++%lanes.length;
           lanes[lane]=lanes[lane].then(async()=>{
             remaining(signal);
             const shard=await digest(batch.map(v=>v.pick));
@@ -1176,7 +1177,6 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       };
       const enqueue=(pick:{title:string;year:number;id?:number;why?:string},index:number)=>{
         if(pick.why)reasons.set(index,pick.why);
-        if(pick.id)catalogueSources.set(index,`https://www.themoviedb.org/${request.mediaType}/${pick.id}`);
         pending.push({pick,index});if(!scheduled){scheduled=true;queueMicrotask(flush);}
       };
       let picks:Array<{title:string;year:number;why?:string}>=[];
@@ -1222,7 +1222,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       usage.generated=picks.length;
       flush();await Promise.allSettled(lanes);
       remaining(signal);
-      const results=snapshot();
+      const results=[...matched.entries()].sort(([a],[b])=>a-b).map(([,result])=>result).slice(0,Math.min(24,request.pageSize));
       usage.elapsedMs=Date.now()-started;usage.firstResultsMs??=usage.elapsedMs;usage.verified=results.length;usage.accepted=results.length;
       const value:ResearchResult={results,metrics:usage,cached:false,...(request.candidateHints?.length?{researchBrief:{answer:research.answer?.slice(0,1200),excerpts:research.evidence.slice(0,5).map(v=>({title:v.title,url:v.url,text:v.text.slice(0,700)}))}}:{})};
       if(results.length)this.put(key,value,usage.pipeline==='tavily-tmdb'?300000:DAY);

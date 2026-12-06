@@ -53,6 +53,16 @@ internal fun talkAnswerTitleNames(text:String,known:List<TalkTitleCard>):List<St
     Regex("(?:like|including|such as|try|watch|recommend) +((?:[A-Z][\\p{L}\\p{N}'’:-]*|(?:The|A|An))(?: +(?:[A-Z][\\p{L}\\p{N}'’:-]*|and|of|the|a|in|to)){1,8})").findAll(text).forEach{
         found+=it.groups[1]!!.range.first to it.groupValues[1].trim()
     }
+    // Spoken transcripts have no reliable emphasis markup. A film as the
+    // subject of a synopsis or a title followed by its year is still a candidate.
+    val proper = """[\p{Lu}\p{N}][\p{L}\p{N}'’:-]*"""
+    val title = """$proper(?: +(?:$proper|and|of|the|a|in|to|on|for|und|der|die|das)){0,8}?"""
+    Regex("""(?:^|[.!?]\s+|\n)(?:[-•] +)?($title)(?: +\(((?:18|19|20)\d{2})\))? +(?=(?i:follows|stars|is about|tells the story|chronicles|handelt|erzählt)\b)""")
+        .findAll(text).forEach { match ->
+            val name = match.groupValues[1]
+            val year = match.groupValues[2]
+            found += match.groups[1]!!.range.first to if (year.isEmpty()) name else "$name ($year)"
+        }
     return found.sortedBy{it.first}.map{it.second}.distinctBy{it.lowercase(java.util.Locale.ROOT)}.take(24)
 }
 

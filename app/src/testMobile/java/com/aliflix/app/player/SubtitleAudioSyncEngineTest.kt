@@ -70,6 +70,23 @@ class SubtitleAudioSyncEngineTest {
         }
     }
 
+    @Test fun aLargeOffsetNeedsBothUnseenScenesToConfirmTheClock() {
+        val cues = filmCues(seed = 202L)
+        for (offset in listOf(-57.35, 44.65)) {
+            val windows = renderWindows(cues, offset)
+            val request = SyncRequest(cues, windows, mediaDurationSeconds = 5400.0,
+                maxOffsetSeconds = SubtitleAudioSyncEngine.VERIFIED_OFFSET_RADIUS_SECONDS,
+                allowLocalSceneFallback = false, verifyLargeOffset = true)
+            val verified = SubtitleAudioSyncEngine.align(request)
+            assertEquals(verified.toString(), SyncStatus.SYNCED, verified.status)
+            assertEquals(offset, requireNotNull(verified.correction).offset, .15)
+
+            val mixed = windows.dropLast(1) + renderWindows(cues, offset + 8.0, starts = listOf(windows.last().start))
+            assertNull(SubtitleAudioSyncEngine.align(request.copy(windows = mixed)).correction)
+            assertNull(SubtitleAudioSyncEngine.align(request.copy(windows = windows.take(4))).correction)
+        }
+    }
+
     @Test fun parabolicSubBinRefinementAchievesSubFiftyMillisecondPrecision() {
         val cues = filmCues(seed = 202L)
         for (expected in listOf(-3.13, 0.07, 5.49, -11.83)) {

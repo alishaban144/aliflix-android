@@ -19,23 +19,37 @@ import java.io.File
 class RealFilmQuickSyncDeviceTest {
     @Test fun realFilmSynchronizesFromItsSilentOpeningAndFromPlaybackHistory() = verify(false)
     @Test fun secondFilmWithEarlySubtitlesSynchronizes() = verify(true)
+    @Test fun sintelCaptionsSynchronizeAcrossTheDialogue() = verify(false, sintel = true)
     @Test fun wrongFilmSubtitlesNeverReportSuccess() = verify(false, wrong = true)
     @Test fun repeatedSubtitlePatternsNeverReportSuccess() = verify(false, repetitive = true)
-    private fun verify(second: Boolean, wrong: Boolean = false, repetitive: Boolean = false) {
+    private fun verify(second: Boolean, wrong: Boolean = false, repetitive: Boolean = false, sintel: Boolean = false) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("physicalQuickSync") == "true")
         grantNativeFixtureNetworkPermission()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = requireNotNull(context.getExternalFilesDir(null))
-        val truth = parseTimedTextSubtitleCues(File(root, if (second) "ED-en.srt" else "TOS-en.srt").readText())
-        assertTrue(truth.size >= 70)
-        val delay = if (second) -4.5 else 7.25
+        val fixture = when {
+            sintel -> Triple(2147482986, "Sintel", "Sintel-en.srt")
+            second -> Triple(2147482987, "Elephants Dream", "ED-en.srt")
+            else -> Triple(2147482988, "Tears of Steel", "TOS-en.srt")
+        }
+        val truth = parseTimedTextSubtitleCues(File(root, fixture.third).readText())
+        assertTrue(truth.size >= if (sintel) 25 else 70)
+        val delay = InstrumentationRegistry.getArguments().getString("captionOffset")?.toDoubleOrNull()
+            ?: if (second) -4.5 else 7.25
+        val warmOnly = InstrumentationRegistry.getArguments().getString("warmOnly") == "true"
         val input = if (wrong) parseTimedTextSubtitleCues(File(root, "ED-en.srt").readText())
             else if (repetitive) (0..180).map { SubtitleCue(it * 3.0, it * 3.0 + 1.5, "Repeated dialogue") } else truth
         val target = input.map { it.copy(startSeconds = it.startSeconds + delay, endSeconds = it.endSeconds + delay) }
-        val selection = PlaybackSelection(Media(if (second) 2147482987 else 2147482988, MediaType.MOVIE, if (second) "Elephants Dream — real film sync validation" else "Tears of Steel — real film sync validation"))
-        val secondServer = if (second) NativeBackgroundPlaybackTest.FixtureServer(File(root, "ed-dialogue.mp4").readBytes()) else null
+        val selection = PlaybackSelection(Media(fixture.first, MediaType.MOVIE, fixture.second+" — real film sync validation"))
+        val localVideo = when {
+            sintel -> "sintel-dialogue.mp4"
+            second -> "ed-dialogue.mp4"
+            else -> null
+        }
+        val secondServer = localVideo?.let { NativeBackgroundPlaybackTest.FixtureServer(File(root, it).readBytes()) }
         val request = NativePlaybackRequest(
-            if (second) requireNotNull(secondServer).url else "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov", if (second) "video/mp4" else "video/quicktime",
+            secondServer?.url ?: "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov",
+            if (secondServer!=null) "video/mp4" else "video/quicktime",
             "https://mango.blender.org/", "Aliflix", "", selection.media.title, 0, true,
             nativeSubtitlesVtt(subtitleCuesJson(target), 0.0), selectionJson = selection.nativeJson(), subtitleLanguage = "en",
         )
@@ -48,7 +62,7 @@ class RealFilmQuickSyncDeviceTest {
                     ready = it.playbackUiState.audioSyncAvailable && it.playbackController?.isPlaying == true
                 }; ready }
                 val original = requireNotNull(NativePlaybackService.originalSubtitles())
-                report.writeText("film=${if (second) "Elephants Dream" else "Tears of Steel"},normalSpeed=true\n")
+                report.writeText("film=${fixture.second},offsetInjected=$delay,normalSpeed=true\n")
                 fun checkSync(cold: Boolean, expectMatch: Boolean) {
                     var began = 0L
                     var discontinuities = 0
@@ -59,13 +73,13 @@ class RealFilmQuickSyncDeviceTest {
                     }
                     scenario.onActivity {
                         val player = requireNotNull(it.playbackController)
-                        if (cold && !second) assertTrue("Tap before the first spoken cue", player.currentPosition < truth.first().startSeconds * 1000)
+                        if (cold && !second && !sintel && !warmOnly) assertTrue("Tap before the first spoken cue", player.currentPosition < truth.first().startSeconds * 1000)
                         it.resetSubtitleSync()
                         player.addListener(listener)
                         began = android.os.SystemClock.elapsedRealtime()
                         it.syncWithAudio()
                     }
-                    await("Bounded real-film sync", if (cold || !expectMatch) 30_000 else 12_000) {
+                    await("Bounded real-film sync", if (cold || !expectMatch || kotlin.math.abs(delay)>30) 30_000 else 12_000) {
                         var done = false
                         scenario.onActivity { done = it.playbackUiState.audioSyncState in listOf("Synced", "No dialogue", "Retry") }
                         done
@@ -79,13 +93,16 @@ class RealFilmQuickSyncDeviceTest {
                             assertTrue(it.playbackUiState.audioSyncApplied)
                             val key = subtitleCorrectionKey(requireNotNull(NativePlaybackService.activeRequest), selection.key, original,
                                 stableAudioTrackKey(NativePlaybackService.selectedAudioFingerprint()))
-                            val correction = requireNotNull(SubtitleCorrectionStore(context).get(key))
+                            val correction = requireNotNull(it.appliedSubtitleCorrection)
+                            val stored = SubtitleCorrectionStore(context).get(key)
+                            if (correction.model in setOf("asr_fuzzy_local", "local_scene")) assertNull(stored)
+                            else assertEquals(correction, stored)
                             assertEquals(-delay, correction.offset, .6)
                             assertEquals(1.0, correction.rate, .0001)
                             assertTrue(requireNotNull(it.playbackController).isPlaying)
                             assertEquals(0, discontinuities)
                             assertEquals(0, buffers)
-                            report.appendText("offset=${correction.offset},rate=${correction.rate},score=${correction.confidence}\n")
+                            report.appendText("offset=${correction.offset},rate=${correction.rate},score=${correction.confidence},model=${correction.model}\n")
                         } else {
                             assertNotEquals("Wrong/ambiguous dialogue was accepted", "Synced", status)
                             assertFalse(it.playbackUiState.audioSyncApplied)
@@ -96,9 +113,11 @@ class RealFilmQuickSyncDeviceTest {
                         assertFalse(it.playbackUiState.audioSyncApplied)
                     }
                 }
-                if (!wrong && !repetitive) checkSync(cold = true, expectMatch = true)
-                await("Real dialogue history arrives", 100_000) { var heard = false; scenario.onActivity {
-                    heard = (it.playbackController?.currentPosition ?: 0) >= 85_000
+                if (!wrong && !repetitive && !warmOnly) checkSync(cold = true, expectMatch = true)
+                val warmStart = if (sintel) 130_000L else 0L
+                if (warmStart>0L) scenario.onActivity { it.playbackController?.seekTo(warmStart) }
+                await("Real dialogue history arrives", 120_000) { var heard = false; scenario.onActivity {
+                    heard = (it.playbackController?.currentPosition ?: 0) >= warmStart+85_000
                 }; heard }
                 checkSync(cold = false, expectMatch = !wrong && !repetitive)
             }

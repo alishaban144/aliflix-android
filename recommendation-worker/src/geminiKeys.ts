@@ -111,6 +111,19 @@ export async function fetchGemini(env: GeminiCredentials, url: string, init: Gem
  return (await geminiProjectRequest(env, url, init)).response;
 }
 
+/** Starts a backup only while earlier candidates are still pending. */
+export function startGeminiHedges<T>(count: number, delayMs: number, attempt: () => Promise<T>) {
+ const waiting: Array<() => void> = [];
+ const attempts = Array.from({length: Math.min(3, count)}, (_, lane) => {
+  if (!lane || delayMs <= 0) return attempt();
+  return new Promise<void>(resolve => {
+   const timer = setTimeout(resolve, lane * delayMs);
+   waiting.push(() => { clearTimeout(timer); resolve(); });
+  }).then(attempt);
+ });
+ return { attempts, release: () => waiting.forEach(wake => wake()) };
+}
+
 type GeminiGenerationResult<T> = {data: T; keySlot?: GeminiKeySlot} | {response: Response};
 
 /** Race replayable generation requests under one deadline. Only a fully
@@ -119,7 +132,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
  init: GeminiRequestInit & {body: string}, decode: (response: Response) => Promise<T>,
  excluded: GeminiKeySlot[] = [],
  retain: (promise: Promise<unknown>)=>void = waitUntil,
- hedgeDelayMs = 900,
+ hedgeDelayMs = 650,
 ): Promise<GeminiGenerationResult<T>> {
  const eligible = configuredGeminiSlots(env).filter(slot => !excluded.includes(slot));
  const slots = rotateCandidates(eligible);
@@ -170,11 +183,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
   throw Error('No Gemini project produced a usable response');
  };
 
- let hedge: ReturnType<typeof setTimeout> | undefined;
- let startHedge: (()=>void) | undefined;
- const attempts = [attemptAvailableProjects(), hedgeDelayMs > 0
-  ? new Promise<void>(resolve=>{startHedge=resolve;hedge=setTimeout(resolve,hedgeDelayMs);}).then(attemptAvailableProjects)
-  : attemptAvailableProjects()];
+ const { attempts, release } = startGeminiHedges(eligible.length, hedgeDelayMs, attemptAvailableProjects);
  try {
   const winner = await Promise.any(attempts);
   keep = winner.controller;
@@ -188,8 +197,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
   return {response: failure.response};
  } finally {
   stopped = true;
-  if (hedge !== undefined) clearTimeout(hedge);
-  startHedge?.();
+  release();
   for (const controller of controllers) if (controller !== keep) controller.abort();
   retain(Promise.allSettled(attempts));
  }

@@ -53,6 +53,19 @@ internal class TalkCatalogue(private val known:()->TalkCardContext) {
             }
         }
     }
+    suspend fun findMention(name: String): TalkTitleCard? {
+        val year = Regex("\\s*\\(((?:18|19|20)\\d{2})\\)$").find(name)
+        val title = if(year==null) name else name.substring(0,year.range.first).trim()
+        fun normalize(value: String) = java.text.Normalizer.normalize(value,java.text.Normalizer.Form.NFKD)
+            .lowercase(java.util.Locale.ROOT).filter(Char::isLetterOrDigit)
+        val normalized = normalize(title)
+        if(normalized.isEmpty())return null
+        return find(name).singleOrNull { card ->
+            (year==null||card.year==year.groupValues[1]) &&
+                listOfNotNull(card.title,card.originalTitle).any { normalize(it)==normalized }
+        }
+    }
+
     suspend fun cards(args:JSONObject):List<TalkTitleCard> {
         if(args.optBoolean("restore"))return known().group
         val names=args.optJSONArray("titles")
