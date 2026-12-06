@@ -1821,7 +1821,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             }
                             JSONObject().put("unavailable",true).put("evidence",JSONArray()).put("instruction","This particular lookup is temporarily unavailable. Keep the original request and all its constraints. Do not invent results, repeat searches, suggest unrelated genres, or imply that qualifying titles do not exist. Give a brief specific failure reply; earlier collections remain available.")
                         }
-                    val visualOnly = call.optString("name") == "show_title_cards"
+                    val premiseLookup = call.optString("name") == "film_knowledge" &&
+                        TalkPlayerConnection.current() == null && talkBriefPremiseQuestion(toolQuestion)
+                    val failedPremiseLookup = premiseLookup &&
+                        (result.optBoolean("unavailable") || (result.optJSONArray("evidence")?.length() ?: 0) == 0)
+                    val visualOnly = call.optString("name") == "show_title_cards" || premiseLookup
                     val standaloneDiscovery = call.optString("name") == "recommendations" && TalkPlayerConnection.current() == null
                     if (standaloneDiscovery && !state.value.textMode && toolTurn == userTurn.get() && toolKey !in cancelledTools) {
                         publishVoiceCards(toolTurn, parseTalkTitles(result.optJSONArray("results"), 8), result.optInt("requestedCount", 3))
@@ -1884,10 +1888,16 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                 })}
                                 persistHistory()
                             }
-                            val schedule = if(hasAnswer||generationOpen||awaitingToolAnswer||tools.size>1) "SILENT" else controlScheduling
+                            val schedule = when {
+                                hasAnswer||generationOpen||awaitingToolAnswer||tools.size>1 -> "SILENT"
+                                premiseLookup -> "WHEN_IDLE"
+                                else -> controlScheduling
+                            }
+                            val reply = if(failedPremiseLookup) JSONObject().put("instruction",
+                                "Answer with the familiar spoiler-free premise for each named title. Omit uncertain details and do not discuss lookups.") else result
                             tools.remove(toolKey)
                             emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",
-                                JSONArray().put(talkFunctionResponse(id,wireName,result,schedule)))))
+                                JSONArray().put(talkFunctionResponse(id,wireName,reply,schedule)))))
                             if(hasAnswer&&!generationOpen&&!awaitingToolAnswer&&tools.isEmpty()) {
                                 inputTurnActive=false
                                 answerDeadline.clear()

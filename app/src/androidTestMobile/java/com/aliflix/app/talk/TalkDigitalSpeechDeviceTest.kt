@@ -47,6 +47,9 @@ class TalkDigitalSpeechDeviceTest {
                     error("No spoken answer with both posters")
                 }
                 assertEquals(setOf(329865,157336), answer.titles.map { it.id }.toSet())
+                val responseLines=voice.state.value.lines.dropWhile { it.role!="user" }.filter { it.role=="assistant" }
+                assertEquals(responseLines.joinToString { it.text }, 1, responseLines.size)
+                assertFalse(Regex("(?i)\b(?:lookup|hit a snag|try again|unavailable)\b").containsMatchIn(answer.text))
                 assertTrue(voice.state.value.lines.last { it.role == "user" }.text.contains("Interstellar", ignoreCase = true))
                 assertEquals(-1, voice.debugAudioSnapshot().getInt("recordSource"))
                 report.put("answer", answer.text).put("cards", JSONArray(answer.titles.map { it.json() }))

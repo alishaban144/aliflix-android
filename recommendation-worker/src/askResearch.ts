@@ -57,7 +57,7 @@ type AskRequest = z.infer<typeof AskRequestSchema>;
 // Equivalent legacy provider aliases share research. The actual Hydrogen
 // pipeline has its own result identity so older cached results cannot win.
 export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined});
-export const ASK_RESULT_CACHE_PREFIX = 'stable-results-v16:';
+export const ASK_RESULT_CACHE_PREFIX = 'stable-results-v17:';
 const usesGemini4Live=(request:AskRequest)=>!request.candidateHints?.length;
 export function catalogueDiscoveryPlan(query: string) {
   const runtime = /\b(?:under|less than|at most|max(?:imum)?|no longer than)\s+\d{1,3}\s*(?:minutes?|mins?|hours?|hrs?|h)\b/gi;
@@ -1204,6 +1204,34 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           usage.generationProject=generation.keySlot;
           usage.geminiCalls=1;
           if(!streamedAny)picks.forEach(enqueue);
+          if (input.count>=12 && picks.length<12) {
+            const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+            const seen = new Set(picks.map(pick=>titleKey(pick.title)));
+            const add = (pick: {title:string;year:number;why?:string;id?:number}) => {
+              const name=titleKey(pick.title);
+              if (picks.length>=input.count||seen.has(name)) return;
+              seen.add(name);
+              enqueue(pick,picks.length);
+              picks.push(pick);
+            };
+            if (request.mode==='similar') relatedRows.forEach(add);
+            if (picks.length<12) {
+              const alreadySelected=picks.map(({title,year})=>({title,year}));
+              const remainingCount=input.count-picks.length;
+              const supplements=await Promise.all([
+                'Strong overlooked titles across earlier decades',
+                'Strong distinct matches across countries and styles',
+              ].map(curationFocus=>gemini4LiveRecommendationPicks(this.env,
+                {...input,count:Math.min(12,remainingCount),alreadySelected,curationFocus},
+                AbortSignal.any([signal,AbortSignal.timeout(4500)]))
+                .catch(()=>undefined)));
+              for (const supplement of supplements) {
+                if (!supplement) continue;
+                usage.geminiCalls++;
+                supplement.picks.forEach(add);
+              }
+            }
+          }
         }
       }
       catch(error){

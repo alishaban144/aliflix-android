@@ -24,6 +24,12 @@ internal fun talkDiscoveryQuestion(question:String,hasRecommendations:Boolean=fa
     return hasRecommendations&&Regex("^(?:something|anything|more like those)\\b.*\\b(?:less|more|lighter|darker|similar|like)\\b").containsMatchIn(text)
 }
 
+internal fun talkBriefPremiseQuestion(question: String): Boolean {
+    val first = question.substringBefore('?').trim()
+    return Regex("(?i)^what (?:is|are|was|were) .{2,160} about$").matches(first) &&
+        !Regex("(?i)\b(?:episode|scene|ending|scene by scene|spoilers?)\b").containsMatchIn(first)
+}
+
 internal fun talkRecommendationArgs(question:String)=JSONObject().put("query",question.take(1600))
     .put("mediaType",if(Regex("(?i)\\b(?:series|tv|television|shows)\\b|مسلسلات|serien").containsMatchIn(question))"tv" else "movie")
     .put("candidates",JSONArray())
