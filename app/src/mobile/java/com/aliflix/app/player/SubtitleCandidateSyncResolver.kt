@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.abs
 
 /**
@@ -191,8 +193,9 @@ internal object SubtitleCandidateSyncResolver {
         cancelled: () -> Unit = {},
         knownCandidates: List<SubtitleTrack> = emptyList(),
         candidateBudgetMs: () -> Long = { 6_000L },
+        fetchProviderCandidates: (suspend () -> List<SubtitleTrack>)? = null,
     ): Resolution? {
-        val sameLang = spokenLanguage.isNullOrBlank() ||
+        val sameLang = !spokenLanguage.isNullOrBlank() &&
             canonicalSubtitleLanguageCode(captionLanguage).equals(
                 canonicalSubtitleLanguageCode(spokenLanguage),
                 ignoreCase = true,
@@ -227,7 +230,8 @@ internal object SubtitleCandidateSyncResolver {
         withTimeoutOrNull(candidateBudgetMs().coerceIn(0L, 6_000L)) {
             if (canonicalCaption.isBlank()) return@withTimeoutOrNull
             val downloads = channelFlow {
-                val queued = mutableSetOf<String>()
+                val queued = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val capacity = Semaphore(4)
                 fun enqueue(tracks: List<SubtitleTrack>, limit: Int) {
                     tracks.asSequence().filter { track ->
                         canonicalSubtitleLanguageCode(track.languageCode) == canonicalCaption &&
@@ -238,7 +242,7 @@ internal object SubtitleCandidateSyncResolver {
                     }.take(limit).forEach { track ->
                         launch {
                             val cues = try {
-                                withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty()
+                                capacity.withPermit { withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty() }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
@@ -249,14 +253,18 @@ internal object SubtitleCandidateSyncResolver {
                     }
                 }
                 enqueue(knownCandidates, 4)
-                val fresh = try {
-                    withTimeoutOrNull(4_000) { fetchSameLanguageCandidates() }.orEmpty()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    emptyList()
+                for (lookup in listOfNotNull(fetchSameLanguageCandidates, fetchProviderCandidates)) {
+                    launch {
+                        val fresh = try {
+                            withTimeoutOrNull(4_000) { lookup() }.orEmpty()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        enqueue(fresh, if (fetchProviderCandidates == null) 4 else 3)
+                    }
                 }
-                enqueue(fresh, 8 - queued.size)
             }.buffer(8)
             downloads.firstOrNull { (track, cues) ->
                 cancelled()

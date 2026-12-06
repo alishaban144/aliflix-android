@@ -289,6 +289,52 @@ class FuzzyTranscriptAlignerTest {
     }
 
     @Test
+    fun emptyPlayerUsesVerifiedProviderCaptionWhenCatalogueAndOtherFilesFail() = runBlocking {
+        fun track(token: String, language: String = "de") =
+            SubtitleTrack(token, language, "", "", "$token.srt", false, "srt", null, token)
+
+        val missing = track("missing")
+        val mislabeled = track("mislabeled")
+        val english = track("english", "en")
+        val verified = track("verified")
+        val germanCues = coralineGermanCues(offsetSeconds = 12.3) + (0..40).map { index ->
+            val start = 1200.0 + index * 75.0
+            SubtitleCue(start, start + 3.0, "Zusätzlicher deutscher Dialog im Palast")
+        }
+        val resolution = SubtitleCandidateSyncResolver.resolveWithCandidateSwitching(
+            activeCues = emptyList(),
+            activeTrackToken = null,
+            captionLanguage = "de",
+            spokenLanguage = "de",
+            mediaDurationSeconds = 6036.0,
+            selection = PlaybackSelection(Media(14836, MediaType.MOVIE, "Coraline", year = "2009")),
+            whisperClips = listOf(
+                wordsFromLine(260.0, "Sei nicht beleidigt aber hinter der kleinen Tapetentür lauert Gefahr Straße frei Coraline"),
+                wordsFromLine(2580.0, "Fräulein Spink schenkte mir den grünen Lochstein gegen unsichtbare Geisterkinder"),
+            ),
+            whisperWindows = emptyList(),
+            acousticWindows = emptyList(),
+            verifiedRefs = emptyList(),
+            existingReferences = emptyList(),
+            positionSeconds = 265.0,
+            knownCandidates = listOf(missing, mislabeled, english),
+            fetchSameLanguageCandidates = { awaitCancellation() },
+            fetchProviderCandidates = { listOf(missing, verified) },
+            downloadTrack = { candidate ->
+                when (candidate) {
+                    missing -> error("HTTP 404")
+                    mislabeled -> coralineEnglishCues()
+                    english -> throw AssertionError("Wrong-language listing was downloaded")
+                    else -> germanCues
+                }
+            },
+        )
+        assertEquals(verified, resolution?.switchedTrack)
+        assertEquals(germanCues, resolution?.switchedCues)
+        assertEquals(12.3, requireNotNull(resolution?.result?.correction).offset, 1.5)
+    }
+
+    @Test
     fun wrongMovieAndCommonFillerTranscriptsHaveZeroFalsePositives() {
         val coralineEn = coralineEnglishCues()
         val coralineDe = coralineGermanCues()

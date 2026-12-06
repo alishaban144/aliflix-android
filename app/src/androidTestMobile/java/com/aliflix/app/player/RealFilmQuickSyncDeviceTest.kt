@@ -6,10 +6,13 @@ import androidx.media3.common.Player
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.aliflix.app.AliflixApplication
+import com.aliflix.app.data.PlaybackProviderRepository
 import com.aliflix.app.model.*
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 /** Real film, original published captions, normal-speed selected decoded audio.
@@ -22,7 +25,14 @@ class RealFilmQuickSyncDeviceTest {
     @Test fun sintelCaptionsSynchronizeAcrossTheDialogue() = verify(false, sintel = true)
     @Test fun wrongFilmSubtitlesNeverReportSuccess() = verify(false, wrong = true)
     @Test fun repeatedSubtitlePatternsNeverReportSuccess() = verify(false, repetitive = true)
-    private fun verify(second: Boolean, wrong: Boolean = false, repetitive: Boolean = false, sintel: Boolean = false) {
+    @Test fun oneTapDownloadsVerifiedCaptionsFromAnEmptyPlayer() = verify(false, download = true)
+    private fun verify(
+        second: Boolean,
+        wrong: Boolean = false,
+        repetitive: Boolean = false,
+        sintel: Boolean = false,
+        download: Boolean = false,
+    ) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("physicalQuickSync") == "true")
         grantNativeFixtureNetworkPermission()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -35,7 +45,11 @@ class RealFilmQuickSyncDeviceTest {
         val truth = parseTimedTextSubtitleCues(File(root, fixture.third).readText())
         assertTrue(truth.size >= if (sintel) 25 else 70)
         val delay = InstrumentationRegistry.getArguments().getString("captionOffset")?.toDoubleOrNull()
-            ?: if (second) -4.5 else 7.25
+            ?: when {
+                download -> 0.0
+                second -> -4.5
+                else -> 7.25
+            }
         val warmOnly = InstrumentationRegistry.getArguments().getString("warmOnly") == "true"
         val input = if (wrong) parseTimedTextSubtitleCues(File(root, "ED-en.srt").readText())
             else if (repetitive) (0..180).map { SubtitleCue(it * 3.0, it * 3.0 + 1.5, "Repeated dialogue") } else truth
@@ -47,21 +61,46 @@ class RealFilmQuickSyncDeviceTest {
             else -> null
         }
         val secondServer = localVideo?.let { NativeBackgroundPlaybackTest.FixtureServer(File(root, it).readBytes()) }
+        val captionOrigin = "https://download.blender.org/demo/movies/ToS/subtitles"
+        val candidateCaptions = if (download) JSONArray().apply {
+            for (file in listOf("missing-track.srt", "TOS-en.srt")) {
+                put(JSONObject().put("language", "en").put("file", "$captionOrigin/$file"))
+            }
+        }.toString() else ""
         val request = NativePlaybackRequest(
             secondServer?.url ?: "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov",
             if (secondServer!=null) "video/mp4" else "video/quicktime",
             "https://mango.blender.org/", "Aliflix", "", selection.media.title, 0, true,
-            nativeSubtitlesVtt(subtitleCuesJson(target), 0.0), selectionJson = selection.nativeJson(), subtitleLanguage = "en",
+            if (download) "" else nativeSubtitlesVtt(subtitleCuesJson(target), 0.0),
+            selectionJson = selection.nativeJson(), subtitleLanguage = "en", sourceSubtitleOptions = candidateCaptions,
         )
         val payload = File(context.cacheDir, "native-request-${java.util.UUID.randomUUID()}.json").apply { writeText(request.toJson()) }
-        val report = File(root, if (wrong) "quick-sync-wrong-title-device.txt" else if (repetitive) "quick-sync-repeated-device.txt" else if (second) "quick-sync-second-film-device.txt" else "quick-sync-real-film-device.txt")
+        val report = File(root, when {
+            download -> "quick-sync-download-device.txt"
+            wrong -> "quick-sync-wrong-title-device.txt"
+            repetitive -> "quick-sync-repeated-device.txt"
+            second -> "quick-sync-second-film-device.txt"
+            else -> "quick-sync-real-film-device.txt"
+        })
+        val preferences = context.getSharedPreferences(PlaybackProviderRepository.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        val autoDisplayKey = PlaybackProviderRepository.KEY_AUTO_DISPLAY_SUBTITLES
+        val languageKey = PlaybackProviderRepository.KEY_PREFERRED_SUBTITLE_LANGUAGE
+        val previousAutoDisplay = preferences.all[autoDisplayKey] as? Boolean
+        val previousLanguage = preferences.getString(languageKey, null)
         try {
+            if (download) preferences.edit().putBoolean(autoDisplayKey, false).putString(languageKey, "EN").commit()
             ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
                 .putExtra("requestFile", payload.name), nativePhoneLaunchOptions()).use { scenario ->
                 await("Real film playback ready", 60_000) { var ready = false; scenario.onActivity {
                     ready = it.playbackUiState.audioSyncAvailable && it.playbackController?.isPlaying == true
                 }; ready }
-                val original = requireNotNull(NativePlaybackService.originalSubtitles())
+                var original = NativePlaybackService.originalSubtitles()
+                if (download) {
+                    assertTrue(original.isNullOrBlank())
+                    scenario.onActivity { assertNull(it.playbackUiState.activeSubtitleTrack) }
+                } else {
+                    assertNotNull(original)
+                }
                 report.writeText("film=${fixture.second},offsetInjected=$delay,normalSpeed=true\n")
                 fun checkSync(cold: Boolean, expectMatch: Boolean) {
                     var began = 0L
@@ -91,7 +130,15 @@ class RealFilmQuickSyncDeviceTest {
                         if (expectMatch) {
                             assertEquals("Sync failed: ${NativePlaybackService.speechDiagnostics()}", "Synced", status)
                             assertTrue(it.playbackUiState.audioSyncApplied)
-                            val key = subtitleCorrectionKey(requireNotNull(NativePlaybackService.activeRequest), selection.key, original,
+                            if (download && cold) {
+                                assertEquals("$captionOrigin/TOS-en.srt", it.playbackUiState.activeSubtitleTrack?.downloadToken)
+                                assertNull(it.playbackUiState.subtitleError)
+                                original = NativePlaybackService.originalSubtitles()
+                                val installed = parseTimedTextSubtitleCues(nativeSubtitlesVtt(original, 0.0))
+                                assertEquals(truth, installed)
+                                report.appendText("downloadedCues=${installed.size},language=en\n")
+                            }
+                            val key = subtitleCorrectionKey(requireNotNull(NativePlaybackService.activeRequest), selection.key, requireNotNull(original),
                                 stableAudioTrackKey(NativePlaybackService.selectedAudioFingerprint()))
                             val correction = requireNotNull(it.appliedSubtitleCorrection)
                             val stored = SubtitleCorrectionStore(context).get(key)
@@ -114,14 +161,21 @@ class RealFilmQuickSyncDeviceTest {
                     }
                 }
                 if (!wrong && !repetitive && !warmOnly) checkSync(cold = true, expectMatch = true)
-                val warmStart = if (sintel) 130_000L else 0L
-                if (warmStart>0L) scenario.onActivity { it.playbackController?.seekTo(warmStart) }
-                await("Real dialogue history arrives", 120_000) { var heard = false; scenario.onActivity {
-                    heard = (it.playbackController?.currentPosition ?: 0) >= warmStart+85_000
-                }; heard }
-                checkSync(cold = false, expectMatch = !wrong && !repetitive)
+                if (!download) {
+                    val warmStart = if (sintel) 130_000L else 0L
+                    if (warmStart>0L) scenario.onActivity { it.playbackController?.seekTo(warmStart) }
+                    await("Real dialogue history arrives", 120_000) { var heard = false; scenario.onActivity {
+                        heard = (it.playbackController?.currentPosition ?: 0) >= warmStart+85_000
+                    }; heard }
+                    checkSync(cold = false, expectMatch = !wrong && !repetitive)
+                }
             }
         } finally {
+            if (download) {
+                val editor = preferences.edit().putString(languageKey, previousLanguage)
+                if (previousAutoDisplay == null) editor.remove(autoDisplayKey) else editor.putBoolean(autoDisplayKey, previousAutoDisplay)
+                editor.commit()
+            }
             val observed = NativePlaybackService.quickSpeechEvidence()
             File(root, if (second) "quick-sync-second-film-evidence.json" else "quick-sync-real-film-evidence.json").writeText(org.json.JSONObject()
                 .put("windows", org.json.JSONArray().apply { observed.forEach { window ->
