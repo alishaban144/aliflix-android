@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AskResearch,
+  ASK_RESULT_CACHE_PREFIX,
   PicksSchema,
   AskRequestSchema,
   askRoute,
@@ -424,6 +425,7 @@ describe("unified authenticated research", () => {
         const cached=await service.recommend('owner',raw);expect(cached.cached).toBe(true);expect(calls).toHaveLength(2);
         const similar=await service.recommend('owner',request({mediaType,mode:'similar',query:'',anchors:[{tmdbId:999,title:'Anchor film',mediaType}],library:[{id:1,type:mediaType,kind:'watched'},{id:2,type:mediaType,kind:'favorite'},{id:3,type:mediaType,kind:'dislike'}]}));
         expect(similar.results).toHaveLength(24);expect(run).not.toHaveBeenCalled();
+        expect(similar.results.every(item=>item.retrievalSources.includes(`https://www.themoviedb.org/${mediaType}/${item.tmdbId}`))).toBe(true);
         expect(similar.results.some(v=>v.tmdbId===1)).toBe(true);
         expect(similar.results.some(v=>v.tmdbId===2)).toBe(true);
         expect(similar.results.some(v=>v.tmdbId===3)).toBe(false);
@@ -567,7 +569,7 @@ describe('progressive research transport',()=>{
   const stub=env.ASK_RESEARCH.getByName('stream-rpc');
   const input=AskRequestSchema.parse(request());
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify({...researchCacheIdentity(input),generationModel:'gemini-4-live'})));
-  const key='stable-results-v15:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const key=ASK_RESULT_CACHE_PREFIX+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
   await runInDurableObject(stub,async(_instance,state)=>{
    state.storage.sql.exec('INSERT INTO ask_cache VALUES(?,?,?)',key,JSON.stringify({...value(24),cachedAt:Date.now()}),Date.now()+86400000);
   });
@@ -581,7 +583,7 @@ describe('progressive research transport',()=>{
   const model='gemini-4-live';
   const identity={...researchCacheIdentity(input),generationModel:'gemini-4-live'};
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(identity)));
-  const key='stable-results-v15:'+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const key=ASK_RESULT_CACHE_PREFIX+Array.from(new Uint8Array(bytes)).map(b=>b.toString(16).padStart(2,'0')).join('');
   const payload={...value(24),metrics:{generationModel:model,generationProject:'tertiary'},cachedAt:Date.now()};
   await runInDurableObject(stub,async(_instance,state)=>{
    state.storage.sql.exec('INSERT INTO ask_cache VALUES(?,?,?)',key,JSON.stringify(payload),Date.now()+86400000);
@@ -640,7 +642,7 @@ describe('progressive research transport',()=>{
    const reader=(await service.recommendStream('owner',request())).getReader();await reader.read();
    const result=decode((await reader.read()).value!);expect(result).toMatchObject({inProgress:false,incomplete:true,results:value(5).results});
    expect((await reader.read()).done).toBe(true);
-   const row=state.storage.sql.exec<{value:string;expires:number}>("SELECT value,expires FROM ask_cache WHERE key LIKE 'stable-results-v15:%'").one();
+   const row=state.storage.sql.exec<{value:string;expires:number}>("SELECT value,expires FROM ask_cache WHERE key LIKE ?",ASK_RESULT_CACHE_PREFIX+'%').one();
    expect(JSON.parse(row.value).cachedAt).toBeGreaterThan(Date.now()-1000);expect(row.expires).toBeGreaterThan(Date.now()+86000000);
   });
  });

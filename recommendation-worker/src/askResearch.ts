@@ -57,6 +57,7 @@ type AskRequest = z.infer<typeof AskRequestSchema>;
 // Equivalent legacy provider aliases share research. The actual Hydrogen
 // pipeline has its own result identity so older cached results cannot win.
 export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined});
+export const ASK_RESULT_CACHE_PREFIX = 'stable-results-v16:';
 const usesGemini4Live=(request:AskRequest)=>!request.candidateHints?.length;
 export function catalogueDiscoveryPlan(query: string) {
   const runtime = /\b(?:under|less than|at most|max(?:imum)?|no longer than)\s+\d{1,3}\s*(?:minutes?|mins?|hours?|hrs?|h)\b/gi;
@@ -1041,7 +1042,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       (this.recommendationWaiters.get(key) || 0) + 1,
     );
     this.controllers.set(job, controller);
-    const progressKey='stable-results-v16:'+key;
+    const progressKey=ASK_RESULT_CACHE_PREFIX+key;
     if(onProgress){const listeners=this.progressListeners.get(progressKey)||new Set();listeners.add(onProgress);this.progressListeners.set(progressKey,listeners);const latest=this.latestProgress.get(progressKey);if(latest)onProgress(latest);}
     try {
       if(externalSignal)remaining(externalSignal);
@@ -1082,7 +1083,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
   }
   private async build(request: AskRequest, signal: AbortSignal, _editorial=false):Promise<ResearchResult> {
     const started=Date.now();
-    const key='stable-results-v16:'+await digest(generationIdentity(request));
+    const key=ASK_RESULT_CACHE_PREFIX+await digest(generationIdentity(request));
     const cached=this.read<ResearchResult>(key);
     if(cached?.results.length)return {...cached,cached:true};
     return this.single(key,async()=>{
