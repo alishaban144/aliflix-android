@@ -38,9 +38,10 @@ class RealFilmQuickSyncDeviceTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = requireNotNull(context.getExternalFilesDir(null))
         val fixture = when {
+            download -> Triple(2147482985, "Tears of Steel", "TOS-en.srt")
             sintel -> Triple(2147482986, "Sintel", "Sintel-en.srt")
             second -> Triple(2147482987, "Elephants Dream", "ED-en.srt")
-            else -> Triple(2147482988, "Tears of Steel", "TOS-en.srt")
+            else -> Triple(2147482984, "Tears of Steel", "TOS-en.srt")
         }
         val truth = parseTimedTextSubtitleCues(File(root, fixture.third).readText())
         assertTrue(truth.size >= if (sintel) 25 else 70)
@@ -87,6 +88,8 @@ class RealFilmQuickSyncDeviceTest {
         val languageKey = PlaybackProviderRepository.KEY_PREFERRED_SUBTITLE_LANGUAGE
         val previousAutoDisplay = preferences.all[autoDisplayKey] as? Boolean
         val previousLanguage = preferences.getString(languageKey, null)
+        val manualChoices = context.getSharedPreferences("native-subtitle-choice", android.content.Context.MODE_PRIVATE)
+        val previousChoices = manualChoices.all
         try {
             if (download) preferences.edit().putBoolean(autoDisplayKey, false).putString(languageKey, "EN").commit()
             ActivityScenario.launch<NativePlayerActivity>(Intent(context, NativePlayerActivity::class.java)
@@ -99,7 +102,9 @@ class RealFilmQuickSyncDeviceTest {
                     assertTrue(original.isNullOrBlank())
                     scenario.onActivity { assertNull(it.playbackUiState.activeSubtitleTrack) }
                 } else {
-                    assertNotNull(original)
+                    assertEquals("Playback must have the injected subtitle file before sync",
+                        parseTimedTextSubtitleCues(request.subtitlesVtt),
+                        parseTimedTextSubtitleCues(nativeSubtitlesVtt(requireNotNull(original), 0.0)))
                 }
                 report.writeText("film=${fixture.second},offsetInjected=$delay,normalSpeed=true\n")
                 fun checkSync(cold: Boolean, expectMatch: Boolean) {
@@ -175,6 +180,15 @@ class RealFilmQuickSyncDeviceTest {
                 val editor = preferences.edit().putString(languageKey, previousLanguage)
                 if (previousAutoDisplay == null) editor.remove(autoDisplayKey) else editor.putBoolean(autoDisplayKey, previousAutoDisplay)
                 editor.commit()
+                val choices = manualChoices.edit()
+                for (key in listOf("manual-owner", "manual-content", "enabled", "language")) {
+                    when (val value = previousChoices[key]) {
+                        is String -> choices.putString(key, value)
+                        is Boolean -> choices.putBoolean(key, value)
+                        else -> choices.remove(key)
+                    }
+                }
+                choices.commit()
             }
             val observed = NativePlaybackService.quickSpeechEvidence()
             File(root, if (second) "quick-sync-second-film-evidence.json" else "quick-sync-real-film-evidence.json").writeText(org.json.JSONObject()
