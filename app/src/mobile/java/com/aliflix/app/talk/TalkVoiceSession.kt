@@ -129,9 +129,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         update { it.copy(phase=if(limited)"Try again later" else "Reconnect",sending=false) }
     }
     private val playerSpeechReply = TalkUnconfirmedSpeech<JSONObject>()
+    private var premiseReplyComplete = false
 
     private fun beginUserTurn() {
         playerSpeechReply.reset()
+        premiseReplyComplete = false
         cardReconciliation?.cancel();cardReconciliation=null
         chatFallbackJob?.cancel();chatFallbackJob=null
         projectFailovers=0
@@ -1543,6 +1545,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val names=ordered.map{it.optString("name")}
             for((i,original) in ordered.withIndex()) {
                 val wireName=original.getString("name")
+                if (premiseReplyComplete && wireName in setOf("film_knowledge","title_facts","web_research")) {
+                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(
+                        talkFunctionResponse(original.getString("id"),wireName,JSONObject().put("status","answer_delivered"),"SILENT")))))
+                    continue
+                }
                 if(wireName=="scene_attention") {
                     val id=original.getString("id")
                     val accepted=acceptFrameAttention(id,original.optJSONObject("args"))
@@ -1821,7 +1828,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             }
                             JSONObject().put("unavailable",true).put("evidence",JSONArray()).put("instruction","This particular lookup is temporarily unavailable. Keep the original request and all its constraints. Do not invent results, repeat searches, suggest unrelated genres, or imply that qualifying titles do not exist. Give a brief specific failure reply; earlier collections remain available.")
                         }
-                    val premiseLookup = call.optString("name") == "film_knowledge" &&
+                    val premiseLookup = call.optString("name") in setOf("film_knowledge","title_facts") &&
                         TalkPlayerConnection.current() == null && talkBriefPremiseQuestion(toolQuestion)
                     val failedPremiseLookup = premiseLookup &&
                         (result.optBoolean("unavailable") || (result.optJSONArray("evidence")?.length() ?: 0) == 0)
@@ -1900,6 +1907,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                 JSONArray().put(talkFunctionResponse(id,wireName,reply,schedule)))))
                             if(hasAnswer&&!generationOpen&&!awaitingToolAnswer&&tools.isEmpty()) {
                                 inputTurnActive=false
+                                if(talkBriefPremiseQuestion(toolQuestion))premiseReplyComplete=true
                                 answerDeadline.clear()
                                 update{it.copy(sending=false,answerComplete=true,phase=if(speaking)it.phase else if(it.textMode||!muted)"Listening" else "Muted")}
                                 reconcileAnswerCards(lines[replyIndex].text)
@@ -1969,7 +1977,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             // The human owns the floor. A model can still emit late audio/text
             // while its VAD reports active user speech; do not play or commit it.
             if(content.optBoolean("turnComplete")){generationOpen=false;discardInterruptedGeneration=false}
-            if(remoteSpeechActive||discardInterruptedGeneration)return@let
+            if(remoteSpeechActive||discardInterruptedGeneration||premiseReplyComplete)return@let
             if(playerSpeechReply.waiting) {
                 if(speechInputText.isNotBlank()) {
                     // PCM, captions and tool calls can precede the input transcript.
@@ -2159,6 +2167,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 update{it.copy(words=completedTalkTopic(outputText,it.words,synchronized(knownFilmTopics){knownFilmTopics.toList()}))}
                 if(awaitingToolAnswer) {awaitingToolAnswer=false;pendingToolReply=null}
                 sceneReplyTurn=-1
+                // SILENT/WHEN_IDLE results can still prompt a second model turn.
+                // A finished premise owns the reply until the next viewer turn.
+                if(!awaitingToolAnswer&&outputText.isNotBlank()&&talkBriefPremiseQuestion(currentQuestion()))premiseReplyComplete=true
                 val pending=tools.isNotEmpty()||awaitingToolAnswer
                 inputTurnActive=false;update { it.copy(sending=pending,answerComplete=it.answerComplete||!pending,phase=if(pending)"Thinking" else if(speaking)it.phase else if(it.textMode||!muted)"Listening" else "Muted") }
                 if(!pending)reconcileAnswerCards(outputText)

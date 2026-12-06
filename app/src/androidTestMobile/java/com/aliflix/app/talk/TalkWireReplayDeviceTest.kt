@@ -226,6 +226,25 @@ class TalkWireReplayDeviceTest {
             assertEquals(1,session.debugToolCalls["empty_lookup_answer_retry"])
         }
     }
+    @Test fun aFinishedPremiseSuppressesAnExtraVisualAcknowledgementAndStillAllowsTheNextQuestion() {
+        val session=compose.activity.voice
+        compose.runOnUiThread {
+            session.debugPreviewUserQuestion("What is Interstellar about?")
+            fun reply(text: String) {
+                session.debugReplayServerMessage(JSONObject().put("serverContent",JSONObject()
+                    .put("outputTranscription",JSONObject().put("text",text)).put("turnComplete",true)))
+            }
+            val premise="Interstellar follows a pilot searching for a habitable planet."
+            reply(premise)
+            reply("The title card is ready.")
+            assertEquals(listOf(premise),session.state.value.lines.filter{it.role=="assistant"}.map{it.text})
+
+            session.debugPreviewUserQuestion("Who directed it?")
+            reply("Christopher Nolan directed it.")
+            assertEquals("Christopher Nolan directed it.",session.state.value.lines.last().text)
+        }
+    }
+
     @Test fun stoppingAPendingReplyClearsOnlyResponseOwnershipAndKeepsTheConversation() {
         val session=compose.activity.voice
         compose.runOnUiThread {
