@@ -19,6 +19,14 @@ class PlaybackSourceFallbackTest {
         assertNull(officialPlaybackLink(PlaybackSelection(arrival.copy(type = MediaType.TV))))
     }
 
+    @Test fun officialWatchPageForTheExchangeUsesTheSeriesIdentity() {
+        val exchange = Media(218184, MediaType.TV, "The Exchange", year = "2023")
+        val official = OfficialPlaybackLink("Netflix", "https://www.netflix.com/title/81455844")
+        assertEquals(official, officialPlaybackLink(PlaybackSelection(exchange, 1, 1)))
+        assertNull(officialPlaybackLink(PlaybackSelection(exchange.copy(type = MediaType.MOVIE))))
+        assertNull(officialPlaybackLink(PlaybackSelection(exchange.copy(id = 1))))
+    }
+
     @Test fun shorterSameNamedFilmRejectsAFeatureLengthStream() {
         val selected = PlaybackSelection(Media(247620, MediaType.MOVIE, "Arrival", year = "2013", runtime = "35 min"))
         val range = requireNotNull(nativeDurationRange(selected))

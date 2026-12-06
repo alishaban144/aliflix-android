@@ -12,6 +12,7 @@ internal data class OfficialPlaybackLink(val provider: String, val url: String)
 
 internal fun officialPlaybackLink(selection: PlaybackSelection?): OfficialPlaybackLink? = when (selection?.media?.key) {
     "movie:247620" -> OfficialPlaybackLink("Anthill Films", "https://www.anthillfilms.com/watch/arrival")
+    "tv:218184" -> OfficialPlaybackLink("Netflix", "https://www.netflix.com/title/81455844")
     else -> null
 }
 
