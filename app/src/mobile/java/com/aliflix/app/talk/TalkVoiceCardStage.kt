@@ -26,8 +26,8 @@ internal fun talkVoiceCardPlacements(width:Float,count:Int,fontScale:Float=1f):L
     val shownCount=count.coerceAtMost(24)
     if(shownCount<=0)return emptyList()
     val columns=when { shownCount==1->1; fontScale>1.3f||width<300->2; else->3 }.coerceAtMost(shownCount)
-    val card=minOf(if(shownCount==1)116f else if(columns==2)102f else 98f,(width-(columns-1)*12)/columns)
-    val height=card*1.5f+64*fontScale
+    val card=minOf(if(shownCount==1)116f else if(columns==2)98f else 94f,(width-(columns-1)*12)/columns)
+    val height=card*1.5f+58*fontScale
     return (0 until shownCount).map { index->
         val row=index/columns;val rowCount=minOf(columns,shownCount-row*columns)
         TalkCardPlacement((width-rowCount*card-(rowCount-1)*12)/2+(index%columns)*(card+12),row*(height+12),card,height)
@@ -47,7 +47,7 @@ internal fun talkVoiceCardPlacements(width:Float,count:Int,fontScale:Float=1f):L
         retained.keys.toList().filter{it !in keys}.forEach{retained.remove(it)}
     }
     val density=LocalDensity.current
-    val viewportLimit=LocalConfiguration.current.screenHeightDp*.52f
+    val viewportLimit=LocalConfiguration.current.screenHeightDp*.56f
     val scroll=rememberScrollState()
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val stageWidth=maxWidth.value

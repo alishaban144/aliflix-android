@@ -125,6 +125,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
     val density=LocalDensity.current
     var orbAnchor by remember{mutableStateOf(Rect.Zero)}
     var chatCorner by remember { mutableStateOf(Rect.Zero) }
+    LaunchedEffect(chatLayout) { orbAnchor = Rect.Zero; chatCorner = Rect.Zero }
     var screenOrigin by remember{mutableStateOf(Offset.Zero)}
     var screenSize by remember{mutableStateOf(IntSize.Zero)}
     val cardBounds=remember{mutableStateMapOf<String,Rect>()}
@@ -265,7 +266,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 }
             } else {
                 val hasCards=state.cards.visible.isNotEmpty()
-                Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards).34f else .56f)),contentAlignment=Alignment.Center) {}
+                Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards)1f else .56f).then(if(hasCards)Modifier.heightIn(min=96.dp) else Modifier)),contentAlignment=Alignment.Center) {}
                 if(!hasCards)Spacer(Modifier.fillMaxWidth().weight(.28f))
                 if(state.phase in setOf("Reconnect", "Try again later", "Microphone permission", "Audio unavailable", "Opened elsewhere", "Reply unavailable")) {
                     Text(
@@ -275,7 +276,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                         modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
                     )
                 }
-                TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp).then(if(hasCards)Modifier.weight(.66f,fill=false)else Modifier),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
+                TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
                 Row(Modifier.fillMaxWidth().padding(bottom=20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterHorizontally)) {
                     if(state.phase=="Reply unavailable")AliflixIconButton(onClick=session::retryLastMessage,modifier=Modifier.size(52.dp)) {
                         Icon(Icons.Rounded.Refresh,"Retry recommendations",tint=AliflixAccentSecondary)
@@ -300,29 +301,39 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
         val flightAnchor=targetAnchor.takeIf { it.width>0f && it.height>0f }
             ?: retainedChatAnchor.takeIf { compact && it.width>0f && it.height>0f }
         if(flightAnchor!=null){
-            val orbAnchor=flightAnchor
-            val base=if(compact)minOf(orbAnchor.width,orbAnchor.height)else minOf(orbAnchor.width*.86f,orbAnchor.height,with(density){320.dp.toPx()})
             val visible=state.cards.visible.take(24)
+            val hasCards=visible.isNotEmpty()
+            val cardsTop=if(!compact&&hasCards)visible.mapNotNull{cardBounds[it.key]?.top}.minOrNull() else null
+            val safeAnchor=if(!compact&&hasCards&&cardsTop!=null) {
+                val maxBottom=(cardsTop-with(density){10.dp.toPx()}).coerceAtLeast(flightAnchor.top+with(density){72.dp.toPx()})
+                Rect(flightAnchor.left,flightAnchor.top,flightAnchor.right,minOf(flightAnchor.bottom,maxBottom))
+            }else flightAnchor
+            val base=if(compact)minOf(safeAnchor.width,safeAnchor.height)else minOf(safeAnchor.width*.86f,safeAnchor.height,with(density){320.dp.toPx()})
             val attentionKey=state.spokenCardKey?:visible.singleOrNull()?.key?.takeIf{state.phase=="Speaking"}
             val focus=visible.indexOfFirst{it.key==attentionKey}
             val focusedBounds=if(focus>=0)attentionKey?.let{cardBounds[it]}else null
             val intent=talkOrbIntent(state.phase,visible.size,focus)
-            val diameter=if(!compact&&state.cards.visible.isNotEmpty()) {
-                minOf(base*intent.scale,with(density){(if(state.phase=="Thinking")156.dp else 176.dp).toPx()}).coerceAtLeast(minOf(base,with(density){128.dp.toPx()}))
+            val diameter=if(!compact&&hasCards) {
+                minOf(base*intent.scale,safeAnchor.height*.82f,with(density){(if(state.phase=="Thinking")132.dp else 148.dp).toPx()}).coerceAtLeast(minOf(base,safeAnchor.height*.75f,with(density){96.dp.toPx()}))
             }else base*(if(compact)1f else intent.scale)
-            val roam=if(small)0f else with(density){(if(compact)3f else 11f).dp.toPx()}
+            val roam=if(small)0f else with(density){(if(compact)3f else if(hasCards)5f else 11f).dp.toPx()}
             val margin=diameter/2f+roam
-            val desiredX=if(!compact&&focusedBounds!=null)orbAnchor.center.x+(focusedBounds.center.x-orbAnchor.center.x)*.72f else orbAnchor.left+orbAnchor.width*(if(compact).5f else intent.x)
-            val desiredY=orbAnchor.top+orbAnchor.height*(if(compact).5f else intent.y)
-            val x=desiredX.coerceIn(minOf(orbAnchor.center.x,orbAnchor.left+margin),maxOf(orbAnchor.center.x,orbAnchor.right-margin))-screenOrigin.x
-            val y=desiredY.coerceIn(minOf(orbAnchor.center.y,orbAnchor.top+margin),maxOf(orbAnchor.center.y,orbAnchor.bottom-margin))-screenOrigin.y
+            val desiredX=if(!compact&&focusedBounds!=null)safeAnchor.center.x+(focusedBounds.center.x-safeAnchor.center.x)*.72f else safeAnchor.left+safeAnchor.width*(if(compact).5f else intent.x)
+            val desiredY=safeAnchor.top+safeAnchor.height*(if(compact).5f else intent.y)
+            val x=desiredX.coerceIn(minOf(safeAnchor.center.x,safeAnchor.left+margin),maxOf(safeAnchor.center.x,safeAnchor.right-margin))-screenOrigin.x
+            val y=desiredY.coerceIn(minOf(safeAnchor.center.y,safeAnchor.top+margin),maxOf(safeAnchor.center.y,safeAnchor.bottom-margin))-screenOrigin.y
             val panel=agentTasks||recent||privacy||voices
             val goal=if(panel)TalkOrbPose(screenSize.width-with(density){52.dp.toPx()},WindowInsets.systemBars.getTop(density)+with(density){104.dp.toPx()},with(density){42.dp.toPx()})else TalkOrbPose(x,y,diameter)
+            val orbBounds=when {
+                small&&!panel&&!chatCorner.isEmpty -> chatCorner.translate(-screenOrigin)
+                !compact&&!panel&&hasCards&&safeAnchor.height>0f -> safeAnchor.translate(-screenOrigin)
+                else -> null
+            }
             TalkFloatingOrb(goal,if(panel)0f else roam,state.phase,{session.state.value.level},motion,tracker,if(compact)"talk-chat-orb" else "talk-orb",if(panel||compact)null else focusedBounds?.center,
                 activity=talkOrbActivity(state,keyboardOpen&&!state.sending),initialPose=initialOrbPose,haloReady=talkVoiceHaloReady(state),
                 eyesClosed=!state.textMode && state.phase in setOf("Connecting","Reconnecting"),
                 blinkOnConnect=!state.textMode && state.microphoneReady,
-                motionBounds=chatCorner.takeIf { small && !panel && !it.isEmpty }?.translate(-screenOrigin))
+                motionBounds=orbBounds)
         }
         if(recent||privacy||voices) ModalBottomSheet(onDismissRequest={recent=false;privacy=false;voices=false},containerColor=AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated)) {
             Column(Modifier.fillMaxWidth().padding(horizontal=22.dp).navigationBarsPadding().padding(bottom=20.dp)) {

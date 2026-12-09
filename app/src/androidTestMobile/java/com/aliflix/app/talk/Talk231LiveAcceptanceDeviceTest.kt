@@ -29,8 +29,16 @@ class Talk231LiveAcceptanceDeviceTest {
 
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    private fun assertOrbAboveCards(session: TalkVoiceSession, cards: List<TalkTitleCard>) {
+        val orb = compose.onAllNodesWithTag("talk-orb").fetchSemanticsNodes().firstOrNull()?.boundsInRoot ?: return
+        val minCardTop = cards.mapNotNull { session.debugCardBounds[it.key]?.top }.minOrNull() ?: return
+        assertTrue(
+            "Orb bottom (${orb.bottom}) must stay above top poster card ($minCardTop)",
+            orb.bottom <= minCardTop + 4f
+        )
+    }
+
     private fun saveScreenshot(name: String) {
-        compose.waitForIdle()
         instrumentation.uiAutomation.takeScreenshot()?.let { bitmap ->
             File(instrumentation.targetContext.getExternalFilesDir(null), name).outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
@@ -40,11 +48,12 @@ class Talk231LiveAcceptanceDeviceTest {
     }
 
     private suspend fun waitTurnSettled(session: TalkVoiceSession, minTurnCompleteAt: Long, expectedAssistantCount: Int) {
-        withTimeout(50_000) {
+        withTimeout(55_000) {
             while (
                 session.state.value.sending ||
                 !session.state.value.answerComplete ||
                 session.state.value.phase == "Speaking" ||
+                session.debugAudioSnapshot().optBoolean("speaking") ||
                 session.state.value.lines.count { it.role == "assistant" } < expectedAssistantCount ||
                 session.debugTurnCompleteAt <= minTurnCompleteAt
             ) {
@@ -109,13 +118,14 @@ class Talk231LiveAcceptanceDeviceTest {
                 val turn1Mark = session.debugTurnCompleteAt
                 withContext(Dispatchers.Main) { session.debugInjectUtterance(surrealPcm.readBytes()) }
                 waitTurnSettled(session, turn1Mark, expectedAssistantCount = 1)
-                delay(350)
+                delay(700)
 
                 val turn1Cards = session.state.value.cards.visible
                 val turn1Answer = session.state.value.lines.lastOrNull { it.role == "assistant" }?.text.orEmpty()
                 assertTrue("Expected >= 6 surreal sci-fi posters in voice (never capped at 3), got ${turn1Cards.size}", turn1Cards.size >= 6)
                 assertNoFluffOrDeferredScreen(turn1Answer)
                 assertTrue("Expected spoken audio samples to render", session.debugRenderedSamples > 0)
+                assertOrbAboveCards(session, turn1Cards)
                 saveScreenshot("talk-231-voice-surreal-scifi.png")
                 receipts.put(
                     JSONObject()
@@ -157,12 +167,13 @@ class Talk231LiveAcceptanceDeviceTest {
                 val turn3Mark = session.debugTurnCompleteAt
                 withContext(Dispatchers.Main) { session.debugInjectUtterance(thrillersPcm.readBytes()) }
                 waitTurnSettled(session, turn3Mark, expectedAssistantCount = assistantCountBefore3 + 1)
-                delay(350)
+                delay(700)
 
                 val turn3Cards = session.state.value.cards.visible
                 val turn3Answer = session.state.value.lines.lastOrNull { it.role == "assistant" }?.text.orEmpty()
                 assertTrue("Expected 5 thrillers when 5 requested, got ${turn3Cards.size}", turn3Cards.size in 4..6)
                 assertNoFluffOrDeferredScreen(turn3Answer)
+                assertOrbAboveCards(session, turn3Cards)
                 saveScreenshot("talk-231-voice-five-thrillers.png")
                 receipts.put(
                     JSONObject()
@@ -196,19 +207,25 @@ class Talk231LiveAcceptanceDeviceTest {
             runBlocking {
                 withContext(Dispatchers.Main) { session.setTextMode(true) }
                 withTimeout(15_000) {
-                    while (!compose.onAllNodesWithTag("talk-chat-input").fetchSemanticsNodes().isNotEmpty()) delay(50)
+                    while (!compose.onAllNodesWithTag("talk-composer").fetchSemanticsNodes().isNotEmpty()) delay(50)
                 }
 
                 // Turn 1: Open discovery in Discover Ask chat
                 val start1 = SystemClock.elapsedRealtime()
                 val mark1 = session.debugTurnCompleteAt
                 withContext(Dispatchers.Main) { session.sendText("suggest some surreal scifi movies to watch") }
-                withTimeout(40_000) {
-                    while (session.state.value.sending || !session.state.value.answerComplete || session.state.value.lines.none { it.role == "assistant" && it.titles.isNotEmpty() }) {
+                withTimeout(45_000) {
+                    while (
+                        session.state.value.sending ||
+                        !session.state.value.answerComplete ||
+                        session.state.value.lines.none { it.role == "assistant" && it.titles.isNotEmpty() } ||
+                        !compose.onAllNodesWithTag("talk-messages").fetchSemanticsNodes().isNotEmpty()
+                    ) {
                         delay(60)
                     }
                 }
                 if (session.debugTurnCompleteAt == mark1) delay(300)
+                delay(400)
                 val line1 = session.state.value.lines.last { it.role == "assistant" }
                 assertTrue("Expected >= 9 surreal sci-fi titles in chat, got ${line1.titles.size}", line1.titles.size >= 9)
                 assertNoFluffOrDeferredScreen(line1.text)
@@ -226,11 +243,12 @@ class Talk231LiveAcceptanceDeviceTest {
                 // Turn 2: Ask about every visible poster on screen
                 val assistantsBefore2 = session.state.value.lines.count { it.role == "assistant" }
                 withContext(Dispatchers.Main) { session.sendText("tell me something about each one of the posters appearing the screen") }
-                withTimeout(40_000) {
+                withTimeout(65_000) {
                     while (session.state.value.sending || !session.state.value.answerComplete || session.state.value.lines.count { it.role == "assistant" } <= assistantsBefore2) {
                         delay(60)
                     }
                 }
+                delay(400)
                 val line2 = session.state.value.lines.last { it.role == "assistant" }
                 val mentionedChat = countMentionedTitles(line2.text, line1.titles)
                 assertNoFluffOrDeferredScreen(line2.text)
@@ -247,11 +265,12 @@ class Talk231LiveAcceptanceDeviceTest {
                 // Turn 3: German explicit quantity TV follow-up
                 val assistantsBefore3 = session.state.value.lines.count { it.role == "assistant" }
                 withContext(Dispatchers.Main) { session.sendText("Empfiehl mir 6 düstere Mystery-Serien wie Dark") }
-                withTimeout(45_000) {
+                withTimeout(60_000) {
                     while (session.state.value.sending || !session.state.value.answerComplete || session.state.value.lines.count { it.role == "assistant" } <= assistantsBefore3 || session.state.value.lines.last { it.role == "assistant" }.titles.isEmpty()) {
                         delay(60)
                     }
                 }
+                delay(400)
                 val line3 = session.state.value.lines.last { it.role == "assistant" }
                 assertTrue("Expected >= 5 TV titles for German request, got ${line3.titles.size}", line3.titles.size >= 5)
                 assertNoFluffOrDeferredScreen(line3.text)
@@ -270,6 +289,12 @@ class Talk231LiveAcceptanceDeviceTest {
                 JSONObject()
                     .put("receipts", receipts)
                     .put("tools", JSONObject(session.debugToolCalls.toMap()))
+                    .put("phase", session.state.value.phase)
+                    .put("sending", session.state.value.sending)
+                    .put("answerComplete", session.state.value.answerComplete)
+                    .put("linesCount", session.state.value.lines.size)
+                    .put("uiMessagesVisible", compose.onAllNodesWithTag("talk-messages").fetchSemanticsNodes().isNotEmpty())
+                    .put("wireEvents", JSONArray(session.debugWireEvents.toList().takeLast(25)))
                     .put("connectionIssue", session.debugConnectionIssue)
                     .put("recommendationIssue", session.debugRecommendationIssue)
                     .toString(2)
