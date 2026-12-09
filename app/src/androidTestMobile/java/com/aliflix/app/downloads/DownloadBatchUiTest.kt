@@ -287,13 +287,15 @@ class DownloadBatchUiTest {
         selectAll()
         compose.onNodeWithText("720p").assertExists()
         assertEquals(0, compose.onAllNodes(hasContentDescription("Quality for E", true)).fetchSemanticsNodes().size)
-        compose.onNodeWithText("1080p").performClick()
+        val provider = com.aliflix.app.model.PlaybackProviderId.RAMOFLIX.displayName
+        val high = compose.onNodeWithTag("download-option:$provider · Vid:1080p")
+        high.performScrollTo().assertIsDisplayed().performClick().assertIsSelected()
         selectAll()
         compose.onNodeWithText("Download 3 episodes").performClick()
         compose.waitUntil(10_000) { fake.enqueued.flatten().size == 3 }
         val requests = fake.enqueued.flatten().sortedBy { it.first }
         assertEquals(listOf("tv:1396:s1:e1", "tv:1396:s1:e2", "tv:1396:s1:e3"), requests.map { it.first })
-        assertTrue(requests.all { it.second == "1080p" })
+        assertEquals(listOf("1080p", "1080p", "1080p"), requests.map { it.second })
         assertTrue(fake.paused.isEmpty())
     }
 
