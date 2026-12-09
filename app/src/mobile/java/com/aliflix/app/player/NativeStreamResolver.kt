@@ -64,6 +64,7 @@ internal class NativeStreamResolver(
         audioLanguage: String? = null,
         automaticMovieAudio: Boolean = false,
         allowVerification: Boolean = true,
+        respectPlaybackQualityPreference: Boolean = true,
         onServer: (String) -> Unit,
     ): NativePlaybackRequest {
         reportServers = onServers
@@ -149,7 +150,8 @@ internal class NativeStreamResolver(
             return CineJoyNativeCatalog.resolve(
                 selection, positionMs, excluded, preferredServer,
                 onServers, strictPreferredServer,
-                lowQuality = forceLowQuality || (activity.application as com.aliflix.app.AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality == PreferredVideoQuality.LOW,
+                lowQuality = forceLowQuality || (respectPlaybackQualityPreference &&
+                    (activity.application as com.aliflix.app.AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality == PreferredVideoQuality.LOW),
                 validate = { request -> if (validateSingle && !strictPreferredServer) validateStream(selection, request) },
                 onServer = onServer,
             ).also { close() }

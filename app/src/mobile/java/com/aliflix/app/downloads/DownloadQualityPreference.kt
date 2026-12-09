@@ -2,8 +2,8 @@ package com.aliflix.app.downloads
 
 import android.content.SharedPreferences
 
-internal enum class DownloadQualityTier(val label: String, val description: String) {
-    LOW("Low", "Smaller file"), MEDIUM("Medium", "Balanced"), HIGH("High", "Best available");
+internal enum class DownloadQualityTier(val label: String) {
+    LOW("Low"), MEDIUM("Medium"), HIGH("High");
 }
 internal fun legacyDownloadQualityTier(height: Int): DownloadQualityTier = when {
     height in 1..480 -> DownloadQualityTier.LOW
@@ -28,10 +28,13 @@ internal fun preferredDownloadOption(discovery: DownloadDiscovery?, tier: Downlo
     }
 }
 
-/** An explicit partial-discovery choice survives progressive updates and picker dismissal. */
-internal fun selectedDownloadOption(discovery: DownloadDiscovery?, tier: DownloadQualityTier, explicitHeight: Int?): DownloadOption? =
-    discovery?.choicesKeeping(explicitHeight)?.firstOrNull { it.quality.height == explicitHeight }
-        ?: preferredDownloadOption(discovery, tier)
+/** Pick the starting quality from the first usable route. Later routes never replace it. */
+internal fun selectedDownloadOption(discovery: DownloadDiscovery?, tier: DownloadQualityTier, explicit: DownloadOptionId?): DownloadOption? {
+    val options = discovery?.options.orEmpty()
+    options.firstOrNull { it.id == explicit }?.let { return it }
+    val first = options.firstOrNull() ?: return null
+    return preferredDownloadOption(DownloadDiscovery(options.filter { it.source === first.source }), tier)
+}
 
 internal fun preferredDownloadQuality(item: PreparedDownload, tier: DownloadQualityTier): DownloadQuality? =
     preferredDownloadOption(DownloadDiscovery(item.qualities.map { DownloadOption(it,item.owner(it)) }, true), tier)?.quality

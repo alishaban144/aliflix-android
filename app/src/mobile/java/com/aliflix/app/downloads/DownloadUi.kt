@@ -6,6 +6,7 @@ import com.aliflix.app.ui.common.*
 import com.aliflix.app.ui.common.AliflixSurface
 
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -50,14 +51,12 @@ import com.aliflix.app.player.*
 import com.aliflix.app.recommendation.RecommendationAiClient
 import com.aliflix.app.ui.theme.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-private fun SavedDownload.progressFraction(): Float? = when {
-    percent >= 0 -> percent / 100f
-    estimate > 0 -> downloadedBytes.toFloat() / estimate
-    else -> null
-}?.coerceIn(0f, 1f)
+private fun SavedDownload.progressFraction(): Float? =
+    percent.takeIf { it >= 0 }?.div(100f)?.coerceIn(0f, 1f)
 
 private fun SavedDownload.statusLabel(): String = when (download.state) {
     Download.STATE_COMPLETED -> "Downloaded"
@@ -117,7 +116,8 @@ internal interface DownloadUiDependencies {
                 onError: (String, String) -> Unit) =
                 prepareDownloadBatch(activity, host, selections, language, cached, onPrepared, onError)
             override suspend fun discover(activity: ComponentActivity, host: FrameLayout, selection: PlaybackSelection,
-                language: String, onUpdate: (DownloadDiscovery) -> Unit) = prepareDownload(activity, host, selection, language, onUpdate)
+                language: String, onUpdate: (DownloadDiscovery) -> Unit) =
+                prepareDownload(activity, host, selection, language, onUpdate, browseSources = true)
             override suspend fun prepareTier(activity: ComponentActivity, host: FrameLayout, selections: List<Pair<String, PlaybackSelection>>,
                 language: String, cached: Map<String, PreparedDownload>, option: DownloadOption, audio: String,
                 onPrepared: (String, PreparedDownload) -> Unit, onError: (String, String) -> Unit, preferredTier: DownloadQualityTier?) =
@@ -171,10 +171,11 @@ internal interface DownloadUiDependencies {
     }
     val title = if (episode == null) media.title else "${media.title}, season ${episode.seasonNumber}, episode ${episode.number}"
     val showLabel = episode != null && !compact
-    val estimated = saved != null && saved.percent < 0
-    val status = saved?.statusLabel().orEmpty() + if (active && !queued && fraction != null) {
-        " · ${if (estimated) "approximately " else ""}${(fraction * 100).toInt()} percent"
-    } else ""
+    val status = saved?.statusLabel().orEmpty() + when {
+        active && !queued && fraction != null -> " · ${(fraction * 100).toInt()} percent"
+        active && !queued && saved != null && saved.downloadedBytes > 0 -> " · ${downloadSize(saved.downloadedBytes)} transferred"
+        else -> ""
+    }
     LaunchedEffect(state) { actionPending = false; if (active || state == Download.STATE_COMPLETED) open = false }
     LaunchedEffect(actionPending) {
         if (actionPending) { delay(1_000); actionPending = false }
@@ -230,7 +231,7 @@ internal interface DownloadUiDependencies {
         if (showLabel) Text(action, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = AliflixContentPrimary)
         }
     }
-    if (open) DownloadPicker(media, assistantEpisode?:episode, store) { open = false }
+    if (open) DownloadPicker(media, assistantEpisode ?: episode, store, refreshSources = state == Download.STATE_FAILED) { open = false }
 }
 
 @Composable private fun rememberDownloads(): OfflineDownloads {
@@ -246,8 +247,28 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
     return aliflixDownloadCount(entries)
 }
 
+private suspend fun DownloadOption.pickerRequest(
+    activity: ComponentActivity,
+    host: FrameLayout,
+    language: String,
+    audioLabel: String,
+    autoDisplaySubtitles: Boolean,
+): DownloadRequest {
+    val audioIndex = when (audioLabel) {
+        "Default" -> null
+        "All tracks" -> -1
+        else -> source.audioTracksFor(quality).firstOrNull { it.label == audioLabel }?.index
+            ?: error("Selected audio is unavailable.")
+    }
+    return source.downloadRequest(quality, language, autoDisplaySubtitles, audioIndex, resolveAudio = { target, audio ->
+        NativeStreamResolver(activity, (activity.application as AliflixApplication).playbackProgressStore, host).use {
+            it.resolve(target, 0, emptySet(), audioLanguage = audio, respectPlaybackQualityPreference = false) {}
+        }
+    }) { gate -> SerienstreamBrowserSession.approve(activity, host, gate) }
+}
+
 @Composable internal fun DownloadPicker(media: Media, initialEpisode: Episode?,
-    dependencies: DownloadUiDependencies? = null, dismiss: () -> Unit) {
+    dependencies: DownloadUiDependencies? = null, refreshSources: Boolean = false, dismiss: () -> Unit) {
     val activity = LocalActivity.current as ComponentActivity
     val store = dependencies ?: rememberDownloadUiDependencies()
     val prefs = remember(activity, media.key) { PlaybackProviderRepository(activity).preferences.value }
@@ -264,57 +285,67 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
     var noSubtitles by picker::noSubtitles
     var saving by picker::saving
     var retry by remember(media.key, season) { mutableIntStateOf(0) }
-    var discoveryRetry by remember(media.key, season) { mutableIntStateOf(0) }
+    var discoveryRetry by remember(media.key, season) { mutableIntStateOf(if (refreshSources) 1 else 0) }
     var error by remember(media.key, season) { mutableStateOf<String?>(null) }
     var expanded by remember(media.key) { mutableStateOf(false) }
-    var height by picker::height
-    var audioLabel by remember(media.key, season) { mutableStateOf("Default") }
+    var optionId by picker::optionId
+    var chosenAudio by remember(media.key, season) { mutableStateOf("Default") }
+    var submitted by remember(media.key, season) { mutableStateOf(emptySet<String>()) }
+    val discoveryLanguage = picker.initialLanguage
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(media.key, season) { session.load(picker, media, initialEpisode, store) }
     val raw = if (media.type == MediaType.MOVIE) listOf("movie" to PlaybackSelection(media)) else picker.episodes.map {
         "${it.seasonNumber}:${it.number}" to PlaybackSelection(media, it.seasonNumber, it.number, it.title, availableEpisodes = picker.episodes)
     }.distinctBy { it.first }
-    val blocked = entries.filter { it.download.state != Download.STATE_FAILED }.map { it.id }.toSet()
-    val selected = raw.filter { it.first in chosen && playbackProgressKey(it.second) !in blocked }
-        .map { (_, value) -> session.key(value, language) to value.copy(source = prefs.sourceFor(media)) }
-    val anchor = selected.minWithOrNull(compareBy<Pair<String, PlaybackSelection>> { it.second.seasonNumber ?: 0 }.thenBy { it.second.episodeNumber ?: 0 })
+    val blocked = entries.filter { it.download.state != Download.STATE_FAILED }.map { it.id }.toSet() + submitted
+    val requested = raw.filter { it.first in chosen }
+        .map { (_, value) -> session.key(value, discoveryLanguage) to value.copy(source = prefs.sourceFor(media)) }
+    val selected = requested.filter { (_, value) -> playbackProgressKey(value) !in blocked }
+    val anchor = requested.firstOrNull { (_, value) -> playbackProgressKey(value) in submitted }
+        ?: selected.minByOrNull { it.second.episodeNumber ?: 0 }
     val discovery = anchor?.let { session.discoveries[it.first] }
-    LaunchedEffect(anchor?.first, discoveryRetry) { anchor?.let { session.discover(store, it.second, language, discoveryRetry) } }
-    val choices = discovery?.choicesKeeping(height).orEmpty()
-    val defaultTier = store.preferredTier.takeIf { height == null }
-    val option = selectedDownloadOption(discovery, store.preferredTier, height)
-    LaunchedEffect(discovery?.finished, choices, height) {
-        if (height != null && discovery?.finished == true && choices.none { it.quality.height == height }) height = null
-    }
-    LaunchedEffect(selected, option, discovery?.finished, retry, audioLabel, defaultTier) {
-        if (selected.isEmpty()) session.cancelSelectionWork(media.key)
-        else if (discovery?.finished == true && option != null) session.validateTier(store, selected, language, option, retry, audioLabel, defaultTier)
+    LaunchedEffect(anchor?.first, discoveryRetry) { anchor?.let { session.discover(store, it.second, discoveryLanguage, discoveryRetry) } }
+    val choices = discovery?.options.orEmpty()
+    val option = selectedDownloadOption(discovery, store.preferredTier, optionId)
+    val defaultTier = store.preferredTier.takeIf { option?.id != optionId }
+    val tracks = option?.source?.audioTracksFor(option.quality).orEmpty()
+    val audioLabel = chosenAudio.takeIf { label ->
+        label == "Default" || (label == "All tracks" && tracks.size > 1 && tracks.none { it.groupId == "serienstream-source" }) ||
+            tracks.any { it.label == label }
+    } ?: "Default"
+    val seasonPicker = media.type == MediaType.TV && initialEpisode == null
+    LaunchedEffect(selected, option?.id, retry, audioLabel, defaultTier) {
+        val siblings = selected.filterNot { it.first == anchor?.first }
+        if (option != null && siblings.isNotEmpty()) session.validateTier(store, siblings, discoveryLanguage, option, retry, audioLabel, defaultTier)
         else session.cancelTierWork(media.key)
     }
-    val qualities = selected.associate { (key, _) -> key to session.prepared[key]?.let {
-        if (it.qualities.isNotEmpty() && option != null) {
-            if (defaultTier != null) preferredDownloadQuality(it, defaultTier) else closestDownloadQuality(it.qualities, option.quality.height)
-        } else null
-    } }
+    val readyItems = selected.mapNotNull { (key, _) ->
+        if (option == null) null
+        else if (key == anchor?.first) key to option
+        else if (key in session.pending || key in session.errors ||
+            !session.validated(key, option, discoveryLanguage, audioLabel, defaultTier)) null
+        else session.prepared[key]?.let { item ->
+            val quality = if (defaultTier != null) preferredDownloadQuality(item, defaultTier)
+                else closestDownloadQuality(item.qualities, option.quality.height)
+            quality?.let { key to DownloadOption(it, item.owner(it)) }
+        }
+    }.toMap()
     val checking = selected.any { it.first in session.pending }
-    val exceptions = selected.filter { (key, _) -> key in session.errors || session.prepared[key]?.let { item ->
-        val owner = qualities[key]?.let(item::owner) ?: item
-        option != null && (owner.selection.source != option.source.selection.source || owner.server != option.source.server)
-    } == true }
-    val ready = discovery?.finished == true && option != null && selected.isNotEmpty() && !checking &&
-        selected.all { it.first !in session.errors && qualities[it.first] != null && option != null &&
-            session.validated(it.first, option, language, audioLabel, defaultTier) }
+    val exceptions = selected.filter { (key, _) -> key != anchor?.first && (key in session.errors || readyItems[key]?.let { item ->
+        option != null && (item.id.source != option.id.source || item.id.server != option.id.server ||
+            (defaultTier == null && item.quality.height != option.quality.height))
+    } == true)
+    }
     fun estimate(item: PreparedDownload, quality: DownloadQuality): DownloadQuality {
         val tracks = item.audioTracksFor(quality)
-        val index = if (audioLabel == "All tracks") -1 else tracks.firstOrNull { it.label == audioLabel }?.index
+        val selectedTrack = tracks.firstOrNull { it.label == audioLabel }
+        if (selectedTrack?.groupId == "serienstream-source" && selectedTrack.language != item.playback.sourceAudioLanguage) {
+            return quality.copy(bytes = 0)
+        }
+        val index = if (audioLabel == "All tracks") -1 else selectedTrack?.index
         return estimatedDownloadQuality(quality, tracks, index)
     }
-    val total = selected.mapNotNull { (key, _) -> qualities[key]?.let { quality ->
-        session.prepared[key]?.let { estimate(it, quality) }
-    } }.totalSizeLabel()
-    val anchorEstimate = option?.let { estimate(it.source, it.quality) }
-    val batch = selected.size > 1
-    val tracks = option?.source?.audioTracksFor(option.quality).orEmpty()
+    val total = readyItems.values.map { estimate(it.source, it.quality) }.totalSizeLabel()
     var queuedVerification by remember(media.key) { mutableStateOf<Pair<PlaybackSelection, com.aliflix.app.player.SerienstreamVerificationRequired>?>(null) }
     val verification = queuedVerification ?: anchor?.let { session.verifications[it.first] }
     var showVerification by remember(anchor?.first) { mutableStateOf(false) }
@@ -331,13 +362,14 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
     }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
         AliflixSheet(Modifier.fillMaxWidth().windowInsetsPadding(AliflixInsets.Safe)
-            .padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Large).heightIn(max = 700.dp), contentColor = AliflixContentPrimary) {
+            .padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Large)
+            .heightIn(max = 680.dp).fillMaxHeight(), contentColor = AliflixContentPrimary) {
             Column(Modifier.downloadAtmosphere().padding(AliflixSpacing.Panel), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Download", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     AliflixIconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Close") }
                 }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     coil.compose.AsyncImage(media.posterUrl, null, Modifier.size(48.dp, 72.dp).clip(AliflixCorners.Card), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                     Column(Modifier.weight(1f)) {
@@ -348,11 +380,10 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
                     }
                 }
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                    if(tracks.isNotEmpty()) DownloadAudioMenu(tracks,audioLabel,!saving) { audioLabel=it }
-                    else Row(Modifier.heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    if(tracks.isNotEmpty()) DownloadAudioMenu(tracks,audioLabel,!saving) { chosenAudio=it }
+                    else if (option != null) Row(Modifier.heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.Audiotrack,null,Modifier.size(18.dp),tint=AliflixContentTertiary)
-                        Text("Audio",color=AliflixContentTertiary)
-                        if(discovery?.finished!=true || picker.loading) CircularProgressIndicator(Modifier.size(14.dp),strokeWidth=1.5.dp,color=AliflixAccentSecondary)
+                        Text("Source audio",color=AliflixContentSecondary)
                     }
                 if (selected.isNotEmpty()) Box {
                     var menu by remember { mutableStateOf(false) }
@@ -367,10 +398,17 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
                     }
                 }
                 }
-                if (media.type == MediaType.TV && initialEpisode == null) Row(verticalAlignment = Alignment.CenterVertically) {
+                if (seasonPicker) Row(verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.foundation.lazy.LazyRow(Modifier.weight(1f)) {
                         items(picker.seasons.size) { index -> val tab = picker.seasons[index]
-                            TextButton(onClick = { session.cancelSelectionWork(media.key); chosen = emptySet(); height = null; season = tab.number }, enabled = !saving) {
+                            TextButton(onClick = {
+                                if (season != tab.number) {
+                                    session.cancelSelectionWork(media.key)
+                                    chosen = emptySet()
+                                    optionId = null
+                                    season = tab.number
+                                }
+                            }, enabled = !saving) {
                                 Text("S${tab.number}", color = if (tab.number == season) AliflixContentPrimary else AliflixContentSecondary)
                             }
                         }
@@ -391,61 +429,29 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
                     Icon(Icons.Rounded.VerifiedUser, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
                     Text("Verify Serienstream")
                 }
-                if (anchor != null && discovery?.finished != true) Text("Finding download options…", color = AliflixContentSecondary,
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    repeat(if (anchor == null) 0 else if (discovery?.finished == true) choices.size else 3) { index ->
-                        androidx.compose.animation.Crossfade(choices.getOrNull(index), label = "download quality") { available ->
-                            if (available == null) DownloadQualitySkeleton() else {
-                                val title = when {
-                                    choices.size == 3 && index == 0 -> "Best"
-                                    choices.size == 3 && index == 1 -> "Balanced"
-                                    choices.size >= 2 && index == choices.lastIndex -> "Smaller file"
-                                    choices.size == 2 && index == 0 -> "Best"
-                                    else -> available.quality.label
-                                }
-                                val active = available.quality.height == option?.quality?.height
-                                AliflixSurface(shape = AliflixCorners.Card, level = if (active) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content) {
-                                    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(enabled = !saving) {
-                                        height = available.quality.height; audioLabel = "Default"
-                                    }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                                            Text(available.quality.label, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall)
-                                        }
-                                        val sized = estimate(available.source, available.quality)
-                                        Text(if (batch && sized.bytes > 0) "≈ ${downloadSize(sized.bytes * selected.size)}"
-                                            else sized.sizeLabel, color = AliflixContentSecondary, fontSize = 12.sp)
-                                        Spacer(Modifier.width(12.dp))
-                                        AliflixChoiceMark(active)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (checking) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
-                    Text("Checking episode availability…", color = AliflixContentSecondary, style = MaterialTheme.typography.bodySmall)
-                }
-                if (batch && option != null) Text(if (ready) "$total total" else if ((anchorEstimate?.bytes ?: 0) > 0)
-                    "≈ ${downloadSize(requireNotNull(anchorEstimate).bytes * selected.size)} total · Estimate" else "Size unavailable",
-                    color = AliflixContentSecondary, style = MaterialTheme.typography.labelMedium)
                 if (expanded || exceptions.isNotEmpty() || picker.error != null) LazyColumn(
                     Modifier.heightIn(max = 220.dp).testTag("download-episodes-list"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     picker.error?.let { message -> item { Text(message, color = AliflixError); TextButton(onClick = { session.load(picker, media, initialEpisode, store, true) }) { Text("Retry") } } }
-                    if (expanded) item { TextButton(onClick = { chosen = if (chosen.size == raw.size) emptySet() else raw.map { it.first }.toSet() }, enabled = !saving) { Text(if (chosen.size == raw.size) "Clear" else "Select all") } }
+                    if (expanded) item {
+                        val eligible = raw.filter { playbackProgressKey(it.second) !in blocked }.map { it.first }.toSet()
+                        val allSelected = eligible.isNotEmpty() && chosen.containsAll(eligible)
+                        TextButton(onClick = { chosen = if (allSelected) chosen - eligible else chosen + eligible },
+                            enabled = !saving && eligible.isNotEmpty()) { Text(if (allSelected) "Clear" else "Select all") }
+                    }
                     items(if (expanded && !picker.loading) raw else raw.filter { (_, s) -> exceptions.any { it.second.episodeNumber == s.episodeNumber } }, key = { it.first }) { (rawKey, value) ->
-                        val key = session.key(value, language)
+                        val key = session.key(value, discoveryLanguage)
                         Row(Modifier.fillMaxWidth().background(if(rawKey in chosen) AliflixAccentPrimary.copy(alpha=.10f) else AliflixSurfacePrimary,AliflixCorners.Card)
                             .then(if(expanded) Modifier.toggleable(rawKey in chosen,enabled=!saving && playbackProgressKey(value) !in blocked,role=Role.Checkbox) {
                                 chosen=if(it) chosen+rawKey else chosen-rawKey
                             } else Modifier).heightIn(min=56.dp).padding(10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                            if(expanded) AliflixChoiceMark(rawKey in chosen)
+                            if(expanded) AliflixChoiceMark(rawKey in chosen || playbackProgressKey(value) in blocked)
                             Column(Modifier.weight(1f)) {
                                 Text("E${value.episodeNumber} · ${value.episodeTitle.orEmpty()}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (key in session.errors) Text("Unavailable", color = AliflixError, fontSize = 12.sp)
-                                else if (exceptions.any { it.first == key }) Text("Alternative found · ${qualities[key]?.label.orEmpty()}", color = AliflixContentSecondary, fontSize = 12.sp)
+                                if (playbackProgressKey(value) in blocked) Text("In Downloads", color = AliflixContentSecondary, fontSize = 12.sp)
+                                else if (key in session.errors) Text("Unavailable", color = AliflixError, fontSize = 12.sp)
+                                else if (exceptions.any { it.first == key }) readyItems[key]?.let { alternative ->
+                                    Text("${alternative.sourceLabel} · ${alternative.quality.label}", color = AliflixContentSecondary, fontSize = 12.sp)
+                                }
                             }
                             if (exceptions.any { it.first == key }) {
                                 TextButton(onClick = { session.retryEpisode(key); retry++ }, enabled = !saving && !checking) { Text("Retry") }
@@ -454,52 +460,111 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
                         }
                     }
                 }
-
-                anchor?.let { session.errors[it.first]?.takeIf { discovery?.choices.isNullOrEmpty() } }?.let { message ->
+                if (anchor != null && discovery?.finished != true) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                        Text(if (choices.isEmpty()) "Finding download options…" else "Checking more sources…",
+                            color = AliflixContentSecondary, style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                    if (choices.isEmpty()) DownloadQualitySkeleton()
+                }
+                if (seasonPicker && choices.isNotEmpty()) Text("Source and quality for this season",
+                    color = AliflixContentSecondary, style = MaterialTheme.typography.labelMedium)
+                Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    choices.forEach { available -> key(available.id) {
+                        val active = available.id == option?.id
+                        AliflixSurface(shape = AliflixCorners.Card, level = if (active) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 60.dp)
+                                .testTag("download-option:${available.sourceLabel}:${available.quality.label}")
+                                .selectable(selected = active, enabled = !saving, role = Role.RadioButton) {
+                                    optionId = available.id
+                                    if (!active) chosenAudio = "Default"
+                                }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(available.quality.label, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                                    Text(available.sourceLabel, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall)
+                                }
+                                val sized = if (active) estimate(available.source, available.quality) else available.quality
+                                Text(sized.sizeLabel, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall)
+                                Spacer(Modifier.width(12.dp))
+                                AliflixChoiceMark(active)
+                            }
+                        }
+                    } }
+                }
+                if (checking) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                    Text("Checking episode availability…", color = AliflixContentSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+                if (selected.size > 1 && readyItems.isNotEmpty()) Text(
+                    if (total == "—") "Size unknown for ready episodes"
+                    else if (readyItems.size == selected.size) "$total total" else "$total for ${readyItems.size} ready",
+                    color = AliflixContentSecondary, style = MaterialTheme.typography.labelMedium)
+                anchor?.let { session.errors[it.first]?.takeIf { choices.isEmpty() } }?.let { message ->
                     Text(message, color = AliflixError); TextButton(onClick = { discoveryRetry++ }, enabled = !saving) { Text("Retry") }
                 }
                 error?.let { Text(it, color = AliflixError, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 }
-                Button(enabled = ready && !saving, shape = AliflixCorners.Card, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), onClick = {
+                Button(enabled = readyItems.isNotEmpty() && !saving, shape = AliflixCorners.Card, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), onClick = {
                     saving = true; error = null
-                    val selectedItems = selected.map { (key, _) -> session.prepared.getValue(key) to requireNotNull(qualities[key]) }
+                    val selectedItems = readyItems.values.toList()
                     val requestedLanguage = if (noSubtitles) "" else language
                     if (store.requestNotifications && Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) permissions.launch(Manifest.permission.POST_NOTIFICATIONS)
                     session.scope.launch {
                         try {
-                            val requests = coroutineScope {
+                            val (queued, failed) = coroutineScope {
                                 val slots = Semaphore(3)
-                                selectedItems.map { (item, quality) -> async { slots.withPermit {
-                                    val audioTracks = item.audioTracksFor(quality)
-                                    val index = when (audioLabel) {
-                                        "Default" -> null
-                                        "All tracks" -> -1
-                                        else -> audioTracks.firstOrNull { it.label == audioLabel }?.index ?: error("Selected audio is unavailable.")
-                                    }
-                                    item.downloadRequest(quality, requestedLanguage, prefs.autoDisplaySubtitles, index, resolveAudio = { target,audio ->
-                                        com.aliflix.app.player.NativeStreamResolver(activity,(activity.application as AliflixApplication).playbackProgressStore,session.host).use {
-                                            it.resolve(target,0,emptySet(),audioLanguage=audio) {}
+                                val results = Channel<Result<DownloadRequest>>(selectedItems.size)
+                                selectedItems.forEach { item ->
+                                    launch {
+                                        val result = try {
+                                            Result.success(slots.withPermit {
+                                                item.pickerRequest(activity, session.host, requestedLanguage, audioLabel, prefs.autoDisplaySubtitles)
+                                            })
+                                        } catch (failure: Exception) {
+                                            currentCoroutineContext().ensureActive()
+                                            Result.failure(failure)
                                         }
-                                    }) { gate ->
-                                        com.aliflix.app.player.SerienstreamBrowserSession.approve(activity, session.host, gate)
+                                        results.send(result)
                                     }
-                                } } }.awaitAll()
+                                }
+                                val added = mutableSetOf<String>()
+                                val failures = mutableListOf<Throwable>()
+                                repeat(selectedItems.size) {
+                                    results.receive().fold(onSuccess = { request ->
+                                        try {
+                                            if (request.id !in store.blockedIds()) store.enqueue(listOf(request))
+                                            added += request.id
+                                        } catch (failure: Exception) {
+                                            currentCoroutineContext().ensureActive()
+                                            failures += failure
+                                        }
+                                    }, onFailure = failures::add)
+                                }
+                                added to failures
                             }
-                            val latestBlocked = store.blockedIds()
-                            val requestsToQueue = requests.filter { it.id !in latestBlocked }.distinctBy { it.id }
-                            if (requestsToQueue.isNotEmpty()) store.enqueue(requestsToQueue)
-                            dismiss()
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (gate: com.aliflix.app.player.SerienstreamVerificationRequired) {
-                            queuedVerification = gate.selection to gate
-                            error = "Verify Serienstream, then retry this download."
+                            submitted = submitted + queued
+                            val gate = failed.filterIsInstance<com.aliflix.app.player.SerienstreamVerificationRequired>().firstOrNull()
+                            if (gate != null) queuedVerification = gate.selection to gate
+                            error = when {
+                                gate != null -> "Verify Serienstream, then retry this download."
+                                failed.any { it.message?.startsWith("Free space") == true } -> "Free space or increase the download limit in Settings."
+                                failed.isNotEmpty() -> "Could not start ${if (seasonPicker) "${failed.size} episode(s)" else "the download"}. Check audio and subtitles or choose a different source."
+                                else -> null
+                            }
+                            if (failed.isEmpty() && queued.size == selected.size) dismiss()
                         }
-                        catch (_: Exception) { error = "Download could not start. Check audio/subtitles and try again." }
                         finally { saving = false }
                     }
                 }) {
                     if (saving) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
-                    Text(if (saving) "Starting downloads" else if (selected.size > 1) "Download ${selected.size} episodes" else "Download")
+                    Text(when {
+                        saving -> if (noSubtitles) "Starting downloads…" else "Preparing download…"
+                        selected.size > 1 && readyItems.size in 1 until selected.size -> "Download ${readyItems.size} of ${selected.size}"
+                        selected.size > 1 -> "Download ${selected.size} episodes"
+                        else -> "Download"
+                    })
                 }
             }
         }
@@ -627,7 +692,8 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
     }
     retrying?.let { saved ->
         val s = saved.selection
-        DownloadPicker(s.media, if (s.media.type == MediaType.TV) Episode(s.seasonNumber ?: 1, s.episodeNumber ?: 1, s.episodeTitle.orEmpty()) else null) { retrying = null }
+        DownloadPicker(s.media, if (s.media.type == MediaType.TV) Episode(s.seasonNumber ?: 1, s.episodeNumber ?: 1, s.episodeTitle.orEmpty()) else null,
+            refreshSources = true) { retrying = null }
     }
     deleting?.let { saved ->
         Dialog(onDismissRequest = { deleting = null }) {
@@ -795,10 +861,10 @@ internal fun aliflixDownloadCount(entries: List<SavedDownload>): Int =
                             }
                         }
                         if (d.state == Download.STATE_DOWNLOADING) {
-                            val fraction = if (saved.percent >= 0) saved.percent / 100f else if (saved.estimate > 0) saved.downloadedBytes.toFloat() / saved.estimate else -1f
-                            val smooth by androidx.compose.animation.core.animateFloatAsState(fraction.coerceIn(0f, .99f),
+                            val fraction = saved.progressFraction()
+                            val smooth by androidx.compose.animation.core.animateFloatAsState((fraction ?: 0f).coerceAtMost(.99f),
                                 animationSpec = androidx.compose.animation.core.tween(300, easing = androidx.compose.animation.core.LinearEasing), label = "transfer progress")
-                            if (fraction >= 0) LinearProgressIndicator(progress = { smooth }, modifier = Modifier.fillMaxWidth())
+                            if (fraction != null) LinearProgressIndicator(progress = { smooth }, modifier = Modifier.fillMaxWidth())
                             else LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                         if (d.state != Download.STATE_COMPLETED) Text(when (d.state) {
@@ -1036,8 +1102,10 @@ internal fun Modifier.downloadAtmosphere(): Modifier = background(
     modifier: Modifier = Modifier, onChoice: (String) -> Unit) {
     Box(modifier) {
         var menu by remember { mutableStateOf(false) }
-        OutlinedButton(onClick = { menu = true }, enabled = enabled && tracks.size > 1,
-            shape = AliflixCorners.Card, border = null, colors = ButtonDefaults.outlinedButtonColors(disabledContentColor = AliflixContentSecondary), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+        TextButton(onClick = { menu = true }, enabled = enabled && tracks.size > 1,
+            shape = AliflixCorners.Card, colors = ButtonDefaults.textButtonColors(
+                contentColor = AliflixContentPrimary, disabledContentColor = AliflixContentSecondary),
+            modifier = Modifier.heightIn(min = 48.dp)) {
             Icon(Icons.Rounded.Audiotrack, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
             Text("Audio: ${if (tracks.size == 1) tracks.single().label else name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (tracks.size == 1 && tracks.single().original) {
@@ -1045,7 +1113,7 @@ internal fun Modifier.downloadAtmosphere(): Modifier = background(
                 Text("Original", fontSize = 10.sp, color = AliflixAccentSecondary,
                     modifier = Modifier.background(AliflixAccentPrimary.copy(alpha = .16f), AliflixCorners.Small).padding(horizontal = 7.dp, vertical = 3.dp))
             }
-            if (tracks.size > 1) Icon(Icons.Rounded.ExpandMore, "Audio tracks", Modifier.size(18.dp))
+            if (tracks.size > 1) Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
         }
         if (menu) ModalBottomSheet(onDismissRequest = { menu = false }, shape = AliflixCorners.Chrome,
             containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated).copy(alpha = 1f), contentColor = AliflixContentPrimary) {

@@ -43,10 +43,12 @@ class DownloadBatchUiTest {
         var audioForPrepared: (String) -> List<DownloadAudioTrack> = { emptyList() }
         var heightsForPrepared: (String) -> List<Int> = { listOf(1080, 720, 480) }
         val enqueued = mutableListOf<List<Pair<String, String>>>()
+        val enqueuedUris = mutableListOf<String>()
         val paused = mutableListOf<String>()
         val resumed = mutableListOf<String>()
         var discoveryGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var progressiveGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var siblingGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var preparations = 0
         var discoveries = 0
         var unavailable: (String) -> Boolean = { false }
@@ -56,13 +58,15 @@ class DownloadBatchUiTest {
             val gate = progressiveGate ?: return super<DownloadUiDependencies>.discover(activity, host, selection, language, onUpdate)
             // Quality discovery is local: avoid Flixer's real subtitle lookup on enqueue.
             val fixtureSelection = selection.copy(source = com.aliflix.app.model.PlaybackSource(com.aliflix.app.model.PlaybackProviderId.RAMOFLIX))
-            fun source(vararg heights: Int) = PreparedDownload(fixtureSelection, request(fixtureSelection),
-                heights.map { DownloadQuality("${it}p", it, 1_000_000, true, emptyList()) }, true, "Fixture")
-            val early = source(560, 320)
+            fun source(server: String, vararg heights: Int) = PreparedDownload(fixtureSelection,
+                request(fixtureSelection).let { it.copy(url = "${it.url}?server=$server") },
+                heights.map { DownloadQuality("${it}p", it, if (it == 320) 2_000_000 else 1_000_000, true, emptyList()) },
+                true, server)
+            val early = source("Early", 560, 320)
             val options = early.qualities.map { DownloadOption(it, early) }.toMutableList()
             onUpdate(DownloadDiscovery(options.toList()))
             gate.await()
-            val later = source(1080, 930, 720)
+            val later = source("Later", 1080, 930, 720, 560)
             options += later.qualities.map { DownloadOption(it, later) }
             return DownloadDiscovery(options, true).also(onUpdate).prepared()
         }
@@ -73,6 +77,7 @@ class DownloadBatchUiTest {
             onPrepared: (String, PreparedDownload) -> Unit, onError: (String, String) -> Unit) {
             preparations++
             if (cached.isEmpty()) discoveryGate?.await()
+            else siblingGate?.await()
             selections.forEach { (key, selection) ->
                 if (unavailable(key)) { onError(key, "Episode unavailable"); return@forEach }
                 onPrepared(key, cached[key] ?: PreparedDownload(selection.copy(source = com.aliflix.app.model.PlaybackSource(com.aliflix.app.model.PlaybackProviderId.RAMOFLIX)), request(selection),
@@ -82,6 +87,7 @@ class DownloadBatchUiTest {
         }
         override fun blockedIds() = emptySet<String>()
         override suspend fun enqueue(requests: List<DownloadRequest>) {
+            enqueuedUris.addAll(requests.map { it.uri.toString() })
             enqueued.add(requests.map { it.id to JSONObject(String(it.data, Charsets.UTF_8)).getString("quality") })
         }
         override fun pause(id: String) { paused.add(id) }
@@ -106,7 +112,7 @@ class DownloadBatchUiTest {
         return SavedDownload(download, playback, "720p", contentLength)
     }
 
-    private fun openPicker(fake: FakeUi, episode: Episode?, readyLabel: String = "Balanced") {
+    private fun openPicker(fake: FakeUi, episode: Episode?, readyLabel: String = "${fake.heightsForPrepared("").first()}p") {
         compose.setContent { com.aliflix.app.ui.theme.AliflixMobileTheme { DownloadButton(Media(1396, MediaType.TV, "Series"), episode, dependencies = fake) } }
         val description = if (episode == null) "Download, Series" else
             "Download, Series, season ${episode.seasonNumber}, episode ${episode.number}"
@@ -141,7 +147,7 @@ class DownloadBatchUiTest {
 
     @Test fun mediumPreferenceWithTwoDetectedQualitiesActuallyEnqueuesLower() {
         val fake = FakeUi().apply { heightsForPrepared = { listOf(930,320) } }
-        openPicker(fake,Episode(1,1,"Episode 1"),readyLabel = "Best")
+        openPicker(fake,Episode(1,1,"Episode 1"))
         compose.onAllNodesWithText("Download").onLast().performClick()
         compose.waitUntil(5_000) { fake.enqueued.isNotEmpty() }
         assertEquals("320p",fake.enqueued.single().single().second)
@@ -150,7 +156,7 @@ class DownloadBatchUiTest {
     private fun selectAll() {
         // Opening the batch picker selects all eligible episodes automatically.
         compose.waitUntil(10_000) {
-            compose.onAllNodesWithText("Balanced").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodes(hasText("Download 3 episodes") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
     }
 
@@ -166,7 +172,7 @@ class DownloadBatchUiTest {
             }
         }
         compose.onNodeWithContentDescription("Download, Series").performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Balanced").fetchSemanticsNodes().isNotEmpty() }
+        selectAll()
         compose.onNodeWithText("Download 3 episodes").assertIsDisplayed()
         compose.onNodeWithText("Episodes").performClick()
         compose.onNodeWithText("Clear").performScrollTo()
@@ -178,7 +184,7 @@ class DownloadBatchUiTest {
         compose.onNodeWithText("Download 3 episodes").assertIsDisplayed()
     }
 
-    @Test fun initialSkeletonDisablesDownloadUntilDiscoveryFinishes() {
+    @Test fun initialSkeletonDisablesDownloadUntilAChoiceExists() {
         val fake = FakeUi()
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
         fake.discoveryGate = gate
@@ -189,12 +195,12 @@ class DownloadBatchUiTest {
         compose.onNodeWithText("Finding download options…").assertIsDisplayed()
         compose.onAllNodesWithText("Download").onLast().assertIsNotEnabled()
         gate.complete(Unit)
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Balanced").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Balanced").assertIsDisplayed()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("720p").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("720p").assertIsDisplayed()
         compose.onNodeWithText("Finding download options…").assertDoesNotExist()
     }
 
-    @Test fun aQualityChosenDuringDiscoverySurvivesLaterProviderResults() {
+    @Test fun downloadStartsWhileAnotherSourceIsStillBeingChecked() {
         val fake = FakeUi()
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
         fake.progressiveGate = gate
@@ -204,44 +210,88 @@ class DownloadBatchUiTest {
         compose.onNodeWithContentDescription("Download, Progressive fixture").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithText("560p").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("560p").performClick()
-        compose.onAllNodesWithText("Download").onLast().assertIsNotEnabled()
-        gate.complete(Unit)
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Balanced").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("560p").assertIsDisplayed()
-        compose.waitUntil(5_000) { !compose.onAllNodesWithText("Download").onLast().fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled) }
-        compose.onAllNodesWithText("Download").onLast().performClick()
+        compose.onNodeWithText("Checking more sources…").assertIsDisplayed()
+        compose.onAllNodesWithText("Download").onLast().assertIsEnabled().performClick()
         compose.waitUntil(5_000) { fake.enqueued.isNotEmpty() }
         assertEquals("560p", fake.enqueued.single().single().second)
+        assertTrue(fake.enqueuedUris.single().endsWith("server=Early"))
+        assertTrue(!gate.isCompleted)
+    }
+
+    @Test fun sameResolutionOnAnotherServerCanBeSelectedWithoutReplacingTheEarlyChoice() {
+        val fake = FakeUi()
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        fake.progressiveGate = gate
+        compose.setContent { com.aliflix.app.ui.theme.AliflixMobileTheme {
+            DownloadButton(Media(2147482003, MediaType.MOVIE, "Server fixture"), dependencies = fake)
+        } }
+        compose.onNodeWithContentDescription("Download, Server fixture").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("560p").fetchSemanticsNodes().isNotEmpty() }
+        val provider = com.aliflix.app.model.PlaybackProviderId.RAMOFLIX.displayName
+        val early = compose.onNodeWithTag("download-option:$provider · Early:560p")
+        early.performClick()
+        gate.complete(Unit)
+        val laterTag = "download-option:$provider · Later:560p"
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag(laterTag).fetchSemanticsNodes().isNotEmpty() }
+        early.assertIsSelected()
+        compose.onNodeWithText("Smaller file").assertDoesNotExist()
+        compose.onNodeWithTag(laterTag).performScrollTo().performClick().assertIsSelected()
+        compose.onAllNodesWithText("Download").onLast().performClick()
+        compose.waitUntil(5_000) { fake.enqueued.isNotEmpty() }
+        assertTrue(fake.enqueuedUris.single().endsWith("server=Later"))
+    }
+
+    @Test fun changingSubtitleLanguageKeepsTheVerifiedSourceReady() {
+        val fake = FakeUi()
+        openPicker(fake, Episode(1, 1, "Episode 1"))
+        compose.onNodeWithText("Subtitles:", substring = true).performClick()
+        compose.onNodeWithText("Arabic").performClick()
+        compose.onNodeWithText("Subtitles: Arabic").assertExists()
+        compose.onAllNodesWithText("Download").onLast().assertIsEnabled()
+        assertEquals(1, fake.discoveries)
+    }
+
+    @Test fun readySeasonEpisodeCanStartAndTheRemainingSelectionStaysOpen() {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val fake = FakeUi().apply { siblingGate = gate }
+        openPicker(fake, null)
+        compose.onNodeWithText("Download 1 of 3").assertIsEnabled().performClick()
+        compose.waitUntil(5_000) { fake.enqueued.flatten().size == 1 }
+        assertEquals("tv:1396:s1:e1", fake.enqueued.flatten().single().first)
+        gate.complete(Unit)
+        compose.waitUntil(10_000) { compose.onAllNodes(hasText("Download 2 episodes") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Download 2 episodes").performClick()
+        compose.waitUntil(5_000) { fake.enqueued.flatten().size == 3 }
+        assertEquals(listOf("tv:1396:s1:e1", "tv:1396:s1:e2", "tv:1396:s1:e3"), fake.enqueued.flatten().map { it.first }.sorted())
     }
     @Test fun retryingOneUnavailableEpisodePreservesTheSeasonAnchorDiscovery() {
         val fake = FakeUi()
         fake.unavailable = { it.contains(":e2:") }
         openPicker(fake, null)
         compose.waitUntil(5_000) { compose.onAllNodesWithText("Unavailable").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Download 3 episodes").assertIsNotEnabled()
+        compose.onNodeWithText("Download 2 of 3").assertIsEnabled()
         val discoveries = fake.discoveries
         fake.unavailable = { false }
         // Reveal the nested episode list in the outer sheet before injecting a tap.
         compose.onNodeWithTag("download-episodes-list").performScrollTo()
         compose.onNodeWithText("Retry").performScrollTo().performClick()
-        compose.waitUntil(5_000) { !compose.onNodeWithText("Download 3 episodes").fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled) }
+        selectAll()
         assertEquals(discoveries, fake.discoveries)
         compose.onNodeWithText("Download 3 episodes").performClick()
-        compose.waitUntil(5_000) { fake.enqueued.isNotEmpty() }
-        assertTrue(fake.enqueued.single().all { it.second == "720p" })
+        compose.waitUntil(5_000) { fake.enqueued.flatten().size == 3 }
+        assertTrue(fake.enqueued.flatten().all { it.second == "720p" })
     }
     @Test fun sharedQualityMenuReplacesPerEpisodeMenusAndAppliesToAllEpisodes() {
         val fake = FakeUi()
         openPicker(fake, null)
         selectAll()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("Balanced").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Balanced").assertExists()
+        compose.onNodeWithText("720p").assertExists()
         assertEquals(0, compose.onAllNodes(hasContentDescription("Quality for E", true)).fetchSemanticsNodes().size)
-        compose.onNodeWithText("Best").performClick()
-        compose.waitUntil(5_000) { !compose.onNodeWithText("Download 3 episodes").fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled) }
+        compose.onNodeWithText("1080p").performClick()
+        selectAll()
         compose.onNodeWithText("Download 3 episodes").performClick()
-        compose.waitUntil(10_000) { fake.enqueued.isNotEmpty() }
-        val requests = fake.enqueued.single()
+        compose.waitUntil(10_000) { fake.enqueued.flatten().size == 3 }
+        val requests = fake.enqueued.flatten().sortedBy { it.first }
         assertEquals(listOf("tv:1396:s1:e1", "tv:1396:s1:e2", "tv:1396:s1:e3"), requests.map { it.first })
         assertTrue(requests.all { it.second == "1080p" })
         assertTrue(fake.paused.isEmpty())
@@ -255,8 +305,8 @@ class DownloadBatchUiTest {
         assertEquals(0, compose.onAllNodes(hasContentDescription("Quality for E", true)).fetchSemanticsNodes().size)
         compose.waitUntil(10_000) { !compose.onNodeWithText("Download 3 episodes").fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled) }
         compose.onNodeWithText("Download 3 episodes").performClick()
-        compose.waitUntil(10_000) { fake.enqueued.isNotEmpty() }
-        assertEquals(listOf("560p", "480p", "480p"), fake.enqueued.single().map { it.second })
+        compose.waitUntil(10_000) { fake.enqueued.flatten().size == 3 }
+        assertEquals(listOf("560p", "480p", "480p"), fake.enqueued.flatten().sortedBy { it.first }.map { it.second })
     }
 
     @Test fun identicalEpisodeAudioAppearsOnceBesideSharedQuality() {

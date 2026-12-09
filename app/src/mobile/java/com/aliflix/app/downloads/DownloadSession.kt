@@ -64,13 +64,14 @@ internal class DownloadSession private constructor(private val activity: Compone
     val errors = mutableStateMapOf<String, String>()
     val pending = mutableStateMapOf<String, Boolean>()
     private val timestamps = mutableMapOf<String, Long>()
+    private val discoveryTimestamps = mutableMapOf<String, Long>()
     private val jobs = mutableMapOf<String, Job>()
     val discoveries = mutableStateMapOf<String, DownloadDiscovery>()
     val verifications = mutableStateMapOf<String, Pair<PlaybackSelection, com.aliflix.app.player.SerienstreamVerificationRequired>>()
     private val tierSignatures = mutableMapOf<String, String>()
     private val validatedTiers = mutableMapOf<String, String>()
     private fun route(option: DownloadOption, language: String, audio: String, tier: DownloadQualityTier?) =
-        "${option.source.selection.source}:${option.source.server}:${option.quality.height}:$language:$audio:${tier?.name ?: "explicit"}"
+        "${option.id}:$language:$audio:${tier?.name ?: "explicit"}"
     fun validated(key: String, option: DownloadOption, language: String, audio: String, tier: DownloadQualityTier? = null) =
         validatedTiers[key] == route(option, language, audio, tier)
     fun retryEpisode(key: String) { prepared.remove(key); errors.remove(key); validatedTiers.remove(key); timestamps.remove(key) }
@@ -86,8 +87,8 @@ internal class DownloadSession private constructor(private val activity: Compone
     fun discover(store: DownloadUiDependencies, selection: PlaybackSelection, language: String, retry: Int = 0) {
         val id = key(selection, language)
         val jobKey = "discover:$id"
-        if (retry == 0 && (jobs[jobKey]?.isActive == true || discoveries[id]?.finished == true &&
-                android.os.SystemClock.elapsedRealtime() - (timestamps[id] ?: 0L) < 600_000)) return
+        if (retry == 0 && (jobs[jobKey]?.isActive == true || discoveries[id]?.let { it.finished && it.options.isNotEmpty() } == true &&
+                android.os.SystemClock.elapsedRealtime() - (discoveryTimestamps[id] ?: 0L) < 600_000)) return
         jobs.remove(jobKey)?.cancel()
         discoveries[id] = DownloadDiscovery(); errors.remove(id)
         jobs.keys.filter { it.startsWith("discover:${selection.media.key}") && it != jobKey }.toList().forEach { jobs.remove(it)?.cancel() }
@@ -97,7 +98,7 @@ internal class DownloadSession private constructor(private val activity: Compone
                 store.discover(activity, host, selection, language) { update ->
                     if (jobs[jobKey] === owner) discoveries[id] = update
                 }
-                if (jobs[jobKey] === owner) timestamps[id] = android.os.SystemClock.elapsedRealtime()
+                if (jobs[jobKey] === owner) discoveryTimestamps[id] = android.os.SystemClock.elapsedRealtime()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { if (jobs[jobKey] === owner) {
                 discoveries[id] = (discoveries[id] ?: DownloadDiscovery()).copy(finished = true)
@@ -153,12 +154,12 @@ internal class DownloadSession private constructor(private val activity: Compone
     }
 }
 
-internal class DownloadPickerState(media: Media, episode: Episode?, initialLanguage: String) {
+internal class DownloadPickerState(media: Media, episode: Episode?, val initialLanguage: String) {
     var seasons by mutableStateOf<List<Season>>(emptyList())
     var season by mutableIntStateOf(episode?.seasonNumber ?: 1)
     var episodes by mutableStateOf(listOfNotNull(episode))
     var chosen by mutableStateOf(if (media.type == MediaType.MOVIE) setOf("movie") else episode?.let { setOf("${it.seasonNumber}:${it.number}") }.orEmpty())
-    var height by mutableStateOf<Int?>(null)
+    var optionId by mutableStateOf<DownloadOptionId?>(null)
     var language by mutableStateOf(initialLanguage)
     var noSubtitles by mutableStateOf(false)
     var loading by mutableStateOf(false)

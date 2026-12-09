@@ -25,8 +25,11 @@ class OfflineDownloadTest {
         val fixture = if (alternate) files + ("master.m3u8" to ("#EXTM3U\n" +
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"low.m3u8\"\n" +
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"French\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,URI=\"high.m3u8\"\n" +
-            String(files.getValue("master.m3u8"), Charsets.UTF_8).substringAfter("#EXTM3U\n").replace("SUBTITLES=\"subs\"", "SUBTITLES=\"subs\",AUDIO=\"audio\""))
-            .toByteArray()) else files
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"French\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,URI=\"french.m3u8\"\n" +
+            String(files.getValue("master.m3u8"), Charsets.UTF_8).substringAfter("#EXTM3U\n").replace("SUBTITLES=\"subs\"", "SUBTITLES=\"subs\",AUDIO=\"audio\"") +
+            "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\npreview.m3u8\n")
+            .toByteArray()) + ("french.m3u8" to files.getValue("subtitles.m3u8")) +
+            ("preview.m3u8" to "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.2,\nlow0.ts\n#EXT-X-ENDLIST\n".toByteArray()) else files
         val server = OfflineFixtureServer(fixture, if (hls) "master.m3u8" else "video.mp4", if (hls) 0 else 8)
         val selection = PlaybackSelection(Media(2147482997, MediaType.MOVIE, "Offline fixture"))
         val id = playbackProgressKey(selection)
@@ -49,7 +52,14 @@ class OfflineDownloadTest {
             val aggregate = DownloadDiscovery(listOf(DownloadOption(foreign.qualities.first(), foreign), DownloadOption(quality, prepared)), true).prepared()
             val download = runBlocking { aggregate.downloadRequest(quality, "EN", true, if (alternate) -1 else null) }
             assertEquals(prepared.playback.url, download.uri.toString())
-            if (alternate) assertEquals(2, download.streamKeys.count { it.groupIndex == 1 })
+            if (alternate) {
+                assertEquals(2, download.streamKeys.count { it.groupIndex == 1 })
+                val french = runBlocking { aggregate.downloadRequest(quality, "FR", true) }
+                val frenchKey = quality.subtitleTracks?.playlists?.get("FR")
+                assertNotNull(frenchKey)
+                assertEquals(listOf(frenchKey), french.streamKeys.filter { it.groupIndex == 2 })
+                assertNotEquals(download.streamKeys.filter { it.groupIndex == 2 }, french.streamKeys.filter { it.groupIndex == 2 })
+            }
             // Manager and service use the same durable index/cache; foreground transfer is exercised below.
             ActivityScenario.launch<com.aliflix.app.MainActivity>(Intent(context, com.aliflix.app.MainActivity::class.java).putExtra("openDownloads", true)).use {
                 runBlocking { withContext(Dispatchers.Main) { store.enqueue(listOf(download)) } }

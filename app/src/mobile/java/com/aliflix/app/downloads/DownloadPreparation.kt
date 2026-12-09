@@ -4,7 +4,9 @@ package com.aliflix.app.downloads
 import android.net.Uri
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.StreamKey
+import androidx.media3.common.util.UriUtil
 import androidx.media3.datasource.DataSourceInputStream
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.hls.playlist.*
@@ -15,13 +17,21 @@ import com.aliflix.app.data.playbackProgressKey
 import com.aliflix.app.model.*
 import com.aliflix.app.player.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class DownloadQuality(val label: String, val height: Int, val bytes: Long, val estimated: Boolean,
-    val keys: List<StreamKey>, val audioGroupId: String? = null, val hasOriginalSubtitles: Boolean? = null) {
-    val sizeLabel get() = (if (estimated && bytes > 0) "≈ " else "") + downloadSize(bytes)
+    val keys: List<StreamKey>, val audioGroupId: String? = null, val hasOriginalSubtitles: Boolean? = null,
+    val subtitleTracks: DownloadSubtitleTracks? = null) {
+    val sizeLabel get() = if (bytes <= 0) "Size unknown" else (if (estimated) "≈ " else "") + downloadSize(bytes)
+}
+internal data class DownloadSubtitleTracks(
+    val embedded: Set<String>,
+    val playlists: Map<String, StreamKey> = emptyMap(),
+) {
+    fun contains(language: String): Boolean = language in embedded || language in playlists
 }
 internal data class DownloadAudioTrack(val label: String, val language: String?, val groupId: String, val index: Int, val bytes: Long = 0,
     val original: Boolean = false)
@@ -62,47 +72,77 @@ internal fun estimatedDownloadQuality(quality: DownloadQuality, tracks: List<Dow
     return quality.copy(bytes = bytes, estimated = true)
 }
 
+private val sourceProbeSlots = Semaphore(6)
+private data class DownloadProbeRoute(val provider: PlaybackProvider, val server: String? = null)
+
 internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLayout, selection: PlaybackSelection,
-    language: String, onUpdate: (DownloadDiscovery) -> Unit = {}, requiredAudio: String = "Default", allowVerification:Boolean=true): PreparedDownload {
+    language: String, onUpdate: (DownloadDiscovery) -> Unit = {}, requiredAudio: String = "Default",
+    allowVerification: Boolean = true, browseSources: Boolean = false, failedRoute: DownloadOptionId? = null): PreparedDownload {
     val progress = (activity.application as AliflixApplication).playbackProgressStore
     val prefs = PlaybackProviderRepository(activity).preferences.value
     val providers = downloadProviderOrder(selection)
-    var requiredVerification:SerienstreamVerificationRequired?=null
-    suspend fun attempt(provider: PlaybackProvider): PreparedDownload {
+    val alternateRoutes = mutableMapOf<DownloadProbeRoute, List<DownloadProbeRoute>>()
+    var requiredVerification: SerienstreamVerificationRequired? = null
+    suspend fun attempt(route: DownloadProbeRoute): PreparedDownload {
+        val provider = route.provider
         val candidate = selection.copy(source = if (provider == selection.source.identity) selection.source else prefs.sourceFor(selection.media, provider))
-        var server = ""
-        val request = try { NativeStreamResolver(activity, progress, host).use {
-            it.resolve(candidate, 0, emptySet(), allowVerification=allowVerification, onServer = { name -> server = name })
-        } } catch (verification: SerienstreamVerificationRequired) {
+        val excluded = failedRoute?.takeIf { it.source == candidate.source && it.server.isNotBlank() }
+            ?.let { setOf(it.server) }.orEmpty()
+        var server = route.server.orEmpty()
+        var listedServers = emptyList<String>()
+        try {
+            val request = NativeStreamResolver(activity, progress, host).use {
+                it.resolve(candidate, 0, excluded, preferredServer = route.server,
+                    strictPreferredServer = route.server != null, allowVerification = allowVerification && !browseSources,
+                    respectPlaybackQualityPreference = false,
+                    onServers = { names -> listedServers = names }, onServer = { name -> server = name })
+            }
+            check(route.server == null || route.server == server) { "The selected server changed." }
+            if (provider == MobilePlaybackProvider.SERIENSTREAM) DownloadSession.get(activity).let {
+                it.verifications.remove(it.key(candidate, language))
+            }
+            val readyRequest = request.copy(selectionJson = candidate.nativeJson(), subtitleLanguage = language.lowercase(), positionMs = 0)
+            val inspected = inspectDownload(candidate, readyRequest, language).copy(server = server)
+            val useful = inspected.qualities.filter { quality -> requiredAudio == "Default" ||
+                inspected.audioTracksFor(quality).let { tracks -> if (requiredAudio == "All tracks") tracks.isNotEmpty() else tracks.any { it.label == requiredAudio } } }
+            require(useful.isNotEmpty()) { "Selected audio unavailable" }
+            return inspected.copy(qualities = useful)
+        } catch (verification: SerienstreamVerificationRequired) {
             val session = DownloadSession.get(activity)
             session.verifications[session.key(candidate, language)] = candidate to verification
-            requiredVerification=verification
+            requiredVerification = verification
             throw verification
+        } finally {
+            if (route.server == null) {
+                alternateRoutes[route] = listedServers.filter { it.isNotBlank() && it != server && it !in excluded }.distinct()
+                    .take(2).map { DownloadProbeRoute(provider, it) }
+            }
         }
-        if (provider == MobilePlaybackProvider.SERIENSTREAM) DownloadSession.get(activity).let { it.verifications.remove(it.key(candidate, language)) }
-        val readyRequest = request.copy(selectionJson = candidate.nativeJson(), subtitleLanguage = language.lowercase(), positionMs = 0)
-        val inspected = inspectDownload(candidate, readyRequest, language).copy(server = server)
-        val useful = inspected.qualities.filter { quality -> requiredAudio == "Default" ||
-            inspected.audioTracksFor(quality).let { tracks -> if (requiredAudio == "All tracks") tracks.isNotEmpty() else tracks.any { it.label == requiredAudio } } }
-        require(useful.isNotEmpty()) { "Selected audio unavailable" }
-        return inspected.copy(qualities = useful)
     }
-    val primary=providers.first()
-    try {
-        val preferred=withTimeout(60_000) { attempt(primary) }
-        onUpdate(DownloadDiscovery(preferred.qualities.map { DownloadOption(it,preferred) },true))
-        return preferred
-    } catch (gate:SerienstreamVerificationRequired) { if(allowVerification)throw gate }
-    catch (cancelled:CancellationException) {
-        currentCoroutineContext().ensureActive()
-        if (!mayAutomaticallyLeaveSource(primary, cancelled)) throw IllegalStateException("Source unavailable · Retry", cancelled)
+    val raceProviders = browseSources || failedRoute != null
+    if (!raceProviders) {
+        val primary = providers.first()
+        try {
+            val preferred = withTimeout(60_000) { sourceProbeSlots.withPermit { attempt(DownloadProbeRoute(primary)) } }
+            onUpdate(DownloadDiscovery(preferred.qualities.map { DownloadOption(it, preferred) }, true))
+            return preferred
+        } catch (gate: SerienstreamVerificationRequired) {
+            if (allowVerification) throw gate
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!mayAutomaticallyLeaveSource(primary, error)) throw error
+        }
     }
-    catch (error:Exception) {
-        currentCoroutineContext().ensureActive()
-        if (!mayAutomaticallyLeaveSource(primary, error)) throw error
+    val routes = (if (raceProviders) providers else providers.drop(1)).map { DownloadProbeRoute(it) }
+    val discovery = discoverDownloadOptions(routes, { route ->
+        sourceProbeSlots.withPermit {
+            withTimeout(if (route.provider == MobilePlaybackProvider.SERIENSTREAM) 38_000 else 25_000) { attempt(route) }
+        }
+    }, onUpdate, alternates = { alternateRoutes[it].orEmpty() }, stopAtFirst = !browseSources)
+    if (discovery.options.isEmpty()) {
+        requiredVerification?.let { throw it }
     }
-    return try{discoverDownloadOptions(providers.drop(1), ::attempt, onUpdate).prepared()}
-    catch(error:IllegalStateException){throw (requiredVerification?:error)}
+    return discovery.prepared()
 }
 
 internal suspend fun prepareDownloadBatch(activity: ComponentActivity, host: FrameLayout,
@@ -112,11 +152,13 @@ internal suspend fun prepareDownloadBatch(activity: ComponentActivity, host: Fra
     val progress = (activity.application as AliflixApplication).playbackProgressStore
     val prefs = PlaybackProviderRepository(activity).preferences.value
     prepareDownloadBatchInternal(selections, language, cached,
-        discover = { selection -> prepareDownload(activity, host, selection, language, requiredAudio = requiredAudio) },
+        discover = { selection -> prepareDownload(activity, host, selection, language, requiredAudio = requiredAudio,
+            allowVerification = pinnedAnchor == null, failedRoute = pinnedAnchor?.id) },
         resolvePinned = { selection, server ->
             var actualServer = ""
             val request = NativeStreamResolver(activity, progress, host).use {
                 it.resolve(selection, 0, emptySet(), preferredServer = server, strictPreferredServer = true,
+                    allowVerification = pinnedAnchor == null, respectPlaybackQualityPreference = false,
                     onServer = { name -> actualServer = name })
             }
             check(actualServer == server) { "The selected server changed." }
@@ -268,105 +310,152 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
                 buildList { for (g in 0 until groups.length) for (t in 0 until groups[g].length) add(groups[g].getFormat(t)) }
             }
     }
-    fun List<androidx.media3.common.Format>.hasSubtitles(): Boolean = any {
-        androidx.media3.common.MimeTypes.isText(it.sampleMimeType) &&
-            canonicalSubtitleLanguageCode(it.language.orEmpty()) == canonicalSubtitleLanguageCode(language)
-    }
+    val requestedLanguage = canonicalSubtitleLanguageCode(language)
+    fun List<androidx.media3.common.Format>.subtitleLanguages(): Set<String> = filter {
+        androidx.media3.common.MimeTypes.isText(it.sampleMimeType)
+    }.map { canonicalSubtitleLanguageCode(it.language.orEmpty()) }.filter(String::isNotBlank).toSet()
     suspend fun playlist(url: String): HlsPlaylist {
         val source = factory.createDataSource()
         return inspectDownloadSource(source) { DataSourceInputStream(source, DataSpec(Uri.parse(url))).use {
             HlsPlaylistParser().parse(Uri.parse(url), it)
         } }
     }
-    suspend fun estimateSegments(playlist: HlsMediaPlaylist): Long {
+    suspend fun estimateSegments(playlist: HlsMediaPlaylist, firstLength: Long): Long {
         val segments = playlist.segments
-        if (segments.isEmpty()) return 0
-        val sampled = listOf(0, segments.size / 2, segments.lastIndex).distinct().mapNotNull { index ->
-            val segment = segments[index]
-            val length = if (segment.byteRangeLength > 0) segment.byteRangeLength else runCatching {
-                val source = factory.createDataSource()
-                inspectDownloadSource(source) { source.open(DataSpec(androidx.media3.common.util.UriUtil.resolveToUri(playlist.baseUri, segment.url))) }
-            }.getOrDefault(0)
-            if (length > 0 && segment.durationUs > 0) length to segment.durationUs else null
+        if (segments.all { it.byteRangeLength > 0 }) return segments.sumOf { it.byteRangeLength }
+        if (segments.size == 1) return firstLength.coerceAtLeast(0)
+        val samples = listOf(0, segments.size / 3, segments.size * 2 / 3).distinct()
+        val rates = withTimeoutOrNull(1_500) {
+            coroutineScope {
+                samples.map { index -> async {
+                    val segment = segments[index]
+                    val bytes = when {
+                        segment.byteRangeLength > 0 -> segment.byteRangeLength
+                        index == 0 -> firstLength
+                        else -> try {
+                            val source = factory.createDataSource()
+                            inspectDownloadSource(source) { source.open(DataSpec(UriUtil.resolveToUri(playlist.baseUri, segment.url))) }
+                        } catch (_: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            0
+                        }
+                    }
+                    if (bytes > 0 && segment.durationUs > 0) bytes.toDouble() / segment.durationUs else null
+                } }.awaitAll().filterNotNull().sorted()
+            }
+        }.orEmpty()
+        // The first segment can be a short intro or logo with a very different bitrate.
+        return when (rates.size) {
+            3 -> (rates[1] * playlist.durationUs).toLong()
+            2 -> (rates.average() * playlist.durationUs).toLong()
+            else -> 0
         }
-        val duration = sampled.sumOf { it.second }
-        return if (duration > 0) (sampled.sumOf { it.first }.toDouble() / duration * playlist.durationUs * 1.03).toLong() else 0
     }
+    val expectedDuration = nativeDurationRange(selection)
+    fun matchesTitleLength(media: HlsMediaPlaylist) =
+        media.durationUs > 0 && (expectedDuration == null || media.durationUs / 1_000 in expectedDuration)
+    fun List<androidx.media3.common.Format>.hasVideo() = any { it.height > 0 || MimeTypes.isVideo(it.sampleMimeType) }
     if (!request.mimeType.contains("mpegurl", true) && !request.url.substringBefore('?').endsWith(".m3u8")) {
         val source = factory.createDataSource()
         val size = inspectDownloadSource(source) { source.open(DataSpec(Uri.parse(request.url))) }
         val tracks = originalTracks()
         require(tracks.none { it.drmInitData != null }) { "This video is protected." }
+        require(tracks.hasVideo()) { "No downloadable video track." }
         val height = tracks.maxOfOrNull { it.height }?.coerceAtLeast(0) ?: 0
+        val subtitles = DownloadSubtitleTracks(tracks.subtitleLanguages())
         return@withContext PreparedDownload(selection, request,
-            listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height, size.coerceAtLeast(0), false, emptyList())), tracks.hasSubtitles())
+            listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height, size.coerceAtLeast(0), false,
+                emptyList(), subtitleTracks = subtitles)), subtitles.contains(requestedLanguage))
     }
-    suspend fun downloadable(media: HlsMediaPlaylist): Boolean {
-        if (!media.hasEndTag || media.protectionSchemes != null || media.segments.isEmpty()) return false
+    // A readable VOD segment can be usable even if HTTP did not report its length.
+    suspend fun probeSegment(media: HlsMediaPlaylist): Long? {
+        if (!media.hasEndTag || media.protectionSchemes != null || media.segments.isEmpty()) return null
         val segment = media.segments.first()
         val source = factory.createDataSource()
         return try {
             inspectDownloadSource(source) {
-                val uri = androidx.media3.common.util.UriUtil.resolveToUri(media.baseUri, segment.url)
-                DataSourceInputStream(source, DataSpec.Builder().setUri(uri).setPosition(segment.byteRangeOffset.coerceAtLeast(0)).setLength(segment.byteRangeLength.takeIf { it > 0 } ?: androidx.media3.common.C.LENGTH_UNSET.toLong()).build())
-                    .use { it.read() >= 0 }
+                val uri = UriUtil.resolveToUri(media.baseUri, segment.url)
+                val length = source.open(DataSpec.Builder().setUri(uri).setPosition(segment.byteRangeOffset.coerceAtLeast(0))
+                    .setLength(segment.byteRangeLength.takeIf { it > 0 } ?: androidx.media3.common.C.LENGTH_UNSET.toLong()).build())
+                if (source.read(ByteArray(1), 0, 1) == 1) length else null
             }
-        } catch (_: Exception) { currentCoroutineContext().ensureActive(); false }
+        } catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
     }
     when (val manifest = playlist(request.url)) {
         is HlsMultivariantPlaylist -> {
             require(manifest.variants.isNotEmpty()) { "No downloadable qualities found." }
-            val subtitle = manifest.subtitles.withIndex().firstOrNull {
-                canonicalSubtitleLanguageCode(it.value.format.language.orEmpty()) == canonicalSubtitleLanguageCode(language)
+            suspend fun inspectRendition(url: String): Pair<HlsMediaPlaylist, Long>? {
+                val media = try { playlist(url) as? HlsMediaPlaylist }
+                    catch (_: Exception) { currentCoroutineContext().ensureActive(); null } ?: return null
+                return media to (probeSegment(media) ?: return null)
             }
-            val audioTracks = manifest.audios.withIndex().mapNotNull { (index, rendition) ->
-                val uri = rendition.url ?: return@mapNotNull null
-                val media = try { playlist(uri.toString()) as? HlsMediaPlaylist }
-                    catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
-                if (media == null || !downloadable(media)) return@mapNotNull null
+            // Share one inspection for renditions with the same playlist URL.
+            val renditions = (manifest.audios.mapNotNull { it.url } + manifest.variants.map { it.url })
+                .distinct().associateWith { url -> async { inspectRendition(url.toString()) } }
+            val audioTracks = manifest.audios.withIndex().map { (index, rendition) -> async {
+                val (media, firstLength) = rendition.url?.let { renditions.getValue(it).await() } ?: return@async null
                 DownloadAudioTrack(formatAudioTrackLabel(rendition.format.language, rendition.format.label),
-                    rendition.format.language, rendition.groupId, index, estimateSegments(media),
-                    original = !selection.media.originalLanguage.isBlank() && canonicalSubtitleLanguageCode(rendition.format.language.orEmpty()) == canonicalSubtitleLanguageCode(selection.media.originalLanguage))
-            }
-            val embedded = manifest.muxedCaptionFormats.orEmpty().any {
-                canonicalSubtitleLanguageCode(it.language.orEmpty()) == canonicalSubtitleLanguageCode(language)
-            }
-            val qualities = manifest.variants.mapIndexedNotNull { index, variant ->
-                currentCoroutineContext().ensureActive()
+                    rendition.format.language, rendition.groupId, index, estimateSegments(media, firstLength),
+                    original = selection.media.originalLanguage.isNotBlank() && canonicalSubtitleLanguageCode(rendition.format.language.orEmpty()) == canonicalSubtitleLanguageCode(selection.media.originalLanguage))
+            } }.awaitAll().filterNotNull()
+            val embedded = manifest.muxedCaptionFormats.orEmpty().subtitleLanguages()
+            val videoRenditions = manifest.variants.mapIndexedNotNull { index, variant ->
                 if (variant.format.drmInitData != null) return@mapIndexedNotNull null
-                val mediaPlaylist = try { playlist(variant.url.toString()) as? HlsMediaPlaylist }
-                    catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
-                if (mediaPlaylist == null || !downloadable(mediaPlaylist))
-                    return@mapIndexedNotNull null
+                val codecs = variant.format.codecs
+                if (!codecs.isNullOrBlank() && variant.format.height <= 0 && MimeTypes.getVideoMediaMimeType(codecs) == null &&
+                    MimeTypes.getAudioMediaMimeType(codecs) != null) return@mapIndexedNotNull null
+                val rendition = renditions.getValue(variant.url).await() ?: return@mapIndexedNotNull null
+                if (!matchesTitleLength(rendition.first)) return@mapIndexedNotNull null
+                index to rendition
+            }
+            val longestDuration = videoRenditions.maxOfOrNull { (_, rendition) -> rendition.first.durationUs } ?: 0L
+            val qualities = videoRenditions.filter { (_, rendition) -> rendition.first.durationUs >= longestDuration * 9 / 10 }
+                .map { (index, rendition) -> async {
+                currentCoroutineContext().ensureActive()
+                val variant = manifest.variants[index]
+                val (mediaPlaylist, firstLength) = rendition
                 val duration = mediaPlaylist.durationUs / 1_000_000.0
                 val audio = manifest.audios.withIndex().filter { it.value.groupId == variant.audioGroupId && audioTracks.any { track -> track.index == it.index } }
                     .let { tracks -> tracks.firstOrNull { it.value.format.selectionFlags and 1 != 0 } ?: tracks.firstOrNull() }
                 if (variant.audioGroupId != null && audio == null && manifest.audios.any { it.groupId == variant.audioGroupId && it.url != null })
-                    return@mapIndexedNotNull null
-                val variantSubtitle = manifest.subtitles.withIndex().firstOrNull {
-                    it.value.groupId == variant.subtitleGroupId && canonicalSubtitleLanguageCode(it.value.format.language.orEmpty()) == canonicalSubtitleLanguageCode(language)
-                }
+                    return@async null
+                val subtitles = DownloadSubtitleTracks(embedded, buildMap {
+                    manifest.subtitles.forEachIndexed { index, rendition ->
+                        val code = canonicalSubtitleLanguageCode(rendition.format.language.orEmpty())
+                        if (rendition.groupId == variant.subtitleGroupId && code.isNotBlank()) putIfAbsent(code, StreamKey(2, index))
+                    }
+                })
                 val keys = buildList {
                     add(StreamKey(0, index))
                     audio?.let { add(StreamKey(1, it.index)) }
-                    variantSubtitle?.let { add(StreamKey(2, it.index)) }
+                    subtitles.playlists[requestedLanguage]?.let(::add)
                 }
-                val bitrate = variant.format.averageBitrate.takeIf { it > 0 } ?: variant.format.peakBitrate
-                val bytes = if (bitrate > 0 && duration > 0) (bitrate * duration / 8 * 1.03).toLong()
-                    else estimateSegments(mediaPlaylist)
+                val audioBytes = audio?.let { track -> audioTracks.first { it.index == track.index }.bytes }
+                val bitrate = variant.format.averageBitrate
+                val bytes = when {
+                    mediaPlaylist.segments.all { it.byteRangeLength > 0 } &&
+                        (audioBytes == null || audioBytes > 0) -> estimateSegments(mediaPlaylist, firstLength) + (audioBytes ?: 0)
+                    bitrate > 0 && duration > 0 -> (bitrate * duration / 8).toLong()
+                    audioBytes == null || audioBytes > 0 -> estimateSegments(mediaPlaylist, firstLength)
+                        .takeIf { it > 0 }?.plus(audioBytes ?: 0) ?: 0
+                    else -> 0
+                }
                 val height = variant.format.height.coerceAtLeast(0)
                 DownloadQuality(if (height > 0) "${height}p" else "Original", height, bytes, true, keys, variant.audioGroupId,
-                    embedded || variantSubtitle != null)
-            }.sortedByDescending { it.height }
+                    subtitles.contains(requestedLanguage), subtitles)
+            } }.awaitAll().filterNotNull().sortedByDescending { it.height }
             require(qualities.isNotEmpty()) { "No downloadable qualities found." }
-            PreparedDownload(selection, request, qualities, subtitle != null || embedded, audioTracks = audioTracks)
+            PreparedDownload(selection, request, qualities, qualities.any { it.hasOriginalSubtitles == true }, audioTracks = audioTracks)
         }
         is HlsMediaPlaylist -> {
-            require(downloadable(manifest)) { "No downloadable video found." }
-            require(manifest.protectionSchemes == null) { "This video is protected." }
-            val tracks = originalTracks()
+            require(matchesTitleLength(manifest)) { "The video length doesn't match the selected title." }
+            val firstLength = requireNotNull(probeSegment(manifest)) { "No downloadable video found." }
+            val tracks = withTimeoutOrNull(4_000) { originalTracks() }.orEmpty()
+            require(tracks.isEmpty() || tracks.hasVideo()) { "No downloadable video track." }
             val height = tracks.maxOfOrNull { it.height }?.coerceAtLeast(0) ?: 0
-            PreparedDownload(selection, request, listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height, estimateSegments(manifest), true, emptyList())), tracks.hasSubtitles())
+            val subtitles = DownloadSubtitleTracks(tracks.subtitleLanguages())
+            PreparedDownload(selection, request, listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height,
+                estimateSegments(manifest, firstLength), true, emptyList(), subtitleTracks = subtitles)), subtitles.contains(requestedLanguage))
         }
         else -> error("No downloadable video found.")
     }
@@ -391,9 +480,11 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
             return refreshed.downloadRequest(closestDownloadQuality(refreshed.qualities, quality.height), language, autoSubtitles, resolveAudio = resolveAudio, approveProvider = approveProvider)
         }
     }
-    val originalSubtitles = quality.hasOriginalSubtitles ?: hasOriginalSubtitles
-    var vtt = playback.subtitlesVtt
-    if (selection.source.identity.hasSourceEditions && language.isNotBlank()) {
+    val requestedLanguage = canonicalSubtitleLanguageCode(language)
+    val originalSubtitles = quality.subtitleTracks?.contains(requestedLanguage) ?: (quality.hasOriginalSubtitles ?: hasOriginalSubtitles)
+    var vtt = playback.subtitlesVtt.takeIf { playback.subtitleLanguage.isBlank() ||
+        canonicalSubtitleLanguageCode(playback.subtitleLanguage) == requestedLanguage }.orEmpty()
+    if (!originalSubtitles && vtt.isBlank() && selection.source.identity.hasSourceEditions && language.isNotBlank()) {
         val caption = playback.sourceCaptionTracks().firstOrNull { canonicalSubtitleLanguageCode(it.languageCode) == canonicalSubtitleLanguageCode(language) }
         if (caption != null) {
             val cues = SubtitleRepository().download(caption, selection).getOrThrow()
@@ -401,7 +492,7 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
             vtt = nativeSubtitlesVtt(subtitleCuesJson(cues), 0.0)
         }
     }
-    if (selection.source.identity == MobilePlaybackProvider.FLIXER && language.isNotBlank()) {
+    if (!originalSubtitles && vtt.isBlank() && selection.source.identity == MobilePlaybackProvider.FLIXER && language.isNotBlank()) {
         val originals = FlixerSubtitleRepository.tracks(selection).filter { it.languageCode.equals(language, true) }.sortedBy { it.hearingImpaired }
         for (original in originals.take(3)) {
             val cues = withTimeoutOrNull(5_000) { SubtitleRepository().download(original, selection).getOrNull() }.orEmpty()
@@ -428,9 +519,16 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     val saved = playback.copy(subtitlesVtt = if (language.isBlank()) "" else vtt, subtitleLanguage = language.lowercase(),
         preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(), offlineDownloadId = playbackProgressKey(selection),
         offlineAutoSubtitles = autoSubtitles)
+    val size = estimatedDownloadQuality(quality, audioTracks, audioIndex)
+    val keys = downloadStreamKeys(quality, audioTracks, audioIndex)
+    val requestedKeys = when {
+        language.isBlank() -> keys.filterNot { it.groupIndex == 2 }
+        quality.subtitleTracks != null -> (keys.filterNot { it.groupIndex == 2 } +
+            listOfNotNull(quality.subtitleTracks.playlists[requestedLanguage])).sorted()
+        else -> keys
+    }
     return DownloadRequest.Builder(playbackProgressKey(selection), Uri.parse(playback.url))
-        .setMimeType(playback.mimeType).setStreamKeys(downloadStreamKeys(quality, audioTracks, audioIndex)
-            .filter { language.isNotBlank() || it.groupIndex != 2 })
+        .setMimeType(playback.mimeType).setStreamKeys(requestedKeys)
         .setData(JSONObject().put("playback", saved.toJson()).put("quality", quality.label)
-            .put("estimate", estimatedDownloadQuality(quality, audioTracks, audioIndex).bytes).toString().toByteArray(Charsets.UTF_8)).build()
+            .put("estimate", size.bytes).put("sizeEstimated", size.estimated).toString().toByteArray(Charsets.UTF_8)).build()
 }

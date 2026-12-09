@@ -40,10 +40,10 @@ class DownloadQualityPreferenceTest {
         val second = discovery(2160,1440,1080)
         assertEquals(720,preferredDownloadQuality(first.prepared(),DownloadQualityTier.MEDIUM)!!.height)
         assertEquals(1440,preferredDownloadQuality(second.prepared(),DownloadQualityTier.MEDIUM)!!.height)
-        assertEquals(480,selectedDownloadOption(first,DownloadQualityTier.HIGH,480)!!.quality.height)
+        assertEquals(480,selectedDownloadOption(first,DownloadQualityTier.HIGH,first.options.last().id)!!.quality.height)
         val progressive = discovery(1080,930,720,560,320)
-        assertEquals(560,selectedDownloadOption(progressive,DownloadQualityTier.HIGH,560)!!.quality.height)
-        assertEquals(720,selectedDownloadOption(first,DownloadQualityTier.MEDIUM,999)!!.quality.height)
+        assertEquals(560,selectedDownloadOption(progressive,DownloadQualityTier.HIGH,progressive.options[3].id)!!.quality.height)
+        assertEquals(720,selectedDownloadOption(first,DownloadQualityTier.MEDIUM,first.options.last().id.copy(height = 999))!!.quality.height)
     }
     @Test fun migrationIsPersistentIdempotentAndKeepsStreamingPreferencesSeparate() {
         val context = ApplicationProvider.getApplicationContext<Context>()

@@ -34,7 +34,7 @@ class DownloadDiscoveryTest {
         gate.complete(Unit); val result = job.await()
         assertEquals(4, peak); assertTrue(cancelled > 0); assertEquals(0, active)
         assertEquals(listOf(930, 560, 320), result.choices.map { it.quality.height })
-        assertEquals(560, result.default!!.quality.height)
+        assertEquals(560, selectedDownloadOption(result, DownloadQualityTier.MEDIUM, null)?.quality?.height)
         assertTrue(result.finished); assertTrue(updates.any { !it.finished && it.options.size == 1 })
         val aggregate = result.prepared()
         result.choices.forEach { option ->
@@ -45,17 +45,33 @@ class DownloadDiscoveryTest {
             assertEquals("Audio${owner.selection.media.id}", aggregate.audioTracksFor(option.quality).single().label)
         }
     }
-    @Test fun laterProvidersRetainAnExplicitPartialDiscoveryChoiceAndItsOwner() {
+    @Test fun laterProvidersRetainSameResolutionOptionsAndTheirExactOwners() {
         val early = source(1, 560, 320)
-        val later = source(2, 1080, 930, 720)
-        val discovery = DownloadDiscovery((early.qualities.map { DownloadOption(it, early) } +
-            later.qualities.map { DownloadOption(it, later) }), true)
-        assertEquals(listOf(1080, 720, 320), discovery.choices.map { it.quality.height })
-        val kept = discovery.choicesKeeping(560)
-        assertEquals(listOf(1080, 560, 320), kept.map { it.quality.height })
-        assertSame(early, kept[1].source)
-        assertEquals(discovery.choices, discovery.choicesKeeping(null))
-        assertEquals(discovery.choices, discovery.choicesKeeping(999))
+        val later = source(2, 1080, 930, 720, 560)
+        val options = early.qualities.map { DownloadOption(it, early) } + later.qualities.map { DownloadOption(it, later) }
+        val discovery = DownloadDiscovery(options, true)
+        assertEquals(listOf(560, 320, 1080, 930, 720, 560), discovery.options.map { it.quality.height })
+        assertSame(early, selectedDownloadOption(discovery, DownloadQualityTier.HIGH, null)?.source)
+        assertSame(later, selectedDownloadOption(discovery, DownloadQualityTier.HIGH, options.last().id)?.source)
+        assertEquals("cookie2", selectedDownloadOption(discovery, DownloadQualityTier.HIGH, options.last().id)?.source?.playback?.cookie)
+    }
+
+    @Test fun threeQualitiesDoNotStopProviderDiscoveryOrNamedServerProbes() = runTest {
+        val more = CompletableDeferred<Unit>()
+        val updates = mutableListOf<DownloadDiscovery>()
+        val job = async {
+            discoverDownloadOptions(listOf(1, 2), attempt = { id ->
+                if (id == 2) more.await()
+                if (id == 1) source(id, 1080, 720, 480) else source(id, 720)
+            }, onUpdate = updates::add, alternates = { id -> if (id == 1) listOf(3) else emptyList() })
+        }
+        runCurrent()
+        assertFalse(job.isCompleted)
+        assertEquals(listOf(1080, 720, 480), updates.first().options.map { it.quality.height })
+        assertFalse(updates.first().finished)
+        assertTrue(updates.last().options.any { it.source.server == "server3" })
+        more.complete(Unit)
+        assertEquals(setOf("server1", "server2", "server3"), job.await().options.map { it.source.server }.toSet())
     }
     @Test fun duplicatesAndUnknownsDoNotPrematurelyCompleteDiscovery() = runTest {
         var completed = 0
@@ -84,7 +100,7 @@ class DownloadDiscoveryTest {
         assertEquals(listOf(930, 640, 320), choices.map { it.quality.height })
         assertEquals(560, closestDownloadQuality(source(1, 560, 640).qualities, 600).height)
         val two = DownloadDiscovery(source(1, 930, 320).let { item -> item.qualities.map { DownloadOption(it, item) } }, true)
-        assertEquals(320, two.default!!.quality.height)
+        assertEquals(320, selectedDownloadOption(two, DownloadQualityTier.MEDIUM, null)?.quality?.height)
     }
     @Test fun animeRacesBothDedicatedCataloguesEvenWhenStartingFromAGeneralSource() {
         val anime = Media(21, MediaType.TV, "One Piece", originalLanguage = "ja", genres = listOf("Animation"))

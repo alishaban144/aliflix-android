@@ -43,6 +43,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
     private val lock = Any()
     private var pendingBytes = 0L
     private val refreshLock = kotlinx.coroutines.sync.Mutex()
+    private val enqueueLock = kotlinx.coroutines.sync.Mutex()
     private val index = DefaultDownloadIndex(database)
     val manager: DownloadManager = DownloadManager(context, index, DownloaderFactory { request ->
         val native = NativePlaybackRequest.fromJson(JSONObject(String(request.data, Charsets.UTF_8)).getString("playback"))
@@ -141,8 +142,9 @@ internal class OfflineDownloads private constructor(val context: Context) {
             }
         }
 
-    suspend fun enqueue(requests: List<DownloadRequest>) {
+    suspend fun enqueue(requests: List<DownloadRequest>) = enqueueLock.withLock {
         check(requests.isNotEmpty())
+        val ids = requests.map { it.id }.toSet()
         for (request in requests) {
             val existing = withContext(Dispatchers.IO) { index.getDownload(request.id) }
             check(existing?.state != Download.STATE_COMPLETED) { "Already downloaded. Delete the saved video to change quality." }
@@ -153,9 +155,13 @@ internal class OfflineDownloads private constructor(val context: Context) {
                 }
             }
         }
-        val reserved = entries.value.filter { it.id !in requests.map { r -> r.id } && it.download.state !in setOf(Download.STATE_COMPLETED, Download.STATE_REMOVING) }
-            .sumOf { (it.estimate - it.download.bytesDownloaded).coerceAtLeast(0) }
-        val incoming = requests.sumOf { JSONObject(String(it.data, Charsets.UTF_8)).optLong("estimate").coerceAtLeast(0) }
+        val reserved = entries.value.filter { it.id !in ids &&
+            it.download.state in setOf(Download.STATE_QUEUED, Download.STATE_DOWNLOADING, Download.STATE_RESTARTING) }
+            .sumOf { (it.download.contentLength - it.downloadedBytes).coerceAtLeast(0) }
+        val incoming = requests.sumOf { request ->
+            val metadata = JSONObject(String(request.data, Charsets.UTF_8))
+            if (metadata.optBoolean("sizeEstimated", true)) 0 else metadata.optLong("estimate").coerceAtLeast(0)
+        }
         val fits = withContext(Dispatchers.IO) { downloadFits(cache.cacheSpace, reserved, incoming, limitBytes, directory.usableSpace) }
         check(fits) { "Free space or increase the download limit in Settings." }
         requests.forEach {
