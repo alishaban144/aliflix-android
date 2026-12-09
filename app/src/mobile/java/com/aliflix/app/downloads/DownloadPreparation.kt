@@ -4,6 +4,7 @@ package com.aliflix.app.downloads
 import android.net.Uri
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.StreamKey
 import androidx.media3.common.util.UriUtil
@@ -369,7 +370,8 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
     }
     // A readable VOD segment can be usable even if HTTP did not report its length.
     suspend fun probeSegment(media: HlsMediaPlaylist): Long? {
-        if (!media.hasEndTag || media.protectionSchemes != null || media.segments.isEmpty()) return null
+        if (!media.hasEndTag || media.protectionSchemes != null || media.segments.isEmpty() ||
+            "#EXT-X-I-FRAMES-ONLY" in media.tags) return null
         val segment = media.segments.first()
         val source = factory.createDataSource()
         return try {
@@ -389,8 +391,15 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
                     catch (_: Exception) { currentCoroutineContext().ensureActive(); null } ?: return null
                 return media to (probeSegment(media) ?: return null)
             }
+            val videoVariants = manifest.variants.withIndex().filter { (_, variant) ->
+                val format = variant.format
+                val codecs = format.codecs
+                format.roleFlags and C.ROLE_FLAG_TRICK_PLAY == 0 && format.drmInitData == null &&
+                    (codecs.isNullOrBlank() || MimeTypes.getVideoMediaMimeType(codecs) != null ||
+                        MimeTypes.getAudioMediaMimeType(codecs) == null)
+            }
             // Share one inspection for renditions with the same playlist URL.
-            val renditions = (manifest.audios.mapNotNull { it.url } + manifest.variants.map { it.url })
+            val renditions = (manifest.audios.mapNotNull { it.url } + videoVariants.map { it.value.url })
                 .distinct().associateWith { url -> async { inspectRendition(url.toString()) } }
             val audioTracks = manifest.audios.withIndex().map { (index, rendition) -> async {
                 val (media, firstLength) = rendition.url?.let { renditions.getValue(it).await() } ?: return@async null
@@ -399,13 +408,9 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
                     original = selection.media.originalLanguage.isNotBlank() && canonicalSubtitleLanguageCode(rendition.format.language.orEmpty()) == canonicalSubtitleLanguageCode(selection.media.originalLanguage))
             } }.awaitAll().filterNotNull()
             val embedded = manifest.muxedCaptionFormats.orEmpty().subtitleLanguages()
-            val videoRenditions = manifest.variants.mapIndexedNotNull { index, variant ->
-                if (variant.format.drmInitData != null) return@mapIndexedNotNull null
-                val codecs = variant.format.codecs
-                if (!codecs.isNullOrBlank() && variant.format.height <= 0 && MimeTypes.getVideoMediaMimeType(codecs) == null &&
-                    MimeTypes.getAudioMediaMimeType(codecs) != null) return@mapIndexedNotNull null
-                val rendition = renditions.getValue(variant.url).await() ?: return@mapIndexedNotNull null
-                if (!matchesTitleLength(rendition.first)) return@mapIndexedNotNull null
+            val videoRenditions = videoVariants.mapNotNull { (index, variant) ->
+                val rendition = renditions.getValue(variant.url).await() ?: return@mapNotNull null
+                if (!matchesTitleLength(rendition.first)) return@mapNotNull null
                 index to rendition
             }
             val longestDuration = videoRenditions.maxOfOrNull { (_, rendition) -> rendition.first.durationUs } ?: 0L

@@ -26,9 +26,13 @@ class OfflineDownloadTest {
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"low.m3u8\"\n" +
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"French\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,URI=\"high.m3u8\"\n" +
             "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"French\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,URI=\"french.m3u8\"\n" +
+            "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=20000,RESOLUTION=1280x720,CODECS=\"avc1.640020\",URI=\"seek-preview.m3u8\"\n" +
+            "#EXT-X-STREAM-INF:BANDWIDTH=64000,RESOLUTION=1280x720,CODECS=\"mp4a.40.2\"\naudio-only.m3u8\n" +
             String(files.getValue("master.m3u8"), Charsets.UTF_8).substringAfter("#EXTM3U\n").replace("SUBTITLES=\"subs\"", "SUBTITLES=\"subs\",AUDIO=\"audio\"") +
             "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\npreview.m3u8\n")
             .toByteArray()) + ("french.m3u8" to files.getValue("subtitles.m3u8")) +
+            ("seek-preview.m3u8" to files.getValue("low.m3u8")) +
+            ("audio-only.m3u8" to files.getValue("low.m3u8")) +
             ("preview.m3u8" to "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.2,\nlow0.ts\n#EXT-X-ENDLIST\n".toByteArray()) else files
         val server = OfflineFixtureServer(fixture, if (hls) "master.m3u8" else "video.mp4", if (hls) 0 else 8)
         val selection = PlaybackSelection(Media(2147482997, MediaType.MOVIE, "Offline fixture"))
@@ -54,6 +58,7 @@ class OfflineDownloadTest {
             assertEquals(prepared.playback.url, download.uri.toString())
             if (alternate) {
                 assertEquals(2, download.streamKeys.count { it.groupIndex == 1 })
+                assertEquals(3, download.streamKeys.single { it.groupIndex == 0 }.streamIndex)
                 val french = runBlocking { aggregate.downloadRequest(quality, "FR", true) }
                 val frenchKey = quality.subtitleTracks?.playlists?.get("FR")
                 assertNotNull(frenchKey)
