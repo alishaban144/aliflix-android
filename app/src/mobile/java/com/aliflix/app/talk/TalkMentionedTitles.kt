@@ -50,8 +50,11 @@ internal fun talkAnswerTitleNames(text:String,known:List<TalkTitleCard>):List<St
         val name=match.groupValues.drop(1).firstOrNull{it.isNotBlank()}.orEmpty().trim()
         if(name.any{it.isLetter()}&&!name.endsWith('?')&&!name.endsWith('!'))found+=match.range.first to name
     }
-    Regex("(?:like|including|such as|try|watch|recommend) +((?:[A-Z][\\p{L}\\p{N}'’:-]*|(?:The|A|An))(?: +(?:[A-Z][\\p{L}\\p{N}'’:-]*|and|of|the|a|in|to)){1,8})").findAll(text).forEach{
+    Regex("(?:like|including|such as|try|watch|recommend|seen|watched|between|check out) +((?:[A-Z][\\p{L}\\p{N}'’:-]*|(?:The|A|An))(?: +(?:[A-Z][\\p{L}\\p{N}'’:-]*|and|of|the|a|in|to)){1,8})").findAll(text).forEach{
         found+=it.groups[1]!!.range.first to it.groupValues[1].trim()
+    }
+    Regex("""([\p{Lu}\p{N}][\p{L}\p{N}'’:-]*(?: +(?:[\p{Lu}\p{N}][\p{L}\p{N}'’:-]*|and|of|the|a|in|to|on|for|und|der|die|das)){0,7}) +\(((?:18|19|20)\d{2})\)""").findAll(text).forEach { match ->
+        found += match.groups[1]!!.range.first to "${match.groupValues[1].trim()} (${match.groupValues[2]})"
     }
     // Spoken transcripts have no reliable emphasis markup. A film as the
     // subject of a synopsis or a title followed by its year is still a candidate.

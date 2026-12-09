@@ -14,7 +14,7 @@ describe('Talk recent discovery and task continuity',()=>{
   expect(talkRecommendationCount('Find two recent science fiction films about identity.',3)).toBe(2);
   expect(talkRecommendationCount('Recommend three thoughtful science fiction movies, with one short reason each.',1)).toBe(3);
   expect(talkRecommendationCount('Give me one title',3)).toBe(1);
-  expect(talkRecommendationCount('movies about gentlemen')).toBe(3);
+  expect(talkRecommendationCount('movies about gentlemen')).toBe(8);
  });
  it('honors explicit recent discovery without inventing an era for broad themes',()=>{
   expect(talkRecommendationPolicy('Suggest a recent sci-fi movie',now).filters).toEqual({minimumYear:2023,maximumYear:2026});

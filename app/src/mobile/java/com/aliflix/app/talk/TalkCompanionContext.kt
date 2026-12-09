@@ -38,7 +38,7 @@ internal fun talkAppContext(context:Context):JSONObject {
             .put("provider",app.playbackProviderRepository.preferences.value.effectiveGeneralProvider.name)
             .put("recommendationsEnabled",app.recommendationStore.enabled.value))
         .put("capabilities",JSONObject()
-            .put("discovery",JSONObject().put("tool","recommendations").put("descriptionsAndSimilarity","inside_chat").put("voiceChoices",8).put("chatDefaultChoices",12).put("chatMaximumChoices",24).put("mediaType","inferred_from_request").put("seriesStatus",JSONArray(listOf("returning","ended"))).put("filtersLocation","Discover beside All, Movies and Series").put("results","each_reply_owns_its_collection"))
+            .put("discovery",JSONObject().put("tool","recommendations").put("descriptionsAndSimilarity","inside_chat").put("voiceDefaultChoices",8).put("voiceMaximumChoices",16).put("chatDefaultChoices",12).put("chatMaximumChoices",24).put("mediaType","inferred_from_request").put("seriesStatus",JSONArray(listOf("returning","ended"))).put("filtersLocation","Discover beside All, Movies and Series").put("results","each_reply_owns_its_collection"))
             .put("titleCards",JSONObject().put("tool","show_title_cards").put("identity","movie:id or tv:id").put("automaticForDiscussedTitles",true))
             .put("downloads",JSONObject().put("tool","app_control").put("action","download").put("execution","background_preparation_then_media3_service")
                 .put("requiredForSeries",JSONArray(listOf("season","episode"))).put("quality",JSONArray(listOf("low","medium","high"))).put("subtitleLanguage","supported BCP-47 code or off")

@@ -6,7 +6,7 @@ import { liveSetup } from '../src/talkProviders';
 
 describe('one conversation with mode-appropriate discovery',()=>{
  it('keeps voice small while chat defaults to a substantial bounded collection',()=>{
-  expect(talkRecommendationCount('Find thoughtful science fiction')).toBe(3);
+  expect(talkRecommendationCount('Find thoughtful science fiction')).toBe(8);
   expect(talkChatRecommendationCount('Find puzzle films about a broken memory')).toBe(12);
   expect(talkChatRecommendationCount('Give me 10+ unusual films')).toBe(10);
   expect(talkChatRecommendationCount('Give me twenty international movies')).toBe(20);

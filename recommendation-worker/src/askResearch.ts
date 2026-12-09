@@ -1204,7 +1204,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           usage.generationProject=generation.keySlot;
           usage.geminiCalls=1;
           if(!streamedAny)picks.forEach(enqueue);
-          if (input.count>=12 && picks.length<12) {
+          if (input.count>=6 && picks.length<input.count) {
             const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
             const seen = new Set(picks.map(pick=>titleKey(pick.title)));
             const add = (pick: {title:string;year:number;why?:string;id?:number}) => {
@@ -1215,14 +1215,14 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
               picks.push(pick);
             };
             if (request.mode==='similar') relatedRows.forEach(add);
-            if (picks.length<12) {
+            if (picks.length<input.count) {
               const alreadySelected=picks.map(({title,year})=>({title,year}));
               const remainingCount=input.count-picks.length;
-              const supplements=await Promise.all([
-                'Strong overlooked titles across earlier decades',
-                'Strong distinct matches across countries and styles',
-              ].map(curationFocus=>gemini4LiveRecommendationPicks(this.env,
-                {...input,count:Math.min(12,remainingCount),alreadySelected,curationFocus},
+              const focusPrompts=input.count>=12
+                ? ['Strong overlooked titles across earlier decades','Strong distinct matches across countries and styles']
+                : ['Additional distinct qualifying matches not yet listed'];
+              const supplements=await Promise.all(focusPrompts.map(curationFocus=>gemini4LiveRecommendationPicks(this.env,
+                {...input,count:Math.min(12,remainingCount+4),alreadySelected,curationFocus},
                 AbortSignal.any([signal,AbortSignal.timeout(4500)]))
                 .catch(()=>undefined)));
               for (const supplement of supplements) {
@@ -1248,8 +1248,29 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         relationships.forEach((pick, index) => enqueue(pick, index));
         console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:relationships.length}));
       }
-      usage.generated=picks.length;
       flush();await Promise.allSettled(lanes);
+      if(!request.candidateHints?.length&&request.pageSize>=6&&matched.size<Math.min(request.pageSize,8)&&picks.length>0&&Date.now()-started<12_000){
+        const titleKey=(title:string)=>title.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+        const seen=new Set(picks.map(p=>titleKey(p.title)));
+        const extra=await gemini4LiveRecommendationPicks(this.env,
+          {query,mode:request.mode,mediaType:request.mediaType,anchors:canonicalAnchors,filters:effectiveFilters,favorites,
+            count:Math.min(16,request.pageSize-matched.size+6),
+            alreadySelected:picks.map(({title,year})=>({title,year})),
+            curationFocus:'Additional distinct qualifying titles avoiding alreadySelected and watched exclusions'},
+          AbortSignal.any([signal,AbortSignal.timeout(4500)])).catch(()=>undefined);
+        if(extra?.picks.length){
+          usage.geminiCalls++;
+          for(const pick of extra.picks){
+            const name=titleKey(pick.title);
+            if(seen.has(name))continue;
+            seen.add(name);
+            enqueue(pick,picks.length);
+            picks.push(pick);
+          }
+          flush();await Promise.allSettled(lanes);
+        }
+      }
+      usage.generated=picks.length;
       remaining(signal);
       const results=[...matched.entries()].sort(([a],[b])=>a-b).map(([,result])=>result).slice(0,Math.min(24,request.pageSize));
       usage.elapsedMs=Date.now()-started;usage.firstResultsMs??=usage.elapsedMs;usage.verified=results.length;usage.accepted=results.length;

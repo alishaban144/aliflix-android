@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { talkChatRecommendationCount, talkRecommendationCount } from '../src/talkIntent';
+import { TalkContextSchema } from '../src/talkEvidence';
+import { liveSetup } from '../src/talkProviders';
+import { conversationLiveInstructions } from '../src/talkConversation';
+
+describe('talk v21 discovery, screen awareness, and zero-fluff upgrades', () => {
+ it('defaults open discovery requests to 8 voice / 12 chat and never truncates to 3', () => {
+  expect(talkRecommendationCount('suggest some surreal scifi movies to watch')).toBe(8);
+  expect(talkRecommendationCount('suggest some surreal scifi movies to watch', 3)).toBe(3);
+  expect(talkRecommendationCount('suggest some surreal scifi movies to watch', undefined, 8)).toBe(8);
+  expect(talkChatRecommendationCount('suggest some surreal scifi movies to watch')).toBe(12);
+ });
+
+ it('parses explicit multilingual quantities while ignoring years, seasons, and runtimes', () => {
+  expect(talkRecommendationCount('give me 5 dark psychological thrillers from 1999 under 110 minutes')).toBe(5);
+  expect(talkRecommendationCount('show me 12 sci-fi films from the last 3 years')).toBe(12);
+  expect(talkRecommendationCount('empfiehl mir sechs gute filme wie Dark')).toBe(6);
+  expect(talkRecommendationCount('اقترح لي ٥ أفلام خيال علمي')).toBe(5);
+  expect(talkRecommendationCount('movies after Season 2 under 95 min')).toBe(8);
+ });
+
+ it('configures v21 Gemini 4 Live setup without bridge, research_note, or present_recommendations', () => {
+  const voiceContext = TalkContextSchema.parse({ companionVersion: 21, textMode: false, recentProgress: [] });
+  const setup = liveSetup(voiceContext);
+  const tools = setup.tools[0].functionDeclarations as Array<{ name: string; parameters?: Record<string, any> }>;
+  const names = tools.map((t) => t.name);
+
+  expect(names).not.toContain('research_note');
+  expect(names).not.toContain('present_recommendations');
+  expect(names).toContain('recommendations');
+  expect(names).toContain('show_title_cards');
+
+  const recParams = tools.find((t) => t.name === 'recommendations')!.parameters!;
+  expect(recParams.properties.bridge).toBeUndefined();
+  expect(recParams.properties.candidates).toBeUndefined();
+  expect(recParams.properties.similarTo).toBeDefined();
+  expect(recParams.properties.count.maximum).toBe(16);
+
+  const cardParams = tools.find((t) => t.name === 'show_title_cards')!.parameters!;
+  expect(cardParams.properties.titles.maxItems).toBe(16);
+ });
+
+ it('keeps conciseLiveInstructions focused on visibleOnScreen and zero fluff for v21', () => {
+  const voiceContext = TalkContextSchema.parse({ companionVersion: 21, textMode: false, recentProgress: [] });
+  const prompt = conversationLiveInstructions(voiceContext);
+  expect(prompt).toContain('visibleOnScreen');
+  expect(prompt).toContain('ALREADY VISIBLE');
+  expect(prompt).toContain('once they appear');
+  expect(prompt).toContain('ZERO FLUFF');
+
+  const legacyContext = TalkContextSchema.parse({ companionVersion: 20, textMode: false, recentProgress: [] });
+  const legacyPrompt = conversationLiveInstructions(legacyContext);
+  expect(legacyPrompt).toContain('NATIVE ORCHESTRATOR');
+ });
+});

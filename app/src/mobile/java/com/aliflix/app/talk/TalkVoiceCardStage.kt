@@ -23,12 +23,13 @@ internal data class TalkCardPlacement(val x:Float,val y:Float,val width:Float,va
 /** Rows stay centred, including an incomplete final row. A selected title
  * occupies the same keyed stage, so its poster survives a focus transition. */
 internal fun talkVoiceCardPlacements(width:Float,count:Int,fontScale:Float=1f):List<TalkCardPlacement> {
-    if(count==0)return emptyList()
-    val columns=when { count==1->1; fontScale>1.3f||width<300->2; count>=7&&width>=350->4; else->3 }.coerceAtMost(count)
-    val card=minOf(if(count==1)112f else if(columns==4)76f else if(count>3)84f else 88f,(width-(columns-1)*12)/columns)
+    val shownCount=count.coerceAtMost(24)
+    if(shownCount<=0)return emptyList()
+    val columns=when { shownCount==1->1; fontScale>1.3f||width<300->2; else->3 }.coerceAtMost(shownCount)
+    val card=minOf(if(shownCount==1)116f else if(columns==2)102f else 98f,(width-(columns-1)*12)/columns)
     val height=card*1.5f+64*fontScale
-    return (0 until count.coerceAtMost(8)).map { index->
-        val row=index/columns;val rowCount=minOf(columns,count-row*columns)
+    return (0 until shownCount).map { index->
+        val row=index/columns;val rowCount=minOf(columns,shownCount-row*columns)
         TalkCardPlacement((width-rowCount*card-(rowCount-1)*12)/2+(index%columns)*(card+12),row*(height+12),card,height)
     }
 }
@@ -37,7 +38,7 @@ internal fun talkVoiceCardPlacements(width:Float,count:Int,fontScale:Float=1f):L
     titles:List<TalkTitleCard>,onOpen:(TalkTitleCard)->Unit,modifier:Modifier,motion:Boolean,
     focusedKey:String?,onBounds:(String,Rect)->Unit,
 ) {
-    val current=titles.distinctBy{it.key}.take(8)
+    val current=titles.distinctBy{it.key}.take(24)
     val retained=remember { mutableStateMapOf<String,TalkTitleCard>() }
     val keys=current.map{it.key}
     LaunchedEffect(current,motion) {
@@ -46,7 +47,7 @@ internal fun talkVoiceCardPlacements(width:Float,count:Int,fontScale:Float=1f):L
         retained.keys.toList().filter{it !in keys}.forEach{retained.remove(it)}
     }
     val density=LocalDensity.current
-    val viewportLimit=LocalConfiguration.current.screenHeightDp*.45f
+    val viewportLimit=LocalConfiguration.current.screenHeightDp*.52f
     val scroll=rememberScrollState()
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val stageWidth=maxWidth.value

@@ -204,8 +204,9 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                                         item { SuggestionChip(onClick={session.sendText("Only ended series. Keep the other constraints from this search.")},label={Text("Ended")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                         item { SuggestionChip(onClick={session.sendText("Only running series. Keep the other constraints from this search.")},label={Text("Running")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                     }
-                                    item { SuggestionChip(onClick={session.sendText("More different titles with the same constraints. Exclude the ones already shown.")},label={Text("More like these")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
-                                    item { SuggestionChip(onClick={session.sendText("Only recent titles from the last 3 years. Keep the other constraints.")},label={Text("Recent only")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                    item { SuggestionChip(onClick={session.sendText("More different titles with the same constraints. Exclude the ones already shown.")},label={Text("More")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                    item { SuggestionChip(onClick={session.sendText("Only recent titles from the last 3 years. Keep the other constraints.")},label={Text("Recent")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                    item { SuggestionChip(onClick={session.sendText("Pick the best one from these options.")},label={Text("Pick one")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                 }
                             }
 
@@ -238,9 +239,9 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                             Text(
                                 state.connectionDetail.ifBlank {
                                     when (state.phase) {
-                                        "Reply unavailable" -> "Couldn’t load recommendations"
+                                        "Reply unavailable" -> "Unavailable"
                                         "Try again later" -> "Try again later"
-                                        else -> "Connection interrupted"
+                                        else -> "Disconnected"
                                     }
                                 },
                                 color=AliflixContentPrimary,fontSize=13.sp,lineHeight=18.sp,modifier=Modifier.weight(1f),
@@ -263,17 +264,18 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     }
                 }
             } else {
-                Box(anchor(Modifier.fillMaxWidth().weight(.56f)),contentAlignment=Alignment.Center) {}
-                Spacer(Modifier.fillMaxWidth().weight(.28f))
+                val hasCards=state.cards.visible.isNotEmpty()
+                Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards).34f else .56f)),contentAlignment=Alignment.Center) {}
+                if(!hasCards)Spacer(Modifier.fillMaxWidth().weight(.28f))
                 if(state.phase in setOf("Reconnect", "Try again later", "Microphone permission", "Audio unavailable", "Opened elsewhere", "Reply unavailable")) {
                     Text(
-                        state.connectionDetail.ifBlank { if (state.phase == "Reply unavailable") "Couldn’t load recommendations" else state.phase },
+                        state.connectionDetail.ifBlank { if (state.phase == "Reply unavailable") "Unavailable" else state.phase },
                         color = AliflixContentSecondary,
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
                     )
                 }
-                TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
+                TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp).then(if(hasCards)Modifier.weight(.66f,fill=false)else Modifier),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
                 Row(Modifier.fillMaxWidth().padding(bottom=20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterHorizontally)) {
                     if(state.phase=="Reply unavailable")AliflixIconButton(onClick=session::retryLastMessage,modifier=Modifier.size(52.dp)) {
                         Icon(Icons.Rounded.Refresh,"Retry recommendations",tint=AliflixAccentSecondary)
@@ -281,6 +283,11 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     else if(idle)AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onStart()},modifier=Modifier.size(52.dp)) { Icon(Icons.Rounded.Refresh,"Retry connection",tint=AliflixAccentSecondary) }
                     else AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.toggleMute()},modifier=Modifier.size(52.dp).testTag("talk-mute-toggle")) {
                         Icon(if(state.muted)Icons.Rounded.MicOff else Icons.Rounded.Mic,if(state.muted)"Unmute microphone" else "Mute microphone",tint=if(state.muted)AliflixAccentSecondary else AliflixContentPrimary)
+                    }
+                    if(state.sending||state.phase=="Speaking") {
+                        AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.stopAnswer()},modifier=Modifier.size(52.dp).testTag("talk-voice-stop")) {
+                            Icon(Icons.Rounded.Stop,"Stop",tint=AliflixAccentSecondary)
+                        }
                     }
                     AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onClose()},modifier=Modifier.size(52.dp)) { Icon(if(playerOverlay)Icons.Rounded.CloseFullscreen else Icons.Rounded.CallEnd,if(playerOverlay)"Return to player" else "End conversation",tint=AliflixContentSecondary) }
                 }
@@ -295,7 +302,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
         if(flightAnchor!=null){
             val orbAnchor=flightAnchor
             val base=if(compact)minOf(orbAnchor.width,orbAnchor.height)else minOf(orbAnchor.width*.86f,orbAnchor.height,with(density){320.dp.toPx()})
-            val visible=state.cards.visible.take(8)
+            val visible=state.cards.visible.take(24)
             val attentionKey=state.spokenCardKey?:visible.singleOrNull()?.key?.takeIf{state.phase=="Speaking"}
             val focus=visible.indexOfFirst{it.key==attentionKey}
             val focusedBounds=if(focus>=0)attentionKey?.let{cardBounds[it]}else null
@@ -326,8 +333,6 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 }
                 if(recent) {
                     if(syncStatus.isNotBlank())TextButton(onClick={session.history.refresh()}) { Text(syncStatus,color=AliflixContentTertiary,fontSize=11.sp) }
-                    if(!state.keepHistory)Text("New messages won't be saved",color=AliflixContentSecondary,modifier=Modifier.padding(vertical=20.dp))
-                    else if(chats.isEmpty())Text("No recent chats",color=AliflixContentSecondary,modifier=Modifier.padding(vertical=24.dp))
                     LazyColumn(Modifier.heightIn(max=440.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         items(chats,key={it.id}) { chat ->
                             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -345,13 +350,12 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                     TextButton(onClick={session.selectVoice(voice);voices=false},modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) { Text(voice,Modifier.weight(1f),color=AliflixContentPrimary);if(state.voice==voice)Icon(Icons.Rounded.Check,"Selected",tint=AliflixAccentSecondary) }
                 } else {
                     Row(Modifier.fillMaxWidth().heightIn(min=60.dp),verticalAlignment=Alignment.CenterVertically) { Text("Keep history",Modifier.weight(1f),color=AliflixContentPrimary);AliflixLiquidToggle(state.keepHistory,session::setHistory) }
-                    Text("Saved chats sync for 90 days.",color=AliflixContentTertiary,fontSize=12.sp)
                     TextButton(onClick={deleteHistory=true},modifier=Modifier.heightIn(min=48.dp)) { Icon(Icons.Rounded.DeleteOutline,null);Spacer(Modifier.width(8.dp));Text("Delete history") }
                 }
             }
         }
-        if(deleteHistory)AlertDialog(onDismissRequest={deleteHistory=false},title={Text("Delete chat history?")},text={Text("This removes saved conversations from this account and its other devices.")},
-            confirmButton={TextButton(onClick={session.clearHistory();deleteHistory=false}){Text("Delete")}},dismissButton={TextButton(onClick={deleteHistory=false}){Text("Keep chats")}})
+        if(deleteHistory)AlertDialog(onDismissRequest={deleteHistory=false},title={Text("Delete history?")},
+            confirmButton={TextButton(onClick={session.clearHistory();deleteHistory=false}){Text("Delete")}},dismissButton={TextButton(onClick={deleteHistory=false}){Text("Cancel")}})
     }
 }
 /** Native adaptation of Edu Calvo's Pixel Flow Field: sample once per word,

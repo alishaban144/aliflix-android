@@ -28,6 +28,6 @@ describe('version eleven conversation stage',()=>{
  it('recognizes larger spoken counts without counting a year as a quantity',()=>{
   expect(talkRecommendationCount('Five films built around strange social rules')).toBe(5);
   expect(talkRecommendationCount('Give me eight films from 2008')).toBe(8);
-  expect(talkRecommendationCount('Movies from 2005')).toBe(3);
+  expect(talkRecommendationCount('Movies from 2005')).toBe(8);
  });
 });

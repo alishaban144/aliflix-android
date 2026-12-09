@@ -29,16 +29,52 @@ export function refineTalkCollection(results:RecommendationResult[],question:str
 export function canRetainTalkResearch(failure:{status:number;code:string}|undefined):boolean {
  return !!failure&&([429,500,502,503,504].includes(failure.status)||(failure.status===422&&failure.code==='NO_RESEARCH'));
 }
-export function talkRecommendationCount(question:string,proposed?:number):number {
- const number=/\b(one|two|three|four|five|six|seven|eight|[1-8])\s+(?:[\p{L}-]+\s+){0,4}(?:titles?|movies?|films?|series|shows?|choices?|recommendations?)\b/iu.exec(question)?.[1]?.toLowerCase();
- return number?(({one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8} as Record<string,number>)[number]||Number(number)):proposed||3;
+const TALK_NUMBER_WORDS: Record<string, number> = {
+ one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,dozen:12,
+ thirteen:13,fourteen:14,fifteen:15,sixteen:16,twenty:20,
+ eins:1,zwei:2,drei:3,vier:4,fünf:5,funf:5,sechs:6,sieben:7,acht:8,neun:9,zehn:10,elf:11,zwölf:12,zwolf:12,
+ واحد:1,واحدة:1,واحده:1,اثنان:2,اثنين:2,ثلاث:3,ثلاثة:3,ثلاثه:3,أربع:4,اربع:4,أربعة:4,اربعه:4,
+ خمس:5,خمسة:5,خمسه:5,ست:6,ستة:6,سته:6,سبع:7,سبعة:7,سبعه:7,ثمان:8,ثمانية:8,ثمانيه:8,تسع:9,تسعة:9,تسعه:9,عشر:10,عشرة:10,عشره:10,
+};
+
+function parseExplicitQuantity(question: string): number | undefined {
+ const normalized = question
+  .replace(/[٠-٩]/g, c => String(c.charCodeAt(0) - 0x660))
+  .replace(/[۰-۹]/g, c => String(c.charCodeAt(0) - 0x6f0))
+  .replace(/\b(?:18|19|20)\d{2}s?\b/g, ' ')
+  .replace(/\b(?:last|past)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+years?\b/gi, ' ')
+  .replace(/\b(?:season|staffel|episode|folge|part|chapter)\s+\d+\b/gi, ' ')
+  .replace(/\b\d+\s*(?:minutes?|mins?|minuten|hours?|hrs?|h)\b/gi, ' ');
+ if (/\b(?:a\s+)?dozen\b/i.test(normalized)) return 12;
+ if (/\b(?:a\s+couple\s+of|couple\s+of)\b/i.test(normalized)) return 2;
+ if (/\b(?:فيلمين|مسلسلين)\b/u.test(normalized)) return 2;
+ if (/\b(?:just|only)\s+(?:one|1|ein(?:en|e)?)\b/i.test(normalized) || /\bnur\s+(?:ein(?:en|e|s)?|1)\b/i.test(normalized)) return 1;
+ const wordKeys = Object.keys(TALK_NUMBER_WORDS).join('|');
+ const mediaNouns = '(?:titles?|movies?|films?|series|shows?|choices?|recommendations?|picks?|ones?|options?|thrillers?|comed(?:y|ies)|dramas?|horrors?|documentaries|anime|filme|serien|أفلام|افلام|فيلم|مسلسلات|مسلسل|خيارات|ترشيحات)';
+ const beforeNoun = new RegExp(`(?:^|[^\\p{L}\\p{N}])(${wordKeys}|[1-9]\\d?)\\+?\\s+(?:[\\p{L}-]+\\s+){0,4}${mediaNouns}(?=$|[^\\p{L}\\p{N}])`, 'iu').exec(normalized)?.[1]?.toLowerCase();
+ if (beforeNoun) {
+  const value = TALK_NUMBER_WORDS[beforeNoun] ?? Number(beforeNoun);
+  if (Number.isFinite(value) && value >= 1) return value;
+ }
+ const bareAction = new RegExp(`\\b(?:give|show|suggest|recommend|find|pick|list|name|bring|send|make|want|need|gib|zeig|empfiehl|nenne)\\s+(?:me\\s+|us\\s+|mir\\s+|uns\\s+)?(${wordKeys}|[1-9]\\d?)(?=$|[\\s,.!?])`, 'iu').exec(normalized)?.[1]?.toLowerCase()
+  || new RegExp(`(?:اعطني|أعطني|اقترح|رشح|هات)(?:\\s+لي)?\\s+(${wordKeys}|[1-9]\\d?)(?=$|[\\s,.!?،])`, 'iu').exec(normalized)?.[1]?.toLowerCase();
+ if (bareAction) {
+  const value = TALK_NUMBER_WORDS[bareAction] ?? Number(bareAction);
+  if (Number.isFinite(value) && value >= 1) return value;
+ }
+ if (/\b(?:a bunch|lots of|plenty of|full list|long list|many)\b/i.test(normalized)) return 12;
+ return undefined;
 }
-/** Chat is a collection surface; voice retains a small spoken selection. */
+
+export function talkRecommendationCount(question:string,proposed?:number,defaultCount=8):number {
+ const explicit = parseExplicitQuantity(question);
+ if (explicit !== undefined) return Math.max(1, Math.min(16, explicit));
+ return Math.max(1, Math.min(16, proposed ?? defaultCount));
+}
+/** Chat is a collection surface; open discovery defaults to twelve titles. */
 export function talkChatRecommendationCount(question:string):number {
- const found=/\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|[1-9]\d?)\+?\s+(?:[\p{L}-]+\s+){0,4}(?:titles?|movies?|films?|series|shows?|choices?|recommendations?)\b/iu.exec(question)?.[1]?.toLowerCase();
- const words=['zero','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve'];
- const count=found?(words.indexOf(found)>0?words.indexOf(found):found==='fifteen'?15:found==='twenty'?20:Number(found)):12;
- return Math.max(1,Math.min(24,count));
+ const explicit = parseExplicitQuantity(question);
+ return Math.max(1, Math.min(24, explicit ?? 12));
 }
 export function talkSeriesStatus(question:string):'ended'|'returning'|undefined {
  const segments=question.split('User refinement:');if(segments.length>1){for(const segment of segments.reverse()){const value=talkSeriesStatus(segment);if(value)return value}return undefined}

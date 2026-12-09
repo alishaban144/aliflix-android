@@ -263,4 +263,26 @@ class TalkWireReplayDeviceTest {
             assertTrue(session.state.value.lines.any{it.role=="user"})
         }
     }
+
+    @Test fun setupCompleteEmitsZeroWelcomeAndVisibleOnScreenSurvivesPosterFollowUp() {
+        val session=compose.activity.voice
+        compose.runOnUiThread {
+            session.debugReplayServerMessage(JSONObject("""{"setupComplete":{}}"""))
+            assertTrue(session.state.value.lines.isEmpty())
+            val seeded=(1..8).map { index ->
+                TalkTitleCard(
+                    id=5000+index,
+                    type=com.aliflix.app.model.MediaType.MOVIE,
+                    title="Surreal Film $index",
+                    year="${2010+index}",
+                )
+            }
+            val next=TalkCardContext().show(seeded,replaceGroup=true).question("Tell me something about each one of the posters appearing the screen.")
+            assertEquals(8,next.visible.size)
+            val snapshot=next.snapshot()
+            assertEquals(8,snapshot.getInt("displayedCount"))
+            assertEquals(8,snapshot.getJSONArray("visibleOnScreen").length())
+            assertTrue(snapshot.getString("instruction").contains("ALREADY DISPLAYED"))
+        }
+    }
 }

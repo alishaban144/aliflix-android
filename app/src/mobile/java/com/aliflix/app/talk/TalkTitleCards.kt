@@ -39,22 +39,33 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.semantics.*
 
-internal data class TalkTitleCard(val id:Int,val type:MediaType,val title:String,val year:String="",val posterPath:String?=null,val originalTitle:String?=null,val why:String="") {
+internal data class TalkTitleCard(val id:Int,val type:MediaType,val title:String,val year:String="",val posterPath:String?=null,val originalTitle:String?=null,val why:String="",
+    val genres:List<String> = emptyList(),val runtimeMinutes:Int?=null,val originalLanguage:String?=null,val status:String?=null,val rating:Double?=null) {
     val key get()="${type.routeName}:$id"
     fun media()=Media(id,type,title,year=year,posterPath=posterPath)
     fun json()=JSONObject().put("id",id).put("type",type.routeName).put("title",title).put("year",year).apply{
         posterPath?.let{put("posterPath",it)}
         originalTitle?.let{put("originalTitle",it)}
         if(why.isNotBlank())put("why",why)
+        if(genres.isNotEmpty())put("genres",JSONArray(genres))
+        runtimeMinutes?.takeIf{it>0}?.let{put("runtimeMinutes",it)}
+        originalLanguage?.takeIf{it.isNotBlank()}?.let{put("originalLanguage",it)}
+        status?.takeIf{it.isNotBlank()}?.let{put("status",it)}
+        rating?.takeIf{it>0.0}?.let{put("rating",it)}
     }
 }
-internal fun parseTalkTitles(rows:JSONArray?,limit:Int=8):List<TalkTitleCard> =
+internal fun parseTalkTitles(rows:JSONArray?,limit:Int=24):List<TalkTitleCard> =
     (0 until (rows?.length()?:0)).mapNotNull { i -> runCatching {
         val row=rows!!.getJSONObject(i);val id=row.optInt("tmdbId",row.optInt("id"));val title=row.getString("title").trim()
         val type=row.optString("mediaType",row.optString("type"));require(id>0&&title.isNotBlank()&&type in setOf("movie","tv"))
         val poster=talkPosterPath(row.optString("posterPath",row.optString("poster_path")))
         val why=row.optString("why").takeIf{it.isNotBlank()&&it!="null"}.orEmpty().take(120)
-        TalkTitleCard(id,MediaType.from(type),title.take(180),row.optString("year",row.optString("releaseDate")).take(4),poster,row.optString("originalTitle").takeIf{it.isNotBlank()&&it!="null"},why)
+        val genres=row.optJSONArray("genres")?.let{arr->(0 until minOf(arr.length(),6)).mapNotNull{idx->arr.optString(idx).takeIf{g->g.isNotBlank()&&g!="null"}}}?:emptyList()
+        val runtime=row.optInt("runtimeMinutes").takeIf{it>0}
+        val lang=row.optString("originalLanguage").takeIf{it.isNotBlank()&&it!="null"}
+        val status=row.optString("status").takeIf{it.isNotBlank()&&it!="null"}
+        val rating=row.optDouble("tmdbRating").takeIf{!it.isNaN()&&it>0.0}?:row.optDouble("rating").takeIf{!it.isNaN()&&it>0.0}
+        TalkTitleCard(id,MediaType.from(type),title.take(180),row.optString("year",row.optString("releaseDate")).take(4),poster,row.optString("originalTitle").takeIf{it.isNotBlank()&&it!="null"},why,genres,runtime,lang,status,rating)
     }.getOrNull() }.distinctBy{it.key}.take(limit.coerceIn(1,24))
 
 internal fun talkPosterPath(value:String?):String? {
@@ -96,6 +107,8 @@ internal fun talkPosterPath(value:String?):String? {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha=.24f),Color.Transparent,Color.Black.copy(alpha=.22f)))))
             if(title.year.isNotBlank())Text(title.year,color=Color.White,fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.SemiBold,
                 modifier=Modifier.align(Alignment.TopStart).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.72f)).padding(horizontal=6.dp,vertical=3.dp))
+            if(title.rating!=null&&title.rating>0.0)Text(String.format(java.util.Locale.US,"★ %.1f",title.rating),color=Color(0xFFF5C518),fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.Bold,
+                modifier=Modifier.align(Alignment.BottomEnd).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.78f)).padding(horizontal=6.dp,vertical=3.dp))
         }
         Text(title.title,color=AliflixContentPrimary,fontSize=13.sp,lineHeight=17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
         Text(if(title.type==MediaType.TV)"Series" else "Film",color=AliflixAccentSecondary.copy(alpha=.85f),fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.Medium)

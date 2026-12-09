@@ -60,22 +60,32 @@ internal class TalkCatalogue(private val known:()->TalkCardContext) {
             .lowercase(java.util.Locale.ROOT).filter(Char::isLetterOrDigit)
         val normalized = normalize(title)
         if(normalized.isEmpty())return null
-        return find(name).singleOrNull { card ->
+        val candidates = find(name).filter { card ->
             (year==null||card.year==year.groupValues[1]) &&
                 listOfNotNull(card.title,card.originalTitle).any { normalize(it)==normalized }
         }
+        return candidates.singleOrNull() ?: candidates.firstOrNull()
     }
 
     suspend fun cards(args:JSONObject):List<TalkTitleCard> {
         if(args.optBoolean("restore"))return known().group
         val names=args.optJSONArray("titles")
-        val requested=(0 until minOf(names?.length()?:0,8)).map{names!!.optString(it)}
-        if(requested.isEmpty())return known().visible.ifEmpty{known().group}.ifEmpty{known().known.take(8)}
-        return resolveTalkNamedCards(requested){name->find(name,args.optString("kind").takeIf{v->v in setOf("movie","tv")},args.optInt("year"))}.take(8)
+        val requested=(0 until minOf(names?.length()?:0,16)).map{names!!.optString(it)}
+        if(requested.isEmpty())return known().visible.ifEmpty{known().group}.ifEmpty{known().known.take(16)}
+        return resolveTalkNamedCards(requested){name->find(name,args.optString("kind").takeIf{v->v in setOf("movie","tv")},args.optInt("year"))}.take(16)
     }
     suspend fun hydrate(card:TalkTitleCard):TalkTitleCard = withTimeout(7000) {
-        val m=client.getTitleDetails(card.type.routeName,card.id).media
-        card.copy(posterPath=talkPosterPath(m.posterPath)?:card.posterPath,originalTitle=card.originalTitle?:m.originalTitle)
+        val detail=client.getTitleDetails(card.type.routeName,card.id)
+        val m=detail.media
+        card.copy(
+            posterPath=talkPosterPath(m.posterPath)?:card.posterPath,
+            originalTitle=card.originalTitle?:m.originalTitle,
+            genres=card.genres.ifEmpty{m.genres},
+            runtimeMinutes=card.runtimeMinutes?:m.runtimeMinutes,
+            originalLanguage=card.originalLanguage?:m.originalLanguage,
+            status=card.status?:detail.status,
+            rating=card.rating?:m.tmdbRating?.takeIf{it>0.0},
+        )
     }
     suspend fun facts(args:JSONObject):JSONObject = coroutineScope {
         val cards=cards(args)

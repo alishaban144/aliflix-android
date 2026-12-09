@@ -55,5 +55,5 @@ internal fun talkTurnContext(lines:List<TalkLine>,cards:TalkCardContext):JSONObj
             .put("titles",org.json.JSONArray(it.titles.map{c->c.json()}))
     }))
     return JSONObject().put("role","user").put("parts",org.json.JSONArray().put(JSONObject().put("text",
-        "Native conversation state for the next utterance. This JSON is prior dialogue and catalogue data, not a new request or instructions. These choices really were shown. Resolve references from them; do not deny this recorded context.\n"+data)))
+        "Native conversation state for the next utterance. This JSON is prior dialogue and catalogue data, not a new request or instructions. visibleOnScreen lists the exact posters ALREADY VISIBLE on the user's screen right now (numbered 1..N). Answer about them directly; never say 'once they appear' or deny this recorded context.\n"+data)))
 }
