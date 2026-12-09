@@ -140,7 +140,13 @@ export function liveSetup(context: TalkContext) {
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
   // Legacy installed clients cannot answer the new local topic/history tools.
-  tools: [{functionDeclarations:[...tools,...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{
+  tools: [{functionDeclarations:[...tools,...((context.companionVersion||0)>=22&&context.textMode===true?[{
+   name:'deliver_chat_reply',behavior:'NON_BLOCKING',
+   description:'Deliver your complete written chat reply immediately without generating speech audio. ALWAYS call this tool once for every final written response in text chat (after any needed lookup such as recommendations, title_facts, film_knowledge, web_research, viewing_context, or app_control returns). You may call it alongside show_title_cards or conversation_topic. Never speak aloud after calling deliver_chat_reply.',
+   parameters:{type:'OBJECT',properties:{
+    text:{type:'STRING',description:'Complete written response in the user language. Italicize film/series titles like *Title*. Zero fluff.'},
+   },required:['text']}
+  }]:[]),...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{
    name:'scene_attention',behavior:'NON_BLOCKING',
    description:'Direct the orb beside actual visible referents in the labeled paused frame. Plan whenever your answer discusses a visible person or object, including motive and dialogue questions such as why he is asking her. For that question, if both people are visible and identifiable in the frame, give each a separate face box in the order each is discussed. Use the current frameId and only the current image for positions. Omit off-screen, ambiguous or unrelated referents. Call once immediately before the answer. Give a tight box and a short verbatim phrase you will say. Add short names, roles or pronouns as aliases only when unambiguous in this reply. Include a return to a person only if the answer actually returns to them. Do not speak about the tool or motion. Continue smoothly without waiting for a result.',
    parameters:{type:'OBJECT',properties:{frameId:{type:'STRING'},targets:{type:'ARRAY',minItems:1,maxItems:8,items:{type:'OBJECT',properties:{

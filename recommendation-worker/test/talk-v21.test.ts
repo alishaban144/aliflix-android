@@ -54,3 +54,26 @@ describe('talk v21 discovery, screen awareness, and zero-fluff upgrades', () => 
   expect(legacyPrompt).toContain('NATIVE ORCHESTRATOR');
  });
 });
+
+describe('talk v22 fast written chat', () => {
+ it('declares deliver_chat_reply and fast written instructions only for v22 textMode while keeping AUDIO modality', () => {
+  const chatV22 = TalkContextSchema.parse({ companionVersion: 22, textMode: true, recentProgress: [] });
+  const setup = liveSetup(chatV22);
+  const tools = setup.tools[0].functionDeclarations as Array<{ name: string; parameters?: Record<string, any> }>;
+  const deliver = tools.find((t) => t.name === 'deliver_chat_reply');
+
+  expect(deliver).toBeDefined();
+  expect(deliver!.parameters?.required).toEqual(['text']);
+  expect(setup.generationConfig.responseModalities).toEqual(['AUDIO']);
+  expect(setup.systemInstruction.parts[0].text).toContain('deliver_chat_reply');
+ });
+
+ it('omits deliver_chat_reply for v22 voice mode and legacy v21 textMode', () => {
+  const voiceV22 = liveSetup(TalkContextSchema.parse({ companionVersion: 22, textMode: false, recentProgress: [] }));
+  const chatV21 = liveSetup(TalkContextSchema.parse({ companionVersion: 21, textMode: true, recentProgress: [] }));
+  const names = (s: ReturnType<typeof liveSetup>) => (s.tools[0].functionDeclarations as Array<{ name: string }>).map((t) => t.name);
+
+  expect(names(voiceV22)).not.toContain('deliver_chat_reply');
+  expect(names(chatV21)).not.toContain('deliver_chat_reply');
+ });
+});

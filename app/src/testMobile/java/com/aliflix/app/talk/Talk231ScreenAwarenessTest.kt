@@ -85,6 +85,16 @@ class Talk231ScreenAwarenessTest {
         assertEquals(12, twelve.size)
         assertEquals(4, twelve.map { it.y }.distinct().size)
 
+        val eight = talkVoiceCardPlacements(width = 371f, count = 8, fontScale = 1f)
+        assertEquals(8, eight.size)
+        assertEquals(3, eight.map { it.y }.distinct().size)
+        assertTrue(eight.all { it.height > 150f })
+        assertTrue(eight.maxOf { it.y + it.height } <= 545f)
+
+        assertEquals(94f, talkVoiceCardPlacements(width = 371f, count = 5, fontScale = 1f).first().width, 0.01f)
+        assertEquals(98f, talkVoiceCardPlacements(width = 371f, count = 2, fontScale = 1f).first().width, 0.01f)
+        assertEquals(116f, talkVoiceCardPlacements(width = 371f, count = 1, fontScale = 1f).first().width, 0.01f)
+
         val capped = talkVoiceCardPlacements(width = 360f, count = 30, fontScale = 1f)
         assertEquals(24, capped.size)
     }

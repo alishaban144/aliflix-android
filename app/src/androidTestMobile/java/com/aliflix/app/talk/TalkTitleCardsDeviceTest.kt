@@ -66,6 +66,88 @@ class TalkTitleCardsDeviceTest {
             screenshot("talk-cards-chat-178.png")
         } finally {session.close();scope.cancel()}
     }
+
+    @Test fun chatAutoScrollsToTurnTwoAndThreeAfterTallPosterCollection() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val session = TalkVoiceSession(InstrumentationRegistry.getInstrumentation().targetContext, scope, restoreHistory = false)
+        val twelveCards = (1..12).map { idx ->
+            TalkTitleCard(
+                id = 8000 + idx,
+                type = MediaType.MOVIE,
+                title = "Surreal Movie $idx",
+                year = "${2005 + idx}",
+                why = "Distinct surreal hook $idx",
+            )
+        }
+        val sixSeries = (1..6).map { idx ->
+            TalkTitleCard(
+                id = 9000 + idx,
+                type = MediaType.TV,
+                title = "Mystery Series $idx",
+                year = "${2018 + idx}",
+                why = "Mystery hook $idx",
+            )
+        }
+        try {
+            val turn1 = listOf(
+                TalkLine("user", "suggest some surreal scifi movies to watch"),
+                TalkLine("assistant", "Turn one standout summary across surreal cinema.", titles = twelveCards),
+            )
+            compose.setContent { AliflixMobileTheme { TalkVoiceScreen(session, {}, {}) } }
+            compose.runOnIdle { session.debugPreviewConversation(turn1, textMode = true) }
+            compose.waitForIdle()
+            compose.onNodeWithText("suggest some surreal scifi movies to watch").assertIsDisplayed()
+
+            val hooksText = (1..12).joinToString(" ") { idx -> "$idx. *Surreal Movie $idx* — concrete visual hook number $idx." }
+            val turn2 = turn1 + listOf(
+                TalkLine("user", "tell me something about each one of the posters appearing the screen"),
+                TalkLine("assistant", hooksText),
+            )
+            compose.runOnIdle { session.debugPreviewConversation(turn2, textMode = true) }
+            compose.waitForIdle()
+            compose.onNodeWithText("tell me something about each one of the posters appearing the screen").assertIsDisplayed()
+            compose.onNodeWithText("Surreal Movie 1", substring = true).assertIsDisplayed()
+
+            val turn3 = turn2 + listOf(
+                TalkLine("user", "Empfiehl mir 6 düstere Mystery-Serien wie Dark"),
+                TalkLine("assistant", "*Mystery Series 1* und *Mystery Series 2* fesseln sofort.", titles = sixSeries),
+            )
+            compose.runOnIdle { session.debugPreviewConversation(turn3, textMode = true) }
+            compose.waitForIdle()
+            compose.onNodeWithText("Empfiehl mir 6 düstere Mystery-Serien wie Dark").assertIsDisplayed()
+            compose.onNodeWithText("Mystery Series 1", substring = true).assertIsDisplayed()
+        } finally { session.close(); scope.cancel() }
+    }
+
+    @Test fun eightVoiceCardsFitCompletelyWithoutClippingOrOrbOverlap() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val session = TalkVoiceSession(InstrumentationRegistry.getInstrumentation().targetContext, scope, restoreHistory = false)
+        val eightCards = (1..8).map { idx ->
+            TalkTitleCard(
+                id = 7000 + idx,
+                type = MediaType.MOVIE,
+                title = "Eight Card Film $idx",
+                year = "${2010 + idx}",
+                rating = 7.8,
+            )
+        }
+        try {
+            session.debugPreviewTitles(eightCards, false)
+            compose.setContent { AliflixMobileTheme { TalkVoiceScreen(session, {}, {}) } }
+            compose.waitForIdle()
+            compose.onNodeWithTag("talk-orb").assertIsDisplayed()
+            val orb = compose.onNodeWithTag("talk-orb").fetchSemanticsNode().boundsInRoot
+            val controls = compose.onNodeWithContentDescription("End conversation").fetchSemanticsNode().boundsInRoot
+            val minCardHeight = 100f * InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+            for (card in eightCards) {
+                val bounds = compose.onNodeWithTag("talk-title-${card.key}").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                assertTrue("Card ${card.title} top (${bounds.top}) must sit below orb (${orb.bottom})", bounds.top >= orb.bottom)
+                assertTrue("Card ${card.title} bottom (${bounds.bottom}) must sit above controls (${controls.top})", bounds.bottom <= controls.top)
+                assertTrue("Card ${card.title} height (${bounds.height}) clipped", bounds.height > minCardHeight)
+            }
+        } finally { session.close(); scope.cancel() }
+    }
+
     private fun screenshot(name:String){
         val i=InstrumentationRegistry.getInstrumentation();i.uiAutomation.takeScreenshot()?.let{bitmap->
             File(i.targetContext.getExternalFilesDir(null),name).outputStream().use{bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()

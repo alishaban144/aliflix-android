@@ -97,20 +97,23 @@ internal fun talkPosterPath(value:String?):String? {
     }
 }
 
-@Composable internal fun TalkRailCard(title:TalkTitleCard,onOpen:(TalkTitleCard)->Unit,modifier:Modifier,motion:Boolean,focused:Boolean,onBounds:(String,Rect)->Unit,enabled:Boolean=true,showWhy:Boolean=false) {
+@Composable internal fun TalkRailCard(title:TalkTitleCard,onOpen:(TalkTitleCard)->Unit,modifier:Modifier,motion:Boolean,focused:Boolean,onBounds:(String,Rect)->Unit,enabled:Boolean=true,showWhy:Boolean=false,compact:Boolean=false) {
     val depth by animateFloatAsState(if(focused)1f else .96f,spring(dampingRatio=1f,stiffness=if(motion)170f else 10000f),label="rail-depth")
+    val badgeMargin=if(compact)5.dp else 7.dp
+    val badgeH=if(compact)5.dp else 6.dp
+    val badgeV=if(compact)2.dp else 3.dp
     Column(modifier.graphicsLayer{scaleX=depth;scaleY=depth}.onGloballyPositioned{onBounds(title.key,it.findRootCoordinates().localBoundingBoxOf(it,clipBounds=false))}
-        .clickable(enabled=enabled,role=Role.Button,onClick={onOpen(title)}).semantics(mergeDescendants=true){}.testTag("talk-title-${title.key}"),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f/3f).clip(RoundedCornerShape(16.dp))
-            .then(if(focused) Modifier.border(1.dp,com.aliflix.app.ui.common.AliflixBorder.Focus,RoundedCornerShape(16.dp)) else Modifier)) {
+        .clickable(enabled=enabled,role=Role.Button,onClick={onOpen(title)}).semantics(mergeDescendants=true){}.testTag("talk-title-${title.key}"),verticalArrangement=Arrangement.spacedBy(if(compact)3.dp else 6.dp)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f/3f).clip(RoundedCornerShape(if(compact)14.dp else 16.dp))
+            .then(if(focused) Modifier.border(1.dp,com.aliflix.app.ui.common.AliflixBorder.Focus,RoundedCornerShape(if(compact)14.dp else 16.dp)) else Modifier)) {
             TalkPoster(title,Modifier.fillMaxSize())
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha=.24f),Color.Transparent,Color.Black.copy(alpha=.22f)))))
             if(title.year.isNotBlank())Text(title.year,color=Color.White,fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.SemiBold,
-                modifier=Modifier.align(Alignment.TopStart).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.72f)).padding(horizontal=6.dp,vertical=3.dp))
+                modifier=Modifier.align(Alignment.TopStart).padding(badgeMargin).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.72f)).padding(horizontal=badgeH,vertical=badgeV))
             if(title.rating!=null&&title.rating>0.0)Text(String.format(java.util.Locale.US,"★ %.1f",title.rating),color=Color(0xFFF5C518),fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.Bold,
-                modifier=Modifier.align(Alignment.BottomEnd).padding(7.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.78f)).padding(horizontal=6.dp,vertical=3.dp))
+                modifier=Modifier.align(Alignment.BottomEnd).padding(badgeMargin).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha=.78f)).padding(horizontal=badgeH,vertical=badgeV))
         }
-        Text(title.title,color=AliflixContentPrimary,fontSize=13.sp,lineHeight=17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+        Text(title.title,color=AliflixContentPrimary,fontSize=if(compact)12.sp else 13.sp,lineHeight=if(compact)14.sp else 17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
         Text(if(title.type==MediaType.TV)"Series" else "Film",color=AliflixAccentSecondary.copy(alpha=.85f),fontSize=10.sp,lineHeight=12.sp,fontWeight=FontWeight.Medium)
         if(showWhy&&title.why.isNotBlank())Text(title.why,color=AliflixContentSecondary,fontSize=11.sp,lineHeight=14.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
     }

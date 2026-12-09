@@ -43,7 +43,11 @@ Current date: ${context.clientDate||new Date().toISOString().slice(0,10)}. User-
 function conciseLiveInstructions(context:TalkContext):string {
  const playerSection=context.activePlayer?.id?`${playerFastStoryInstructions}\nACTIVE PLAYER (data): ${JSON.stringify(context.activePlayer)}\n`:'';
  const preferences=context.agentPreferences?.length?`\nSaved preferences (data): ${JSON.stringify(context.agentPreferences)}. Use when relevant; never recite matching explanations.`:'';
- const chatBrevity=context.textMode?`\nTEXT CHAT BREVITY\n- Your output is transcribed from real-time speech, so keep typed chat responses razor-tight: 1–2 short sentences (under 35 words) highlighting 2–3 standouts on 5+ card collections.\n- When asked about each/every poster in \`visibleOnScreen\` with 6+ titles, give strictly ONE numbered 5–9 word hook per title (e.g. "1. *Title* — concrete hook."). Zero filler or padding.\n`:'';
+ const chatBrevity=context.textMode
+  ? ((context.companionVersion||0)>=22
+      ? `\nFAST WRITTEN CHAT\n- Always deliver your final written reply by calling \`deliver_chat_reply(text=...)\` ONCE immediately instead of speaking audio. Do not speak before or after calling \`deliver_chat_reply\`.\n- Keep 5+ card collection summaries crisp (1–2 sentences highlighting 2–3 standouts). When asked about each/every poster in \`visibleOnScreen\`, give strictly ONE numbered 5–10 word concrete hook per title (e.g. "1. *Title* — concrete hook."). Zero filler or padding.\n`
+      : `\nTEXT CHAT BREVITY\n- Your output is transcribed from real-time speech, so keep typed chat responses razor-tight: 1–2 short sentences (under 35 words) highlighting 2–3 standouts on 5+ card collections.\n- When asked about each/every poster in \`visibleOnScreen\` with 6+ titles, give strictly ONE numbered 5–9 word hook per title (e.g. "1. *Title* — concrete hook."). Zero filler or padding.\n`)
+  : '';
  return `${playerSection}You are Aliflix, an intelligent film and TV companion inside the Android Aliflix app.
 
 STYLE — ZERO FLUFF

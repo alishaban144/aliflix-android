@@ -285,4 +285,28 @@ class TalkWireReplayDeviceTest {
             assertTrue(snapshot.getString("instruction").contains("ALREADY DISPLAYED"))
         }
     }
+
+    @Test fun deliverChatReplySettlesTypedTurnImmediatelyAndIgnoresTrailingAudio() {
+        val session = compose.activity.voice
+        compose.runOnUiThread {
+            session.setTextMode(true)
+            session.debugPreviewUserQuestion("Describe the posters on screen")
+            session.debugReplayServerMessage(
+                JSONObject("""{"toolCall":{"functionCalls":[{"id":"chat-fast-1","name":"deliver_chat_reply","args":{"text":"1. *Stalker* — Zone mystery."}}]}}""")
+            )
+            assertTrue(session.state.value.answerComplete)
+            assertFalse(session.state.value.sending)
+            assertEquals("Listening", session.state.value.phase)
+            assertEquals("1. *Stalker* — Zone mystery.", session.state.value.lines.last { it.role == "assistant" }.text)
+            assertEquals(0L, session.debugRenderedSamples)
+
+            session.debugReplayServerMessage(
+                JSONObject("""{"serverContent":{"outputTranscription":{"text":"Ignored duplicate"},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAA=="}}]},"generationComplete":true,"turnComplete":true}}""")
+            )
+            val replies = session.state.value.lines.filter { it.role == "assistant" }
+            assertEquals(1, replies.size)
+            assertEquals("1. *Stalker* — Zone mystery.", replies.single().text)
+            assertEquals(0L, session.debugRenderedSamples)
+        }
+    }
 }

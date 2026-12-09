@@ -15,6 +15,16 @@ import android.os.Looper
 internal fun talkAudioAttributes():AudioAttributes=AudioAttributes.Builder()
  .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
 
+internal fun talkPlaybackUsage(communication:Boolean=true):Int =
+ if(communication)AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT
+
+internal fun talkPlaybackAttributes(communication:Boolean=true):AudioAttributes=AudioAttributes.Builder()
+ .setUsage(talkPlaybackUsage(communication))
+ .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+
+internal fun talkActivityVolumeStream(textMode:Boolean,activeCommunicationAudio:Boolean):Int =
+ if(!textMode&&activeCommunicationAudio)AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
+
 internal fun talkPreferredCommunicationType(available:Set<Int>,current:Int?):Int? {
  val priority=listOf(AudioDeviceInfo.TYPE_BLE_HEADSET,AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
   AudioDeviceInfo.TYPE_WIRED_HEADSET,AudioDeviceInfo.TYPE_USB_HEADSET,AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_USB_DEVICE)
@@ -32,7 +42,8 @@ internal fun talkPreferredCommunicationType(available:Set<Int>,current:Int?):Int
 internal class TalkAudioLease(context:Context,
  private val onFocus:(TalkAudioLease,Int)->Unit,
  private val onRoute:(TalkAudioLease,AudioDeviceInfo?)->Unit,
- private val onUnavailable:(TalkAudioLease)->Unit) : AutoCloseable {
+ private val onUnavailable:(TalkAudioLease)->Unit,
+ private val communication:Boolean=true) : AutoCloseable {
  companion object {
   private val ownership=Any();private var owner:TalkAudioLease?=null
   @Volatile private var releasedAt=0L
@@ -46,7 +57,7 @@ internal class TalkAudioLease(context:Context,
  private val executor=context.mainExecutor
  private val handler=Handler(Looper.getMainLooper())
  private val focus=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-  .setAudioAttributes(talkAudioAttributes()).setOnAudioFocusChangeListener({value->if(held)onFocus(this,value)},handler).build()
+  .setAudioAttributes(talkPlaybackAttributes(communication)).setOnAudioFocusChangeListener({value->if(held)onFocus(this,value)},handler).build()
  @Volatile var held=false;private set
  @Volatile private var activated=false
  private var modeRequested=false
@@ -68,7 +79,7 @@ internal class TalkAudioLease(context:Context,
   if(held)return true
   // Do not take the microphone/mode from another call or communication app.
   synchronized(ownership){
-   if(owner!=null&&owner!==this||manager.mode!=AudioManager.MODE_NORMAL)return false
+   if(owner!=null&&owner!==this||(communication&&manager.mode!=AudioManager.MODE_NORMAL))return false
    owner=this
   }
   held=runCatching{manager.requestAudioFocus(focus)}.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -78,6 +89,7 @@ internal class TalkAudioLease(context:Context,
  fun activate(){
   check(held){"Audio focus unavailable"}
   if(activated)return
+  if(!communication){activated=true;return}
   try{
    check(manager.mode==AudioManager.MODE_NORMAL){"Another communication session is active"}
    manager.mode=AudioManager.MODE_IN_COMMUNICATION;modeRequested=true

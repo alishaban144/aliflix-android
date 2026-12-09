@@ -31,31 +31,37 @@ internal class TalkDuplexGate(private val now:()->Long={android.os.SystemClock.e
    for(i in n*16 until n*16+16 step 2)sum+=((pcm[i].toInt() and 255) or (pcm[i+1].toInt() shl 8)).toShort()/32768.0
    sum/8
   }
-  if(input.size<32||referenceCount<input.size)return false
+  val count=input.size
+  if(count<32||referenceCount<count)return false
   val first=if(referenceCount==reference.size)nextReference else 0
   val tail=minOf(reference.size-first,referenceCount)
   val ref=DoubleArray(referenceCount)
   reference.copyInto(ref,0,first,first+tail)
   if(tail<referenceCount)reference.copyInto(ref,tail,0,referenceCount-tail)
-  val energy=input.sumOf{it*it}
+  val inputMean=input.average()
+  val centered=DoubleArray(count){i->input[i]-inputMean}
+  val energy=centered.sumOf{it*it}
   if(energy<1e-8)return false
-  var referencePower=0.0
-  for(i in input.indices)referencePower+=ref[i]*ref[i]
-  for(start in 0..ref.size-input.size){
-   if(referencePower>1e-8){
+  var refSum=0.0
+  var refSqSum=0.0
+  for(i in 0 until count){val v=ref[i];refSum+=v;refSqSum+=v*v}
+  for(start in 0..ref.size-count){
+   val refVar=(refSqSum-refSum*refSum/count).coerceAtLeast(0.0)
+   if(refVar>1e-8){
     var dot=0.0
-    for(i in input.indices)dot+=input[i]*ref[start+i]
-    val squaredCorrelation=dot*dot/(energy*referencePower)
+    for(i in 0 until count)dot+=centered[i]*ref[start+i]
+    val squaredCorrelation=dot*dot/(energy*refVar)
     // Post-AEC speech can be quiet even when the neural detector is confident.
     // Require a waveform match as well as attenuation to use the lower bound.
     if(squaredCorrelation>.85 ||
        squaredCorrelation>.23&&nearProbability<.9f ||
-       squaredCorrelation>.16&&energy<referencePower*.015625)return true
+       squaredCorrelation>.16&&energy<refVar*.015625)return true
    }
-   if(start+input.size<ref.size){
-    val entering=ref[start+input.size]
+   if(start+count<ref.size){
+    val entering=ref[start+count]
     val leaving=ref[start]
-    referencePower+=entering*entering-leaving*leaving
+    refSum+=entering-leaving
+    refSqSum+=entering*entering-leaving*leaving
    }
   }
   return false

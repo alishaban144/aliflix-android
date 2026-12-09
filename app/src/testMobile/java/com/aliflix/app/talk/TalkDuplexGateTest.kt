@@ -27,4 +27,18 @@ class TalkDuplexGateTest {
   assertTrue(gate.isEcho(pcm(16000,.032,317.0,.012),nearProbability=.99f))
   assertFalse(gate.isEcho(pcm(16000,.032,881.0,.012),nearProbability=.99f))
  }
+ @Test fun dcBiasedAndHumCorruptedEchoRemainsDetected(){
+  val gate=TalkDuplexGate{0};gate.reference(pcm(24000,1.0,317.0))
+  fun biasedPcm(frequency:Double,amplitude:Double):ByteArray {
+   val base=pcm(16000,.032,frequency,amplitude)
+   for(i in 0 until base.size/2){
+    val s=((base[i*2].toInt() and 255) or (base[i*2+1].toInt() shl 8)).toShort().toInt()
+    val shifted=(s + (0.08 * 32767).toInt()).coerceIn(-32768,32767)
+    base[i*2]=shifted.toByte();base[i*2+1]=(shifted shr 8).toByte()
+   }
+   return base
+  }
+  assertTrue(gate.isEcho(biasedPcm(317.0,.02)))
+  assertFalse(gate.isEcho(biasedPcm(881.0,.2)))
+ }
 }

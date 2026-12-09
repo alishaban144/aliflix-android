@@ -2,6 +2,7 @@ package com.aliflix.app.talk
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,7 +21,12 @@ class TalkVoiceActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        volumeControlStream=talkAudioAttributes().volumeControlStream
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        lifecycleScope.launch {
+            voice.state.collect { state ->
+                volumeControlStream = talkActivityVolumeStream(state.textMode, voice.usesActiveCommunicationAudio)
+            }
+        }
         if(intent.getBooleanExtra("textMode",false)||intent.getBooleanExtra("agentTasks",false))voice.setTextMode(true)
         enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         if(savedInstanceState==null)intent.getStringExtra("initialPrompt")?.takeIf{it.isNotBlank()}?.let { prompt ->

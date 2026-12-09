@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -177,10 +178,28 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 }
                 val list=rememberLazyListState()
                 val questionIndex=state.lines.indexOfLast { it.role=="user" }
-                var anchoredQuestion by remember(state.conversationId) { mutableIntStateOf(-1) }
-                LaunchedEffect(questionIndex,state.lines.lastOrNull()?.role) {
-                    if(questionIndex>=0&&questionIndex!=anchoredQuestion) {
-                        list.scrollToItem(questionIndex);anchoredQuestion=questionIndex
+                val currentQuestionIndex by rememberUpdatedState(questionIndex)
+                var manualScrollQuestion by remember(state.conversationId) { mutableIntStateOf(-1) }
+                LaunchedEffect(list.interactionSource) {
+                    list.interactionSource.interactions.collect { interaction ->
+                        if(interaction is DragInteraction.Start)manualScrollQuestion=currentQuestionIndex
+                    }
+                }
+                val followLatestTurn=questionIndex>=0&&manualScrollQuestion!=questionIndex
+                val lastLine=state.lines.lastOrNull()
+                val activeTurnScrollKey=if(questionIndex>=0) {
+                    "${state.lines.size}:${lastLine?.role}:${lastLine?.text?.length?:0}:${lastLine?.titles?.size?:0}:${state.sending}:${state.answerComplete}"
+                }else ""
+                LaunchedEffect(state.conversationId,questionIndex,followLatestTurn,activeTurnScrollKey) {
+                    if(!followLatestTurn)return@LaunchedEffect
+                    var attempts=0
+                    while(followLatestTurn&&list.layoutInfo.totalItemsCount<=questionIndex&&attempts++<4) {
+                        withFrameNanos {}
+                    }
+                    if(!followLatestTurn||questionIndex>=list.layoutInfo.totalItemsCount)return@LaunchedEffect
+                    withFrameNanos {}
+                    if(followLatestTurn&&questionIndex<list.layoutInfo.totalItemsCount) {
+                        list.scrollToItem(questionIndex)
                     }
                 }
                 if(state.lines.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
@@ -266,7 +285,8 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 }
             } else {
                 val hasCards=state.cards.visible.isNotEmpty()
-                Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards)1f else .56f).then(if(hasCards)Modifier.heightIn(min=96.dp) else Modifier)),contentAlignment=Alignment.Center) {}
+                val manyCards=state.cards.visible.size>=7
+                Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards)1f else .56f).then(if(hasCards)Modifier.heightIn(min=if(manyCards)84.dp else 96.dp) else Modifier)),contentAlignment=Alignment.Center) {}
                 if(!hasCards)Spacer(Modifier.fillMaxWidth().weight(.28f))
                 if(state.phase in setOf("Reconnect", "Try again later", "Microphone permission", "Audio unavailable", "Opened elsewhere", "Reply unavailable")) {
                     Text(
@@ -314,7 +334,15 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
             val focusedBounds=if(focus>=0)attentionKey?.let{cardBounds[it]}else null
             val intent=talkOrbIntent(state.phase,visible.size,focus)
             val diameter=if(!compact&&hasCards) {
-                minOf(base*intent.scale,safeAnchor.height*.82f,with(density){(if(state.phase=="Thinking")132.dp else 148.dp).toPx()}).coerceAtLeast(minOf(base,safeAnchor.height*.75f,with(density){96.dp.toPx()}))
+                val manyCards=visible.size>=7
+                val maxOrbDp=when {
+                    manyCards && state.phase=="Thinking" -> 106.dp
+                    manyCards -> 116.dp
+                    state.phase=="Thinking" -> 132.dp
+                    else -> 148.dp
+                }
+                val minOrbDp=if(manyCards)80.dp else 96.dp
+                minOf(base*intent.scale,safeAnchor.height*.82f,with(density){maxOrbDp.toPx()}).coerceAtLeast(minOf(base,safeAnchor.height*.75f,with(density){minOrbDp.toPx()}))
             }else base*(if(compact)1f else intent.scale)
             val roam=if(small)0f else with(density){(if(compact)3f else if(hasCards)5f else 11f).dp.toPx()}
             val margin=diameter/2f+roam

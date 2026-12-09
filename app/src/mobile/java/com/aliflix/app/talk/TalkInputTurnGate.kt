@@ -9,26 +9,51 @@ internal class TalkInputTurnGate {
     private var prefixBytes=0
     private var voicedMs=0
     private var quietMs=0
+    private var activeMs=0
+    private var echoCooldownMs=0
+    private var noiseFloor=0.0015
     var active=false; private set
     @Synchronized fun accept(pcm:ByteArray,probability:Float,echo:Boolean,outputActive:Boolean=false,
-        endSilenceMs:Int=1056):Decision {
+        endSilenceMs:Int=1056,maxTurnMs:Int=22_000):Decision {
         val ms=pcm.size/32
         var sum=0.0
         for(at in pcm.indices step 2){val value=((pcm[at].toInt() and 255) or (pcm[at+1].toInt() shl 8)).toShort().toDouble();sum+=value*value}
         val level=kotlin.math.sqrt(sum/(pcm.size/2).coerceAtLeast(1))/32768.0
-        val near=probability>=(if(active).35f else .65f)&&level>.0015
+        if(echo) echoCooldownMs=160
+        else if(echoCooldownMs>0) echoCooldownMs=(echoCooldownMs-ms).coerceAtLeast(0)
+        if(!active && !echo && probability<0.45f) {
+            noiseFloor=if(level<noiseFloor) {
+                (noiseFloor*0.85+level*0.15).coerceAtLeast(0.0015)
+            } else {
+                (noiseFloor*0.94+level.coerceAtMost(0.045)*0.06).coerceIn(0.0015,0.045)
+            }
+        }
+        val inEchoTail=!active && echoCooldownMs>0
+        val minProb=when {
+            active -> if(noiseFloor>0.008) 0.48f else 0.35f
+            inEchoTail -> 0.80f
+            else -> 0.65f
+        }
+        val snrMultiplier=when {
+            active -> 1.35
+            outputActive || inEchoTail -> 2.2
+            else -> 1.8
+        }
+        val minLevel=if(noiseFloor<=0.0025) 0.0015 else maxOf(0.0015,noiseFloor*snrMultiplier)
+        val near=probability>=minProb&&level>minLevel
         if(!active) {
             prefix.addLast(pcm);prefixBytes+=pcm.size
             while(prefixBytes>25_600&&prefix.isNotEmpty())prefixBytes-=prefix.removeFirst().size
             voicedMs=if(near&&!echo)voicedMs+ms else 0
             if(voicedMs<(if(outputActive)128 else 96))return Decision()
-            active=true;quietMs=0;voicedMs=0
+            active=true;quietMs=0;voicedMs=0;activeMs=0
             return Decision(start=true,frames=prefix.toList()).also{prefix.clear();prefixBytes=0}
         }
+        activeMs+=ms
         quietMs=if(near&&!echo)0 else quietMs+ms
-        if(quietMs>=endSilenceMs){active=false;quietMs=0;return Decision(end=true,frames=listOf(pcm))}
+        if(quietMs>=endSilenceMs || activeMs>=maxTurnMs){active=false;quietMs=0;activeMs=0;return Decision(end=true,frames=listOf(pcm))}
         return Decision(frames=listOf(pcm))
     }
     @Synchronized fun finish():Boolean {val was=active;reset();return was}
-    @Synchronized fun reset(){active=false;voicedMs=0;quietMs=0;prefix.clear();prefixBytes=0}
+    @Synchronized fun reset(){active=false;voicedMs=0;quietMs=0;activeMs=0;echoCooldownMs=0;noiseFloor=0.0015;prefix.clear();prefixBytes=0}
 }
