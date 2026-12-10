@@ -28,24 +28,39 @@ interface HomeSnapshotStore {
 }
 
 class AndroidHomeSnapshotStore internal constructor(
-    private val cacheDir: File,
+    private val cacheDirProvider: () -> File,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val fileReader: (File) -> String = File::readText,
     private val fileWriter: ((File, String) -> Unit)? = null,
 ) : HomeSnapshotStore {
 
+    internal constructor(
+        cacheDir: File,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        fileReader: (File) -> String = File::readText,
+        fileWriter: ((File, String) -> Unit)? = null,
+    ) : this(
+        cacheDirProvider = { cacheDir },
+        ioDispatcher = ioDispatcher,
+        computationDispatcher = computationDispatcher,
+        fileReader = fileReader,
+        fileWriter = fileWriter,
+    )
+
     constructor(
         context: Context,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) : this(
-        cacheDir = File(context.filesDir, "home-cache"),
+        cacheDirProvider = { File(context.applicationContext.filesDir, "home-cache") },
         ioDispatcher = ioDispatcher,
         computationDispatcher = computationDispatcher,
     )
 
-    private val snapshotFile = File(cacheDir, "home-snapshot-v1.json")
+    private val cacheDir by lazy(cacheDirProvider)
+    private val snapshotFile by lazy { File(cacheDir, "home-snapshot-v1.json") }
     private val mutex = Mutex()
 
     override suspend fun loadSnapshot(): PersistedHomeSnapshot? = mutex.withLock {

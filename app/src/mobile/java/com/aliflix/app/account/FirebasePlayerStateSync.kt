@@ -26,24 +26,26 @@ internal class FirebasePlayerStateSync(
     private val db: FirebaseFirestore,
     private val onError: (Throwable) -> Unit,
 ) {
-    private val appContext=context.applicationContext
-    private val stores = mapOf(
-        "playerPreferences" to context.getSharedPreferences("aliflix_player_settings", Context.MODE_PRIVATE),
-        "subtitleChoices" to context.getSharedPreferences("native-subtitle-choice", Context.MODE_PRIVATE),
-        "captionFiles" to context.getSharedPreferences("account-caption-files", Context.MODE_PRIVATE),
-        "subtitleCorrections" to context.getSharedPreferences("subtitle-audio-corrections", Context.MODE_PRIVATE),
-        "audioChoices" to context.getSharedPreferences("native-audio-choice", Context.MODE_PRIVATE),
-        "seriesAudioChoices" to context.getSharedPreferences("serienstream-audio", Context.MODE_PRIVATE),
-        "activityShelves" to context.getSharedPreferences("activity-shelves", Context.MODE_PRIVATE),
-        "talkPreferences" to context.getSharedPreferences("aliflix-talk", Context.MODE_PRIVATE),
-    )
-    private val scopes = context.getSharedPreferences("player-account-scopes", Context.MODE_PRIVATE)
-    private var applying = false
+    private val appContext = context.applicationContext
+    private val stores by lazy {
+        mapOf(
+            "playerPreferences" to appContext.getSharedPreferences("aliflix_player_settings", Context.MODE_PRIVATE),
+            "subtitleChoices" to appContext.getSharedPreferences("native-subtitle-choice", Context.MODE_PRIVATE),
+            "captionFiles" to appContext.getSharedPreferences("account-caption-files", Context.MODE_PRIVATE),
+            "subtitleCorrections" to appContext.getSharedPreferences("subtitle-audio-corrections", Context.MODE_PRIVATE),
+            "audioChoices" to appContext.getSharedPreferences("native-audio-choice", Context.MODE_PRIVATE),
+            "seriesAudioChoices" to appContext.getSharedPreferences("serienstream-audio", Context.MODE_PRIVATE),
+            "activityShelves" to appContext.getSharedPreferences("activity-shelves", Context.MODE_PRIVATE),
+            "talkPreferences" to appContext.getSharedPreferences("aliflix-talk", Context.MODE_PRIVATE),
+        )
+    }
+    private val scopes by lazy { appContext.getSharedPreferences("player-account-scopes", Context.MODE_PRIVATE) }
+    @Volatile private var applying = false
 
     init {
         scope.launch {
             kotlinx.coroutines.flow.combine(account.state.map { it.uid }.distinctUntilChanged(), suspendedUid) { uid, suspended -> uid to suspended }.collectLatest { (uid, suspended) ->
-                switchScope(uid ?: "guest")
+                withContext(Dispatchers.IO) { switchScope(uid ?: "guest") }
                 if (uid != null && uid != suspended) sync(uid)
             }
         }
@@ -95,6 +97,10 @@ internal class FirebasePlayerStateSync(
     }
 
     private suspend fun sync(uid: String) = coroutineScope {
+        withContext(Dispatchers.IO) {
+            stores
+            scopes
+        }
         val stores=this@FirebasePlayerStateSync.stores + ("tastePreferences" to appContext.getSharedPreferences("aliflix-ask-feedback-$uid",Context.MODE_PRIVATE))
         val changes = Channel<Pair<String, String>>(Channel.UNLIMITED)
         val listeners = mutableListOf<ListenerRegistration>()

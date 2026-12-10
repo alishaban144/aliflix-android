@@ -97,6 +97,7 @@ class FirebaseAccountSyncRepository(
             ) { uid, deleting -> uid to deleting }
                 .distinctUntilChanged()
                 .collectLatest { (uid, deleting) ->
+                    withContext(Dispatchers.IO) { snapshotStore.activeScope }
                     switchLocalScope(uid)
                     recommendationStore.migrateCloudflareDefaultForScope(uid?.let(AccountMergePolicy::userScope) ?: AccountMergePolicy.GUEST_SCOPE)
                     when {

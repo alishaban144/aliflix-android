@@ -6,6 +6,8 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -13,6 +15,33 @@ import java.util.concurrent.TimeUnit
 open class AliflixApplication : Application(), ImageLoaderFactory {
     // Mobile owns these for the process, including direct player/Talk entry.
     // Screen destruction must not detach account listeners or pending writes.
+    val startupIoScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+    )
+    val initialHomeSnapshot by lazy {
+        startupIoScope.async {
+            com.aliflix.app.data.AndroidHomeSnapshotStore(this@AliflixApplication).loadSnapshot()?.also { snapshot ->
+                val artworkUrl = snapshot.content.rails.asSequence()
+                    .flatMap { it.items.asSequence() }
+                    .firstOrNull { it.backdropPath != null }
+                    ?.let { it.backdropUrl ?: it.posterUrl }
+                    ?: snapshot.content.hero.backdropUrl
+                    ?: snapshot.content.hero.posterUrl
+                if (!artworkUrl.isNullOrBlank()) {
+                    val loader = coil.Coil.imageLoader(this@AliflixApplication)
+                    loader.enqueue(
+                        com.aliflix.app.ui.ambientArtworkImageRequest(this@AliflixApplication, artworkUrl),
+                    )
+                    loader.enqueue(
+                        coil.request.ImageRequest.Builder(this@AliflixApplication)
+                            .data(artworkUrl)
+                            .crossfade(false)
+                            .build(),
+                    )
+                }
+            }
+        }
+    }
     val accountScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
     val playbackProviderRepository by lazy { com.aliflix.app.data.PlaybackProviderRepository(this) }
     val recommendationStore by lazy { com.aliflix.app.recommendation.RecommendationStore(this) }
@@ -48,10 +77,34 @@ open class AliflixApplication : Application(), ImageLoaderFactory {
         .build()
     override fun onCreate() {
         super.onCreate()
+        com.aliflix.app.ui.launch.AliflixLaunchGate.armColdLaunch()
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {
+                unregisterActivityLifecycleCallbacks(this)
+                if (activity !is MainActivity) {
+                    com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
+                }
+            }
+
+            override fun onActivityStarted(activity: android.app.Activity) = Unit
+            override fun onActivityResumed(activity: android.app.Activity) = Unit
+            override fun onActivityPaused(activity: android.app.Activity) = Unit
+            override fun onActivityStopped(activity: android.app.Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) = Unit
+            override fun onActivityDestroyed(activity: android.app.Activity) = Unit
+        })
         runCatching {
             System.setProperty("java.net.preferIPv4Stack", "true")
             System.setProperty("java.net.preferIPv6Addresses", "false")
         }
+        // Pre-warm startup stores, image loader, and logo geometry concurrently off the Main thread.
+        startupIoScope.launch { runCatching { coil.Coil.imageLoader(this@AliflixApplication) } }
+        startupIoScope.launch { runCatching { com.aliflix.app.ui.common.AliflixLogoGeometry.load(resources) } }
+        startupIoScope.launch { runCatching { initialHomeSnapshot.start() } }
+        startupIoScope.launch { runCatching { playbackProviderRepository } }
+        startupIoScope.launch { runCatching { recommendationStore } }
+        startupIoScope.launch { runCatching { libraryStore } }
+        startupIoScope.launch { runCatching { playbackProgressStore } }
         if (!BuildConfig.DEBUG) return
 
         StrictMode.setThreadPolicy(

@@ -1,15 +1,16 @@
 package com.aliflix.app
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.yield
 
-/** Start account hydration alongside startup; rendering never awaits the network. */
+/** Start account hydration after the launch animation settles; rendering never awaits it. */
 class MobileAliflixApplication : AliflixApplication() {
     override fun onCreate() {
         super.onCreate()
-        com.aliflix.app.talk.TalkDownloadWork.get(this)
-        accountScope.launch {
-            yield()
+        startupIoScope.launch {
+            com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()
+            delay(250)
+            com.aliflix.app.talk.TalkDownloadWork.get(this@MobileAliflixApplication)
             accountServices
             com.aliflix.app.talk.TalkAccountArchive.get(this@MobileAliflixApplication)
         }

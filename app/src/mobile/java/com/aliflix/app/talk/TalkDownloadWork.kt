@@ -47,7 +47,8 @@ internal class TalkDownloadWork private constructor(private val app:AliflixAppli
     private val running=mutableMapOf<String,Job>()
     private val preparationOwners=mutableMapOf<String,WeakReference<ComponentActivity>>()
     private var activity=WeakReference<ComponentActivity>(null)
-    private val store by lazy{OfflineDownloads.get(app)}
+    @Volatile private var initializedStore:OfflineDownloads?=null
+    private val store by lazy{OfflineDownloads.get(app).also{initializedStore=it}}
     init {
         restore()
         app.registerActivityLifecycleCallbacks(this)
@@ -55,9 +56,11 @@ internal class TalkDownloadWork private constructor(private val app:AliflixAppli
             val next=auth.currentUser?.uid?:"guest"
             if(next!=owner){ownerRevision++;running.values.toList().forEach{it.cancel()};running.clear();preparationOwners.clear();owner=next;restore();pump()}
         }
-        scope.launch {combine(store.entries,store.loaded){_,loaded->loaded}.collect{loaded->
+        scope.launch {
+            val s=withContext(Dispatchers.IO){store}
+            combine(s.entries,s.loaded){_,loaded->loaded}.collect{loaded->
             if(!loaded)return@collect
-            val entries=store.entries.value
+            val entries=s.entries.value
             var changed=false
             mutable.value=mutable.value.map{job->
                 val saved=entries.firstOrNull{it.id==job.id}
@@ -146,12 +149,13 @@ internal class TalkDownloadWork private constructor(private val app:AliflixAppli
     }
     fun retry(id:String){val job=mutable.value.firstOrNull{it.id==id}?:return;if(!job.active){update(id){it.copy(stage="Queued",detail="",progress=null)};pump()}}
     private fun pump(){
-        if(!store.loaded.value)return
+        val s=initializedStore?:return
+        if(!s.loaded.value)return
         val hostActivity=activity.get()?.takeUnless{it.isDestroyed||it.isFinishing}?:return
         for(job in mutable.value.filter{it.stage=="Queued"&&it.id !in running}.take((2-running.size).coerceAtLeast(0))){
             // A process/activity can disappear just after Media3 accepted a job.
             // Adopt that transfer before resolving or enqueueing it again.
-            store.entries.value.firstOrNull{it.id==job.id}?.let{saved->update(job.id){adopt(it,saved)}}
+            s.entries.value.firstOrNull{it.id==job.id}?.let{saved->update(job.id){adopt(it,saved)}}
             if(mutable.value.firstOrNull{it.id==job.id}?.stage!="Queued")continue
             val ticket=owner;val revision=ownerRevision
             val work=scope.launch(start=CoroutineStart.LAZY){

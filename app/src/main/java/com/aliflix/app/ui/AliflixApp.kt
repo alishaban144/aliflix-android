@@ -122,7 +122,9 @@ import com.aliflix.app.ui.theme.AliflixContentPrimary
 import com.aliflix.app.ui.theme.AliflixContentSecondary
 import com.aliflix.app.ui.theme.AliflixContentTertiary
 import com.aliflix.app.ui.theme.AliflixTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -373,10 +375,75 @@ private val MobileDestinationStackSaver = Saver<List<MobileDestination>, String>
 @Composable
 fun AliflixApp(
     viewModel: AliflixViewModel,
+    playerControllerProvider: () -> WebPlayerController,
+    initialMedia: Media? = null,
+    assistantAction: JSONObject? = null,
+    onInitialDetailClosed: (() -> Unit)? = null,
+) {
+    var launchCompleted by rememberSaveable { mutableStateOf(initialMedia != null || assistantAction != null) }
+    val skipLaunchPresentation = remember { launchCompleted || initialMedia != null || assistantAction != null }
+    var homeMounted by rememberSaveable { mutableStateOf(skipLaunchPresentation) }
+    var homeRailsMounted by rememberSaveable { mutableStateOf(skipLaunchPresentation) }
+    val isHomeReady by viewModel.isHomeReady.collectAsState()
+    DisposableEffect(Unit) {
+        onDispose {
+            com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
+            setComposeContentCaptureEnabled(true)
+        }
+    }
+    LaunchedEffect(launchCompleted) {
+        if (launchCompleted) {
+            delay(800)
+            setComposeContentCaptureEnabled(true)
+        }
+    }
+    LaunchedEffect(homeMounted) {
+        if (homeMounted && !homeRailsMounted) {
+            delay(32)
+            homeRailsMounted = true
+        }
+    }
+    AliflixLaunchOverlay(
+        isHomeReady = isHomeReady,
+        onStageSettled = { homeMounted = true },
+        onLaunchComplete = {
+            launchCompleted = true
+            com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
+        },
+        skip = skipLaunchPresentation,
+    ) {
+        if (!homeMounted) {
+            Box(Modifier.fillMaxSize().background(com.aliflix.app.ui.launch.AliflixLaunchTheme.Background))
+        } else {
+            AliflixAppContent(
+                viewModel = viewModel,
+                playerController = remember { playerControllerProvider() },
+                initialMedia = initialMedia,
+                assistantAction = assistantAction,
+                onInitialDetailClosed = onInitialDetailClosed,
+                launchCompleted = launchCompleted,
+                isHomeReady = isHomeReady,
+                deferHomeRails = !homeRailsMounted,
+            )
+        }
+    }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+private fun setComposeContentCaptureEnabled(enabled: Boolean) {
+    androidx.compose.ui.contentcapture.ContentCaptureManager.isEnabled = enabled
+}
+
+@Composable
+private fun AliflixAppContent(
+    viewModel: AliflixViewModel,
     playerController: WebPlayerController,
     initialMedia: Media? = null,
     assistantAction: JSONObject? = null,
     onInitialDetailClosed: (() -> Unit)? = null,
+    launchCompleted: Boolean,
+    isHomeReady: Boolean,
+    deferHomeRails: Boolean = false,
 ) {
     val home by viewModel.home.collectAsState()
     val pickedForYou by viewModel.pickedForYou.collectAsState()
@@ -394,8 +461,26 @@ fun AliflixApp(
     val recommendationAiModel by viewModel.recommendationAiModel.collectAsState()
     val askUiState by viewModel.askUiState.collectAsState()
     val askEditorState by viewModel.askEditorState.collectAsState()
-    val accountState by viewModel.accountState.collectAsState()
-    val accountSyncState by viewModel.accountSyncState.collectAsState()
+    var accountServicesReady by remember { mutableStateOf(launchCompleted) }
+    LaunchedEffect(launchCompleted) {
+        if (launchCompleted && !accountServicesReady) {
+            delay(150)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                viewModel.warmAccountServices()
+            }
+            accountServicesReady = true
+        }
+    }
+    val emptyAccountState = remember { MutableStateFlow(com.aliflix.app.account.AccountState()) }
+    val emptyAccountSyncState = remember {
+        MutableStateFlow<com.aliflix.app.account.AccountSyncState>(com.aliflix.app.account.AccountSyncState.SignedOut)
+    }
+    val accountState by remember(accountServicesReady, viewModel) {
+        if (accountServicesReady) viewModel.accountState else emptyAccountState
+    }.collectAsState()
+    val accountSyncState by remember(accountServicesReady, viewModel) {
+        if (accountServicesReady) viewModel.accountSyncState else emptyAccountSyncState
+    }.collectAsState()
     val playbackProgress by viewModel.playbackProgressStore.entries.collectAsState()
 
     val playbackPreferences by viewModel.playbackPreferences.collectAsState()
@@ -408,7 +493,6 @@ fun AliflixApp(
     var updateUi by remember { mutableStateOf(MobileUpdateUiState()) }
     var urlDialogProvider by remember { mutableStateOf<PlaybackProvider?>(null) }
     var detailProviderName by rememberSaveable { mutableStateOf<String?>(null) }
-    val sessionPreferences = remember(activity) { activity.getSharedPreferences("mobile-session", android.content.Context.MODE_PRIVATE) }
     var destinationStack by rememberSaveable(
         stateSaver = MobileDestinationStackSaver,
     ) {
@@ -445,7 +529,14 @@ fun AliflixApp(
     var discoverFocusRequestId by remember { mutableIntStateOf(0) }
     var consumedDiscoverFocusRequestId by remember { mutableIntStateOf(0) }
     var libraryPage by rememberSaveable { mutableIntStateOf(0) }
-    LaunchedEffect(libraryPage) { sessionPreferences.edit().putInt("libraryPage", libraryPage).apply() }
+    LaunchedEffect(libraryPage, launchCompleted) {
+        if (launchCompleted) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                activity.getSharedPreferences("mobile-session", android.content.Context.MODE_PRIVATE)
+                    .edit().putInt("libraryPage", libraryPage).apply()
+            }
+        }
+    }
     DisposableEffect(activity) {
         val listener = androidx.core.util.Consumer<android.content.Intent> { intent ->
             if (intent.getBooleanExtra("openDownloads", false)) {
@@ -460,15 +551,18 @@ fun AliflixApp(
         onDispose { activity.removeOnNewIntentListener(listener) }
     }
     var accountNotice by rememberSaveable { mutableStateOf<String?>(null) }
-    var launchCompleted by rememberSaveable { mutableStateOf(false) }
-    val skipLaunchPresentation = remember { launchCompleted || initialMedia != null || assistantAction != null }
     LaunchedEffect(launchCompleted, recent.take(3).map { it.key }) {
-        if (launchCompleted) viewModel.preloadRecentlyWatchedEpisodes()
+        if (launchCompleted) {
+            delay(650)
+            viewModel.preloadRecentlyWatchedEpisodes()
+        }
     }
     LaunchedEffect(launchCompleted, myList.map { it.key }.toSet(), recent.map { it.key }.toSet(), likes.map { it.key }.toSet()) {
-        if (launchCompleted) viewModel.refreshLibraryMetadata()
+        if (launchCompleted) {
+            delay(900)
+            viewModel.refreshLibraryMetadata()
+        }
     }
-    val isHomeReady = com.aliflix.app.ui.launch.isLaunchHomeReady(home.loading, home.content != null, home.error != null)
     LaunchedEffect(launchCompleted, isHomeReady) {
         if (launchCompleted && isHomeReady && initialMedia == null && assistantAction == null)
             activity.reportFullyDrawn()
@@ -826,7 +920,9 @@ fun AliflixApp(
     }
 
     val updateLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(updateManager, updateLifecycle) {
+    LaunchedEffect(updateManager, updateLifecycle, launchCompleted) {
+        if (!launchCompleted) return@LaunchedEffect
+        delay(400)
 
         var lastCheck = 0L
         updateLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
@@ -903,17 +999,12 @@ fun AliflixApp(
         }
     }
 
-    AliflixLaunchOverlay(
-        isHomeReady = isHomeReady,
-        onLaunchComplete = { launchCompleted = true },
-        skip = skipLaunchPresentation,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .aliflixScreenBackground()
+            .semantics { testTagsAsResourceId = true },
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .aliflixScreenBackground()
-                .semantics { testTagsAsResourceId = true },
-        ) {
             Scaffold(
                 containerColor = Color.Transparent,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -1239,31 +1330,35 @@ fun AliflixApp(
                         )
                     }
 
-                    AppScreen.HOME -> HomeScreen(
-                        state = home.copy(editorialPicks = pickedForYou),
-                        tvNetworks = tvNetworks,
-                        recent = recent,
-                        likes = likes,
-                        playbackProgress = playbackProgress,
-                        onRetry = viewModel::refreshHome,
-                        catalogueStore = viewModel.discoverCatalogue,
-                        onRetryTvNetworks = { viewModel.loadTvNetworks(force = true) },
-                        onOpen = ::openDetails,
-                        onPlay = ::playMedia,
-                        onSearch = { showRoot(AppTab.SEARCH) },
-                        listState = homeScrollState,
-                        selectedFilter = HomeFilter.entries.firstOrNull { filter ->
+                    AppScreen.HOME -> {
+                        val selectedHomeFilter = HomeFilter.entries.firstOrNull { filter ->
                             filter.name == homeFilterName
-                        } ?: HomeFilter.FOR_YOU,
-                        previousFilter = HomeFilter.entries.firstOrNull { filter ->
-                            filter.name == previousHomeFilterName
-                        } ?: HomeFilter.FOR_YOU,
-                        onSelectFilter = {
-                            if (it != HomeFilter.NEW) previousHomeFilterName = it.name
-                            homeFilterName = it.name
-                        },
-                        modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                    )
+                        } ?: HomeFilter.FOR_YOU
+                        HomeScreen(
+                            state = home.copy(editorialPicks = pickedForYou),
+                            tvNetworks = tvNetworks,
+                            recent = recent,
+                            likes = likes,
+                            playbackProgress = playbackProgress,
+                            onRetry = viewModel::refreshHome,
+                            catalogueStore = if (selectedHomeFilter == HomeFilter.NEW) viewModel.discoverCatalogue else null,
+                            onRetryTvNetworks = { viewModel.loadTvNetworks(force = true) },
+                            onOpen = ::openDetails,
+                            onPlay = ::playMedia,
+                            onSearch = { showRoot(AppTab.SEARCH) },
+                            listState = homeScrollState,
+                            selectedFilter = selectedHomeFilter,
+                            previousFilter = HomeFilter.entries.firstOrNull { filter ->
+                                filter.name == previousHomeFilterName
+                            } ?: HomeFilter.FOR_YOU,
+                            onSelectFilter = {
+                                if (it != HomeFilter.NEW) previousHomeFilterName = it.name
+                                homeFilterName = it.name
+                            },
+                            modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
+                            deferRails = deferHomeRails,
+                        )
+                    }
 
                     AppScreen.SEARCH -> DiscoverScreen(
                         askOpenRequestId = assistantAskRequest,
@@ -1435,7 +1530,6 @@ fun AliflixApp(
             )
         }
     }
-}
 }
 
 @Composable

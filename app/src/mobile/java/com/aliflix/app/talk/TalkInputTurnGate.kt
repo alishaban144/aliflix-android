@@ -16,9 +16,16 @@ internal class TalkInputTurnGate {
     @Synchronized fun accept(pcm:ByteArray,probability:Float,echo:Boolean,outputActive:Boolean=false,
         endSilenceMs:Int=1056,maxTurnMs:Int=22_000):Decision {
         val ms=pcm.size/32
+        val sampleCount=(pcm.size/2).coerceAtLeast(1)
         var sum=0.0
-        for(at in pcm.indices step 2){val value=((pcm[at].toInt() and 255) or (pcm[at+1].toInt() shl 8)).toShort().toDouble();sum+=value*value}
-        val level=kotlin.math.sqrt(sum/(pcm.size/2).coerceAtLeast(1))/32768.0
+        var sqSum=0.0
+        for(at in pcm.indices step 2){
+            val value=((pcm[at].toInt() and 255) or (pcm[at+1].toInt() shl 8)).toShort()/32768.0
+            sum+=value;sqSum+=value*value
+        }
+        val mean=sum/sampleCount
+        val acRms=kotlin.math.sqrt((sqSum/sampleCount-mean*mean).coerceAtLeast(0.0))
+        val level=if(acRms>1e-6) acRms else kotlin.math.sqrt(sqSum/sampleCount)
         if(echo) echoCooldownMs=160
         else if(echoCooldownMs>0) echoCooldownMs=(echoCooldownMs-ms).coerceAtLeast(0)
         if(!active && !echo && probability<0.45f) {
@@ -32,12 +39,13 @@ internal class TalkInputTurnGate {
         val minProb=when {
             active -> if(noiseFloor>0.008) 0.48f else 0.35f
             inEchoTail -> 0.80f
+            noiseFloor>0.006 -> 0.72f
             else -> 0.65f
         }
         val snrMultiplier=when {
             active -> 1.35
-            outputActive || inEchoTail -> 2.2
-            else -> 1.8
+            outputActive || inEchoTail -> 2.6
+            else -> 2.3
         }
         val minLevel=if(noiseFloor<=0.0025) 0.0015 else maxOf(0.0015,noiseFloor*snrMultiplier)
         val near=probability>=minProb&&level>minLevel

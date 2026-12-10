@@ -13,10 +13,13 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 class AccountLocalSnapshotStore(context: Context) {
-    private val preferences = context.applicationContext.getSharedPreferences(
-        PREFERENCES_NAME,
-        Context.MODE_PRIVATE,
-    )
+    private val appContext = context.applicationContext
+    private val preferences by lazy {
+        appContext.getSharedPreferences(
+            PREFERENCES_NAME,
+            Context.MODE_PRIVATE,
+        )
+    }
 
     val activeScope: String
         get() = preferences.getString(KEY_ACTIVE_SCOPE, AccountMergePolicy.GUEST_SCOPE)

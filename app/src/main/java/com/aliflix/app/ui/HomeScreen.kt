@@ -158,6 +158,7 @@ internal fun HomeScreen(
     previousFilter: HomeFilter = HomeFilter.FOR_YOU,
     onSelectFilter: (HomeFilter) -> Unit,
     modifier: Modifier = Modifier,
+    deferRails: Boolean = false,
 ) {
     val movieListState = rememberLazyListState()
     val tvListState = rememberLazyListState()
@@ -201,6 +202,7 @@ internal fun HomeScreen(
                         listState = filterListState, selectedFilter = visibleFilter, previousFilter = previousFilter,
                         onSelectFilter = onSelectFilter, modifier = Modifier.fillMaxSize(), controlsOutside = true,
                         pinnedHeaderBottom = { headerBottom }, showFilters = visibleFilter == selectedFilter,
+                        deferRails = deferRails,
                     )
                 }
             }
@@ -235,6 +237,7 @@ internal fun HomeFeed(
     controlsOutside: Boolean = false,
     pinnedHeaderBottom: () -> Float = { 0f },
     showFilters: Boolean = true,
+    deferRails: Boolean = false,
 ) {
     if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
         Column(modifier.fillMaxSize().aliflixScreenBackground()) {
@@ -439,39 +442,41 @@ internal fun HomeFeed(
 
         item { Spacer(Modifier.fillMaxWidth().height(filterHeight)) }
 
-        if (recent.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
-            item {
-                RecentRail(
-                    items = recent,
-                    playbackProgress = playbackProgress,
-                    onOpen = onOpen,
-                )
+        if (!deferRails) {
+            if (recent.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+                item {
+                    RecentRail(
+                        items = recent,
+                        playbackProgress = playbackProgress,
+                        onOpen = onOpen,
+                    )
+                }
             }
-        }
 
-        if (editorialPicks.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
-            item(key = "taste-picks") {
-                HomeMediaRail(
-                    rail = ContentRail("Picked for you", editorialPicks),
-                    onOpen = onOpen,
-                    compact = false,
-                )
+            if (editorialPicks.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+                item(key = "taste-picks") {
+                    HomeMediaRail(
+                        rail = ContentRail("Picked for you", editorialPicks),
+                        onOpen = onOpen,
+                        compact = false,
+                    )
+                }
             }
-        }
 
-        if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
-            item(key = "categories") {
-                com.aliflix.app.ui.discover.CategoryBrowser(
-                    catalogueStore,
-                    onOpen,
-                    onBack = { onSelectFilter(previousFilter) },
-                )
+            if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
+                item(key = "categories") {
+                    com.aliflix.app.ui.discover.CategoryBrowser(
+                        catalogueStore,
+                        onOpen,
+                        onBack = { onSelectFilter(previousFilter) },
+                    )
+                }
             }
-        }
-        items(if (selectedFilter == HomeFilter.NEW) emptyList() else filteredRails, key = { "${selectedFilter.name}:${it.title}" }) { rail ->
-            // A lazy item enters composition on every approach to the viewport. Sliding
-            // each rail on entry remeasured the list throughout a fling and the Home handoff.
-            HomeMediaRail(rail = rail, onOpen = onOpen, compact = false)
+            items(if (selectedFilter == HomeFilter.NEW) emptyList() else filteredRails, key = { "${selectedFilter.name}:${it.title}" }) { rail ->
+                // A lazy item enters composition on every approach to the viewport. Sliding
+                // each rail on entry remeasured the list throughout a fling and the Home handoff.
+                HomeMediaRail(rail = rail, onOpen = onOpen, compact = false)
+            }
         }
     }
     }

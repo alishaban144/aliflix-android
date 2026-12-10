@@ -83,7 +83,7 @@ class Talk232NoisyPipelineDeviceTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val nearSource = readPcmShorts("surreal-scifi.pcm")
         val nearSourceRms = activeRms(nearSource)
-        val distantGain = 0.025 / nearSourceRms
+        val distantGain = 0.016 / nearSourceRms
         val nearGain = 0.16 / nearSourceRms
 
         val gate = TalkInputTurnGate()

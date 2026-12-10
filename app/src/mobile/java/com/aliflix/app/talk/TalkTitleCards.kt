@@ -53,6 +53,9 @@ internal data class TalkTitleCard(val id:Int,val type:MediaType,val title:String
         status?.takeIf{it.isNotBlank()}?.let{put("status",it)}
         rating?.takeIf{it>0.0}?.let{put("rating",it)}
     }
+    fun compactJson()=JSONObject().put("id",id).put("type",type.routeName).put("title",title).put("year",year).apply{
+        originalTitle?.takeIf{it.isNotBlank()}?.let{put("originalTitle",it)}
+    }
 }
 internal fun parseTalkTitles(rows:JSONArray?,limit:Int=24):List<TalkTitleCard> =
     (0 until (rows?.length()?:0)).mapNotNull { i -> runCatching {

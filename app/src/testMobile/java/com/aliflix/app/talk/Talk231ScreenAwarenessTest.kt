@@ -104,4 +104,41 @@ class Talk231ScreenAwarenessTest {
         assertTrue(talkProviderQuotaFailure(429, ""))
         assertTrue(talkProviderQuotaFailure(4429, "quota"))
     }
+
+    @Test
+    fun turnContextAndSnapshotStayCompactWithTwelveRichCards() {
+        val richCards = (1..12).map { i ->
+            TalkTitleCard(
+                id = 2000 + i,
+                type = MediaType.MOVIE,
+                title = "Rich Surreal Film $i",
+                year = "${2000 + i}",
+                posterPath = "/verylongposterpath_$i.jpg",
+                originalTitle = "Original Title $i",
+                why = "Hypnotic atmospheric journey number $i with richly detailed world-building",
+                genres = listOf("Science Fiction", "Mystery", "Drama"),
+                runtimeMinutes = 115 + i,
+                originalLanguage = "en",
+                status = "Released",
+                rating = 8.1,
+            )
+        }
+        val context = TalkCardContext().show(richCards, replaceGroup = true)
+        val lines = listOf(
+            TalkLine("user", "suggest some surreal scifi movies to watch"),
+            TalkLine("assistant", "Three standouts plus the full list.", titles = richCards),
+        )
+        val wireText = talkTurnContext(lines, context).getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue("Expected compact talkTurnContext (< 11500 chars), got ${wireText.length}", wireText.length < 11_500)
+
+        val snapshot = context.snapshot()
+        assertEquals(12, snapshot.getInt("displayedCount"))
+        val visibleOnScreen = snapshot.getJSONArray("visibleOnScreen")
+        assertEquals(12, visibleOnScreen.length())
+        assertEquals(1, visibleOnScreen.getJSONObject(0).getInt("position"))
+        assertEquals(12, visibleOnScreen.getJSONObject(11).getInt("position"))
+        assertEquals(12, snapshot.getJSONArray("visible").length())
+        assertEquals(12, snapshot.getJSONArray("recommendationGroup").length())
+        assertEquals(12, snapshot.getJSONArray("recent").length())
+    }
 }

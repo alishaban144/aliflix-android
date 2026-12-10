@@ -55,7 +55,11 @@ class RecommendationAiClient(
     private val metadataCacheDir: java.io.File? = null,
     private val research: AskResearchClient? = null,
     private val researchLibrary: () -> JSONArray = { JSONArray() },
+    private val metadataCacheDirProvider: (() -> java.io.File?)? = null,
 ) {
+    private val resolvedMetadataCacheDir: java.io.File? by lazy {
+        metadataCacheDir ?: metadataCacheDirProvider?.invoke()
+    }
     private val detailsLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
     suspend fun getRecommendations(request: V3RecommendationRequest, onPartial: (suspend (V3RecommendationResponse) -> Unit)? = null): V3RecommendationResponse = withContext(ioDispatcher) {
         val generated = request.mode != "filters" || request.query.isNotBlank()
@@ -80,24 +84,25 @@ class RecommendationAiClient(
     }
 
     suspend fun getTitleDetails(mediaType: String, tmdbId: Int): V3TitleDetails = withContext(ioDispatcher) {
-        if (metadataCacheDir == null) return@withContext V3TitleDetails.fromJson(JSONObject(getJson("$baseUrl/v3/titles/$mediaType/$tmdbId")))
+        val cacheDir = resolvedMetadataCacheDir
+        if (cacheDir == null) return@withContext V3TitleDetails.fromJson(JSONObject(getJson("$baseUrl/v3/titles/$mediaType/$tmdbId")))
         require(mediaType in setOf("movie", "tv") && tmdbId > 0)
         val detailsLock = detailsLocks[(31 * mediaType.hashCode() + tmdbId) and 31]
         detailsLock.lock()
         try {
-            val file = metadataCacheDir?.let { java.io.File(it, "$mediaType-$tmdbId.json") }
+            val file = java.io.File(cacheDir, "$mediaType-$tmdbId.json")
             fun parse(raw: String) = V3TitleDetails.fromJson(JSONObject(raw)).also {
                 check(it.media.tmdbId == tmdbId && it.media.mediaType == mediaType)
             }
-            val cached = file?.takeIf { it.isFile && System.currentTimeMillis() - it.lastModified() < 7L * 86_400_000 }
+            val cached = file.takeIf { it.isFile && System.currentTimeMillis() - it.lastModified() < 7L * 86_400_000 }
                 ?.let { runCatching { parse(it.readText()) }.getOrNull() }
             if (cached != null) cached else {
                 val raw = getJson("$baseUrl/v3/titles/$mediaType/$tmdbId")
                 val parsed = parse(raw)
-                if (file != null) runCatching {
+                runCatching {
                     file.parentFile?.mkdirs()
                     file.writeText(raw)
-                    metadataCacheDir?.listFiles()?.sortedByDescending { it.lastModified() }?.drop(256)?.forEach { it.delete() }
+                    cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(256)?.forEach { it.delete() }
                 }
                 parsed
             }

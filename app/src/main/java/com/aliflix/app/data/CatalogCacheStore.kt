@@ -49,28 +49,52 @@ interface CatalogCacheStore {
 }
 
 class AndroidCatalogCacheStore internal constructor(
-    private val cacheDir: File,
+    private val cacheDirProvider: () -> File,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val fileReader: (File) -> String = File::readText,
     private val fileWriter: ((File, String) -> Unit)? = null,
+    eagerCleanLegacy: Boolean = false,
 ) : CatalogCacheStore {
+    internal constructor(
+        cacheDir: File,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        fileReader: (File) -> String = File::readText,
+        fileWriter: ((File, String) -> Unit)? = null,
+    ) : this(
+        cacheDirProvider = { cacheDir },
+        ioDispatcher = ioDispatcher,
+        computationDispatcher = computationDispatcher,
+        fileReader = fileReader,
+        fileWriter = fileWriter,
+        eagerCleanLegacy = true,
+    )
+
     constructor(
         context: Context,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         computationDispatcher: CoroutineDispatcher = Dispatchers.Default,
     ) : this(
-        cacheDir = File(context.filesDir, "catalog-cache"),
+        cacheDirProvider = { File(context.applicationContext.filesDir, "catalog-cache") },
         ioDispatcher = ioDispatcher,
         computationDispatcher = computationDispatcher,
+        eagerCleanLegacy = false,
     )
 
-    private val homeFile = File(cacheDir, "home-v4.json")
-    private val imdbRatingFile = File(cacheDir, "imdb-ratings-v3.json")
-    private val rottenTomatoesRatingFile = File(cacheDir, "rotten-tomatoes-ratings-v5.json")
+    private val cacheDir by lazy(cacheDirProvider)
+    private val homeFile by lazy { File(cacheDir, "home-v4.json") }
+    private val imdbRatingFile by lazy { File(cacheDir, "imdb-ratings-v3.json") }
+    private val rottenTomatoesRatingFile by lazy { File(cacheDir, "rotten-tomatoes-ratings-v5.json") }
     private val mutex = Mutex()
+    private val legacyCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
+        if (eagerCleanLegacy) ensureLegacyCleaned()
+    }
+
+    private fun ensureLegacyCleaned() {
+        if (!legacyCleaned.compareAndSet(false, true)) return
         runCatching {
             listOf(
                 "recommendations-v1.json",
@@ -87,7 +111,10 @@ class AndroidCatalogCacheStore internal constructor(
 
     override suspend fun loadHome(): HomeContent? = mutex.withLock {
         cacheLoadOrNull {
-            val value = withContext(ioDispatcher) { fileReader(homeFile) }
+            val value = withContext(ioDispatcher) {
+                ensureLegacyCleaned()
+                fileReader(homeFile)
+            }
             withContext(computationDispatcher) {
                 val json = JSONObject(value)
                 val railsJson = json.getJSONArray("rails")
@@ -132,7 +159,10 @@ class AndroidCatalogCacheStore internal constructor(
         maxAgeMs: Long,
     ): ImdbRatingSnapshot? = mutex.withLock {
         cacheLoadOrNull {
-            val value = withContext(ioDispatcher) { fileReader(imdbRatingFile) }
+            val value = withContext(ioDispatcher) {
+                ensureLegacyCleaned()
+                fileReader(imdbRatingFile)
+            }
             withContext(computationDispatcher) decode@{
                 val entries = JSONObject(value).optJSONArray("entries") ?: return@decode null
                 val entry = (0 until entries.length())
@@ -194,7 +224,10 @@ class AndroidCatalogCacheStore internal constructor(
         maxAgeMs: Long,
     ): RottenTomatoesSnapshot? = mutex.withLock {
         cacheLoadOrNull {
-            val value = withContext(ioDispatcher) { fileReader(rottenTomatoesRatingFile) }
+            val value = withContext(ioDispatcher) {
+                ensureLegacyCleaned()
+                fileReader(rottenTomatoesRatingFile)
+            }
             withContext(computationDispatcher) decode@{
                 val entries = JSONObject(value).optJSONArray("entries") ?: return@decode null
                 val entry = (0 until entries.length())
@@ -257,6 +290,7 @@ class AndroidCatalogCacheStore internal constructor(
     }
 
     private fun writeAtomically(target: File, value: String) {
+        ensureLegacyCleaned()
         fileWriter?.let { writer ->
             writer(target, value)
             return

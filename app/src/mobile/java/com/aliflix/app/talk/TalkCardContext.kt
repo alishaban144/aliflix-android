@@ -54,9 +54,9 @@ internal data class TalkCardContext(
             .put("focused", visible.singleOrNull()?.json())
             .put("visibleOnScreen", org.json.JSONArray(visibleScreen))
             .put("displayedCount", visible.size)
-            .put("visible", org.json.JSONArray(visible.map { it.json() }))
-            .put("recommendationGroup", org.json.JSONArray(group.map { it.json() }))
-            .put("recent", org.json.JSONArray(known.take(24).map { it.json() }))
+            .put("visible", org.json.JSONArray(visible.map { it.compactJson() }))
+            .put("recommendationGroup", org.json.JSONArray(group.map { it.compactJson() }))
+            .put("recent", org.json.JSONArray(known.take(24).map { it.compactJson() }))
             .put("choiceGroups", org.json.JSONArray(choiceGroups.map { cards -> org.json.JSONArray(cards.map { it.key }) }))
             .put(
                 "instruction",

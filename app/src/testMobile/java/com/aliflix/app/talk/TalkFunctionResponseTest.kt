@@ -71,4 +71,22 @@ class TalkFunctionResponseTest {
         assertEquals(progress.getString("id"),final.getString("id"))
         assertFalse(progress.getJSONObject("response").has("willContinue"))
     }
+    @Test fun continuityTurnsKeepLatestCardsDetailedWhileCompactingOlderHistory() {
+        val older = listOf(TalkTitleCard(101, com.aliflix.app.model.MediaType.MOVIE, "Older Film", "2020", posterPath = "/a.jpg", why = "Older detailed reason", genres = listOf("Sci-Fi"), runtimeMinutes = 110, rating = 7.4))
+        val latest = listOf(TalkTitleCard(202, com.aliflix.app.model.MediaType.MOVIE, "Latest Film", "2022", posterPath = "/b.jpg", why = "Latest detailed reason", genres = listOf("Thriller"), runtimeMinutes = 120, rating = 8.2))
+        val lines = listOf(
+            TalkLine("user", "first request"),
+            TalkLine("assistant", "first reply", titles = older),
+            TalkLine("user", "second request"),
+            TalkLine("assistant", "second reply", titles = latest),
+        )
+        val turns = talkContinuityTurns(lines, false)
+        assertEquals(4, turns.length())
+        val firstAssistantText = turns.getJSONObject(1).getJSONArray("parts").getJSONObject(0).getString("text")
+        val latestAssistantText = turns.getJSONObject(3).getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(firstAssistantText.contains("\"id\":101"))
+        assertFalse(firstAssistantText.contains("Older detailed reason"))
+        assertTrue(latestAssistantText.contains("\"id\":202"))
+        assertTrue(latestAssistantText.contains("Latest detailed reason"))
+    }
 }

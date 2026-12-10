@@ -12,7 +12,8 @@ import java.io.File
 
 /** Durable title metadata is independent of the disposable image/network cache. */
 internal class OfflineDetailStore(context: Context) {
-    private val directory = File(context.filesDir, "offline-details")
+    private val appContext = context.applicationContext
+    private val directory by lazy { File(appContext.filesDir, "offline-details") }
     private val writes = Mutex()
     suspend fun load(item: Media): Media? = withContext(Dispatchers.IO) {
         runCatching { Media.fromJson(JSONObject(AtomicFile(file(item)).openRead().bufferedReader().use { it.readText() })) }.getOrNull()

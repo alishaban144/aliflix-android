@@ -144,4 +144,51 @@ class AliflixLaunchTimingTest {
         assertTrue(isLaunchExitReady(false,.3f,true))
         assertTrue(isLaunchContentPreparationReady(0f,true))
     }
+
+    @Test fun primitiveWordHelpersMatchLegacyPairStateAcrossFullTimeline() {
+        for (reduced in listOf(false, true)) {
+            var seq = -0.1f
+            while (seq <= 6.0f) {
+                for (idx in 0..2) {
+                    val expected = calculateWordState(seq, idx, reduced)
+                    assertEquals(expected.first, calculateWordOpacity(seq, idx, reduced), 0.0001f)
+                    assertEquals(expected.second, calculateWordOffsetY(seq, idx, reduced), 0.0001f)
+                }
+                seq += 0.05f
+            }
+        }
+    }
+
+    @Test fun launchGateStartsIdleAndReleasesPromptly() = kotlinx.coroutines.runBlocking {
+        AliflixLaunchGate.markComplete()
+        assertTrue(!AliflixLaunchGate.isLaunching())
+        AliflixLaunchGate.awaitLaunchComplete(timeoutMs = 500L)
+
+        AliflixLaunchGate.beginLaunch()
+        assertTrue(AliflixLaunchGate.isLaunching())
+        AliflixLaunchGate.awaitLaunchComplete(timeoutMs = 20L)
+        assertTrue(!AliflixLaunchGate.isLaunching())
+    }
+
+    @Test fun armColdLaunchAutoReleasesIfNoActivityStartsAndHoldsThroughLaunchWhenBegun() = kotlinx.coroutines.runBlocking {
+        AliflixLaunchGate.resetIdleForTest()
+        AliflixLaunchGate.armColdLaunch()
+        assertTrue(AliflixLaunchGate.isLaunching())
+        AliflixLaunchGate.awaitLaunchComplete(timeoutMs = 500L, armTimeoutMs = 25L)
+        assertTrue(!AliflixLaunchGate.isLaunching())
+
+        AliflixLaunchGate.resetIdleForTest()
+        AliflixLaunchGate.armColdLaunch()
+        AliflixLaunchGate.beginLaunch()
+        assertTrue(AliflixLaunchGate.isLaunching())
+        AliflixLaunchGate.awaitLaunchComplete(timeoutMs = 20L, armTimeoutMs = 500L)
+        assertTrue(!AliflixLaunchGate.isLaunching())
+    }
+
+    @Test fun launchStageIsFullySettledBeforeQuietHomeMountHoldWindow() {
+        assertEquals(1f, launchBrandProgress(LAUNCH_STAGE_SETTLED_SECONDS, false), 0f)
+        assertEquals(1f, calculateWordOpacity(LAUNCH_STAGE_SETTLED_SECONDS, 2, false), 0f)
+        assertEquals(0f, calculateWordOffsetY(LAUNCH_STAGE_SETTLED_SECONDS, 2, false), 0f)
+        assertTrue(LAUNCH_STAGE_SETTLED_SECONDS < LAUNCH_SEQUENCE_SECONDS - 0.5f)
+    }
 }

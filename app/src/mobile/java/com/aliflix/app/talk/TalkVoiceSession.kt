@@ -131,11 +131,21 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private val playerSpeechReply = TalkUnconfirmedSpeech<JSONObject>()
     private var premiseReplyComplete = false
     private var fastChatReplyTurn = -1L
+    private var chatFallbackSettledTurn = -1L
+
+    private fun fastChatReplyHint(): String =
+        if (state.value.textMode && conversationContext.optInt("companionVersion") >= 22)
+            " Call deliver_chat_reply once immediately with your concise written reply (do not speak)."
+        else ""
+
+    private fun chatAnswerTimeoutMs(defaultMs: Long): Long =
+        if (state.value.textMode && TalkPlayerConnection.current() == null) 10_000L else defaultMs
 
     private fun beginUserTurn() {
         playerSpeechReply.reset()
         premiseReplyComplete = false
         fastChatReplyTurn = -1L
+        chatFallbackSettledTurn = -1L
         cardReconciliation?.cancel();cardReconciliation=null
         chatFallbackJob?.cancel();chatFallbackJob=null
         projectFailovers=0
@@ -509,7 +519,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         archiveReadSequence++
         textSend?.cancel()
         textSend=scope.launch {
-            val replacesPending=quietTurn||(state.value.sending&&!state.value.answerComplete)||speaking||tools.isNotEmpty()||state.value.phase in listOf("Connecting","Reconnecting")
+            val replacesPending=quietTurn||(state.value.sending&&!state.value.answerComplete)||speaking||tools.isNotEmpty()||state.value.phase in listOf("Connecting","Reconnecting")||chatFallbackSettledTurn>=0
             // Live responses have no client turn ID. A new socket gives typed
             // replacements a hard boundary, including queued tool calls and
             // completions that may arrive after the old generation ended.
@@ -573,7 +583,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 // its current connection is ready, and start the answer deadline here.
                 if(!permitted)connect()
                 withTimeout(20000){while(!socketReady){check(permitted){"Connection ended"};delay(30)}}
-                answerDeadline.awaiting(45000)
+                answerDeadline.awaiting(chatAnswerTimeoutMs(45000))
                 if(conversationContext.optInt("companionVersion")>=16)
                     TalkPlayerConnection.current()?.let{host->host.prepareTalkScene()?.let{storyContext.await(it,host,question)}}
                 val parts = JSONArray()
@@ -605,7 +615,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         markStoppedTurn()
         textSend?.cancel();textSend=null
         suspendSession();userTurn.incrementAndGet();inputTurnActive=false
-        ephemeral=null;resumeHandle=null;outputText="";assistantLine=-1;finalReferences=emptyList();fastChatReplyTurn=-1L
+        ephemeral=null;resumeHandle=null;outputText="";assistantLine=-1;finalReferences=emptyList();fastChatReplyTurn=-1L;chatFallbackSettledTurn=-1L
         recommendationLookup=false;pendingAnswerNeedsTitle=false;awaitingToolAnswer=false;pendingToolReply=null
         recommendationPool=emptyList();recommendationReply=null;recommendationRequestTurn=-1L;cardsCommittedTurn=-1L;presentationRetries=0
         pendingTitles=emptyList();researchNote=null;spokenAttention=null;presentationDelivered=false
@@ -627,7 +637,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         textSend?.cancel();textSend=null
         persistHistory();suspendSession();userTurn.incrementAndGet();inputTurnActive=false
         chatId=java.util.UUID.randomUUID().toString();ephemeral=null;backendSession=null;resumeHandle=null;greeted=false
-        persistedLines=emptyList();fastChatReplyTurn=-1L
+        persistedLines=emptyList();fastChatReplyTurn=-1L;chatFallbackSettledTurn=-1L
         inputText="";lastQuestion="";outputText="";assistantLine=-1;responseLanguage="en"
         synchronized(knownFilmTopics){knownFilmTopics.clear()}
         update { it.copy(lines=emptyList(),words="ALIFLIX",sending=false,conversationId=chatId,cards=TalkCardContext()) }
@@ -701,10 +711,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             else if(awaitingToolAnswer&&pendingToolReply!=null&&toolAnswerNudges++<1) {
                 assistantLine=-1;outputText="";turnHasAudio=false;responseTurn=-1L
                 val v21=conversationContext.optInt("companionVersion")>=21||pendingToolReply?.optString("status")=="displayed_on_screen"
-                val instruction=(if(recommendationPool.isNotEmpty()&&recommendationLookup&&!v21)"The recommendation pool is ready. Call present_recommendations now with requestedCount returned keys and brief reasons. Do not speak titles before that tool approves speechText. " else if(v21&&pendingTitles.isNotEmpty())"All ${pendingTitles.size} visibleOnScreen cards are ALREADY displayed on screen. Answer directly in the established language with zero filler. " else "The asynchronous lookup is complete. Answer using its facts or read its approved speechText exactly. ")+"Do not repeat a search, acknowledgement or filler. Latest question: "+lastQuestion+"\nCompleted lookup: "+pendingToolReply.toString().take(16000)
+                val instruction=(if(recommendationPool.isNotEmpty()&&recommendationLookup&&!v21)"The recommendation pool is ready. Call present_recommendations now with requestedCount returned keys and brief reasons. Do not speak titles before that tool approves speechText. " else if(v21&&pendingTitles.isNotEmpty())"All ${pendingTitles.size} visibleOnScreen cards are ALREADY displayed on screen. Answer directly in the established language with zero filler. " else "The asynchronous lookup is complete. Answer using its facts or read its approved speechText exactly. ")+"Do not repeat a search, acknowledgement or filler."+fastChatReplyHint()+" Latest question: "+lastQuestion+"\nCompleted lookup: "+pendingToolReply.toString().take(16000)
                 val continuation=JSONObject().put("turns",JSONArray().put(JSONObject().put("role","user").put("parts",JSONArray().put(JSONObject().put("text",instruction))))).put("turnComplete",true)
                 emit(JSONObject().put("clientContent",continuation))
-                answerDeadline.awaiting(12000)
+                answerDeadline.awaiting(chatAnswerTimeoutMs(12000))
             }
             else if(!state.value.textMode&&recommendationPool.isNotEmpty()&&recommendationLookup) {
                 commitSynthesizedVoicePresentation(userTurn.get(),epoch)
@@ -818,7 +828,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private fun continueSilentReply() {
         commitQuestion()
         val latest=if(lastQuestionTurn==userTurn.get())lastQuestion else "the most recent spoken utterance"
-        val instruction="Respond to the latest user utterance now: $latest. Answer greetings and general conversation naturally. Silent language or visual controls are already complete; do not call them again or acknowledge them. Never answer an older question. If the spoken words were unintelligible, ask briefly to repeat instead of staying silent."
+        val instruction="Respond to the latest user utterance now: $latest. Answer greetings and general conversation naturally. Silent language or visual controls are already complete; do not call them again or acknowledge them. Never answer an older question. If the spoken words were unintelligible, ask briefly to repeat instead of staying silent."+fastChatReplyHint()
         emit(JSONObject().put("clientContent",JSONObject().put("turns",JSONArray().put(JSONObject().put("role","user").put("parts",JSONArray().put(JSONObject().put("text",instruction))))).put("turnComplete",true)))
     }
     private var assistantLine = -1
@@ -959,7 +969,22 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private var parkedPlayerExpiry: Job? = null
     private var initialAudio: Job? = null
     private val openingSpeech = TalkOpeningSpeech()
-    private fun emit(value:JSONObject){if(BuildConfig.DEBUG&&localAudioValidation)return;val ticket=epoch;if(ws?.send(value.toString())!=true&&permitted)scope.launch{disconnected(ticket,false)}}
+    private fun emit(value:JSONObject){
+        if(BuildConfig.DEBUG&&localAudioValidation)return
+        if(BuildConfig.DEBUG){
+            val cc=value.optJSONObject("clientContent")
+            val tag=when {
+                cc!=null -> "OUT:cc(t=${cc.optInt("turns",cc.optJSONArray("turns")?.length()?:0)},done=${cc.opt("turnComplete")},len=${value.toString().length})"
+                value.has("toolResponse") -> "OUT:tr(${value.optJSONObject("toolResponse")?.optJSONArray("functionResponses")?.optJSONObject(0)?.optString("name")})"
+                else -> "OUT:${value.keys().asSequence().joinToString(",")}"
+            }
+            debugWireEvents.add(tag);while(debugWireEvents.size>80)debugWireEvents.pollFirst()
+        }
+        val ticket=epoch
+        val sent=ws?.send(value.toString())==true
+        if(BuildConfig.DEBUG&&!sent){debugWireEvents.add("OUT_FAIL:ws=${ws!=null},epoch=$ticket");while(debugWireEvents.size>80)debugWireEvents.pollFirst()}
+        if(!sent&&permitted)scope.launch{disconnected(ticket,false)}
+    }
     private fun event(type: String) = JSONObject().put("type", type)
 
     suspend fun connect() {
@@ -1341,7 +1366,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     if(text.length>1000000){webSocket.close(1009,null);return}
                     val message=runCatching { JSONObject(text) }.getOrNull() ?: return
                     scope.launch(Dispatchers.Main.immediate) {
-                        if(ticket==epoch&&permitted)runCatching { receiveLive(message,ticket,!requestedHandle.isNullOrBlank()) }.onFailure { disconnected(ticket,false) }
+                        if(ticket==epoch&&permitted)runCatching { receiveLive(message,ticket,!requestedHandle.isNullOrBlank()) }.onFailure { err ->
+                            if(BuildConfig.DEBUG){debugWireEvents.add("RECV_ERR:${err.javaClass.simpleName}:${err.message?.take(80)}");while(debugWireEvents.size>80)debugWireEvents.pollFirst()}
+                            disconnected(ticket,false)
+                        }
                     }
                 } }
                 override fun onMessage(webSocket:WebSocket,bytes:okio.ByteString) { onMessage(webSocket,bytes.utf8()) }
@@ -1449,7 +1477,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             // Restore full conversation dialogue, visible cards and locked language
             // BEFORE any continuation turn so mid-conversation API rotation keeps 100% context.
             if(state.value.lines.isNotEmpty()||state.value.cards.known.isNotEmpty()) {
-                val restored=if(textSend?.isActive==true&&state.value.lines.lastOrNull()?.role=="user")state.value.lines.dropLast(1) else state.value.lines
+                val dropPendingUser=(textSend?.isActive==true||recommendationLookup||tools.values.any{it.isActive})&&state.value.lines.lastOrNull()?.role=="user"
+                val restored=if(dropPendingUser)state.value.lines.dropLast(1) else state.value.lines
                 val history=talkContinuityTurns(restored,resuming,state.value.cards,responseLanguage)
                 if(history.length()>0)emit(JSONObject().put("clientContent",JSONObject().put("turns",history).put("turnComplete",false)))
             }
@@ -1459,13 +1488,13 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val turn=userTurn.get()
                 // A resumed provider may already be continuing its generation.
                 // Do not send a second user turn over it or a newly speaking human.
-                if(tools.values.any{it.isActive}||resuming&&pendingToolReply==null)answerDeadline.awaiting(12000)
+                if(tools.values.any{it.isActive}||resuming&&pendingToolReply==null)answerDeadline.awaiting(chatAnswerTimeoutMs(12000))
                 else scope.launch {
                     delay(450)
                     if(ticket==epoch&&permitted&&turn==userTurn.get()&&!speaking&&!generationOpen&&!remoteSpeechActive){
                         sendTurnContext(userOwned=true)
-                        emitContinuation(talkPendingContinuation(lastQuestion,pendingToolReply,state.value.cards.snapshot()))
-                        answerDeadline.awaiting(if(pendingToolReply!=null)15000 else 45000)
+                        emitContinuation(talkPendingContinuation(lastQuestion,pendingToolReply,state.value.cards.snapshot())+fastChatReplyHint())
+                        answerDeadline.awaiting(if(pendingToolReply!=null)chatAnswerTimeoutMs(15000) else chatAnswerTimeoutMs(45000))
                     }
                 }
             }
@@ -1487,7 +1516,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     pending -> "Thinking"
                     else -> "Listening"
                 },provider="gemini-4-live · ${it.voice}",connectionDetail="")}
-                if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)12000 else 45000)
+                if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)chatAnswerTimeoutMs(12000) else chatAnswerTimeoutMs(45000))
                 val changedVoice=pendingVoiceAcknowledgement
                 if(changedVoice!=null){
                     pendingVoiceAcknowledgement=null
@@ -2343,7 +2372,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     tools.remove(key)
                     publishChatCollection()
                     if(!socketReady&&pendingTitles.isNotEmpty()) {
-                        withTimeoutOrNull(2500) { while(!socketReady&&!closed&&turn==userTurn.get())delay(25) }
+                        withTimeoutOrNull(3500) { while(!socketReady&&!closed&&turn==userTurn.get())delay(25) }
                     }
                     if(pendingTitles.isNotEmpty()) {
                         val fallbackSummary=result.optString("summary").orEmpty()
@@ -2474,25 +2503,57 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val names=talkAnswerTitleNames(if(textMode)line.text else spokenAnswer,state.value.cards.known+recommendationPool)
         if(names.isEmpty()||line.stopped)return
         cardReconciliation?.cancel()
+        val knownContext=state.value.cards.let { cards ->
+            if(recommendationPool.isEmpty())cards else cards.copy(known=(cards.known+recommendationPool).distinctBy{it.key}.take(96))
+        }
+        val locallyResolved=linkedMapOf<String,TalkTitleCard>()
+        val missingNames=mutableListOf<String>()
+        for(name in names) {
+            val match=knownContext.resolve(name).firstOrNull { it.posterPath != null }
+            if(match!=null)locallyResolved[match.key]=match else missingNames+=name
+        }
+        val knownCards=locallyResolved.values.toList()
+        if(missingNames.isEmpty()) {
+            val currentKeys=line.titles.map{it.key}.toSet()
+            val visibleKeys=state.value.cards.visible.map{it.key}.toSet()
+            val allOnLine=knownCards.all{it.key in currentKeys}
+            val allVisible=knownCards.all{it.key in visibleKeys}
+            if(allOnLine&&allVisible)return
+            val merged=(line.titles+knownCards).distinctBy{it.key}.take(24)
+            if(textMode) {
+                if(!allOnLine)chatReply.reconcileNamedCards(knownCards,line.titles)
+                pendingTitles=if(allOnLine)line.titles else chatReply.line().titles
+                update{it.copy(lines=if(allOnLine)it.lines else chatReply.upsert(it.lines),cards=if(allVisible)it.cards else it.cards.show(merged,limit=24))}
+            } else {
+                val current=state.value.lines.getOrNull(lineIndex)
+                if(current?.text!=line.text||current.stopped)return
+                update{it.copy(lines=if(allOnLine)it.lines else it.lines.mapIndexed { index,item ->
+                    if(index==lineIndex)item.copy(titles=merged) else item
+                },cards=if(allVisible)it.cards else it.cards.show(merged,limit=24))}
+            }
+            persistHistory()
+            if(!allVisible&&!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
+            return
+        }
         val turn=userTurn.get();val conversation=chatId
         cardReconciliation=scope.launch {
-            resolveTalkNamedCards(names,onResolved=resolved@ { cards ->
-                if(cards.isEmpty()||closed||turn!=userTurn.get()||conversation!=chatId||state.value.textMode!=textMode)return@resolved
+            val visibleBefore=state.value.cards.visible.map{it.key}
+            val resolved=resolveTalkNamedCards(missingNames,onResolved=resolved@ { cards ->
+                val batch=(knownCards+cards).distinctBy{it.key}.take(24)
+                if(batch.isEmpty()||closed||turn!=userTurn.get()||conversation!=chatId||state.value.textMode!=textMode)return@resolved
                 if(textMode) {
                     if(chatReply.line().text!=line.text)return@resolved
-                    chatReply.reconcileNamedCards(cards,line.titles)
+                    chatReply.reconcileNamedCards(batch,line.titles)
                     pendingTitles=chatReply.line().titles
                     update{it.copy(lines=chatReply.upsert(it.lines),cards=it.cards.show(pendingTitles,limit=24))}
                 } else {
                     val current=state.value.lines.getOrNull(lineIndex)
                     if(current?.text!=line.text||current.stopped)return@resolved
-                    val titles=(line.titles+cards).distinctBy{it.key}.take(24)
+                    val titles=(line.titles+batch).distinctBy{it.key}.take(24)
                     update{it.copy(lines=it.lines.mapIndexed { index,item ->
                         if(index==lineIndex)item.copy(titles=titles) else item
                     },cards=it.cards.show(titles,limit=24))}
                 }
-                persistHistory()
-                if(!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
             }) { name ->
                 listOfNotNull(catalogue.findMention(name)?.let { card ->
                     if(card.posterPath!=null)card else try { catalogue.hydrate(card) }
@@ -2500,6 +2561,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     catch(cancelled:CancellationException) { throw cancelled }
                     catch(_:Exception) { card }
                 })
+            }
+            if(closed||turn!=userTurn.get()||conversation!=chatId||state.value.textMode!=textMode)return@launch
+            if((knownCards+resolved).isNotEmpty()) {
+                persistHistory()
+                if(state.value.cards.visible.map{it.key}!=visibleBefore&&!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
             }
         }
     }
@@ -2534,6 +2600,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
     private fun settleChatCollectionFallback(turn:Long,summary:String) {
         if(turn!=userTurn.get()||closed||!state.value.textMode||pendingTitles.isEmpty())return
+        chatFallbackSettledTurn=turn
         chatFallbackJob?.cancel();chatFallbackJob=null
         val fallbackText=summary.ifBlank {
             pendingTitles.joinToString(if(pendingTitles.size>4)"\n" else " · ") { card ->
@@ -3075,7 +3142,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         pauseSession()
         clearSceneObservations()
         history.clear();userTurn.incrementAndGet();chatId=java.util.UUID.randomUUID().toString();
-        persistedLines=emptyList();fastChatReplyTurn=-1L
+        persistedLines=emptyList();fastChatReplyTurn=-1L;chatFallbackSettledTurn=-1L
         synchronized(knownFilmTopics){knownFilmTopics.clear()}
         sequence++;interruptOutput();val session=ephemeral?.optString("session")
         resumeHandle=null;ephemeral=null;backendSession=null;inputText="";lastQuestion="";inputTurnActive=false;responseLanguage="en";outputText="";assistantLine=-1;finalReferences=emptyList()

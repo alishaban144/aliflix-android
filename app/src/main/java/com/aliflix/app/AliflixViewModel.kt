@@ -33,11 +33,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -155,43 +158,54 @@ data class PersonUiState(
 
 class AliflixViewModel(application: Application) : AndroidViewModel(application) {
     private val recommendationDispatchers = RecommendationDispatchers.Default
-    private val omdbCacheStore = com.aliflix.app.data.omdb.OmdbCacheStore(
-        context = application,
-        ioDispatcher = recommendationDispatchers.io,
-    )
-    private val omdbClient = com.aliflix.app.data.omdb.OmdbMetadataClient(
-        baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL,
-        cacheStore = omdbCacheStore,
-        ioDispatcher = recommendationDispatchers.io,
-    )
-    private val client = CatalogClient(
-        cacheStore = AndroidCatalogCacheStore(
+    private val omdbCacheStore by lazy {
+        com.aliflix.app.data.omdb.OmdbCacheStore(
+            context = application,
+            ioDispatcher = recommendationDispatchers.io,
+        )
+    }
+    private val omdbClient by lazy {
+        com.aliflix.app.data.omdb.OmdbMetadataClient(
+            baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL,
+            cacheStore = omdbCacheStore,
+            ioDispatcher = recommendationDispatchers.io,
+        )
+    }
+    private val client by lazy {
+        CatalogClient(
+            cacheStore = AndroidCatalogCacheStore(
+                context = application,
+                ioDispatcher = recommendationDispatchers.io,
+                computationDispatcher = recommendationDispatchers.computation,
+            ),
+            omdbClientOverride = omdbClient,
+            ioDispatcher = recommendationDispatchers.io,
+            computationDispatcher = recommendationDispatchers.computation,
+        )
+    }
+    private val app = application as AliflixApplication
+    private val library get() = app.libraryStore
+    private val playbackProviderRepository get() = app.playbackProviderRepository
+    val playbackProgressStore get() = app.playbackProgressStore
+    private val recommendationStore get() = app.recommendationStore
+    private val accountServices get() = app.accountServices
+    private val aiClient by lazy {
+        com.aliflix.app.recommendation.RecommendationAiClient(
+            baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL,
+            ioDispatcher = recommendationDispatchers.io,
+            research = com.aliflix.app.recommendation.AskResearchClient(application),
+            researchLibrary = { com.aliflix.app.recommendation.AskTaste(application).library(library) },
+            metadataCacheDirProvider = { java.io.File(application.cacheDir, "mobile-taste-metadata") },
+        )
+    }
+    fun warmAccountServices() { app.accountServices }
+    private val homeSnapshotStore: HomeSnapshotStore by lazy {
+        AndroidHomeSnapshotStore(
             context = application,
             ioDispatcher = recommendationDispatchers.io,
             computationDispatcher = recommendationDispatchers.computation,
-        ),
-        omdbClientOverride = omdbClient,
-        ioDispatcher = recommendationDispatchers.io,
-        computationDispatcher = recommendationDispatchers.computation,
-    )
-    private val app = application as AliflixApplication
-    private val library = app.libraryStore
-    private val playbackProviderRepository = app.playbackProviderRepository
-    val playbackProgressStore = app.playbackProgressStore
-    private val recommendationStore = app.recommendationStore
-    private val accountServices = app.accountServices
-    private val aiClient = com.aliflix.app.recommendation.RecommendationAiClient(
-        baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL,
-        ioDispatcher = recommendationDispatchers.io,
-        metadataCacheDir = java.io.File(application.cacheDir, "mobile-taste-metadata"),
-        research = com.aliflix.app.recommendation.AskResearchClient(application),
-        researchLibrary = { com.aliflix.app.recommendation.AskTaste(application).library(library) },
-    )
-    private val homeSnapshotStore: HomeSnapshotStore = AndroidHomeSnapshotStore(
-        context = application,
-        ioDispatcher = recommendationDispatchers.io,
-        computationDispatcher = recommendationDispatchers.computation,
-    )
+        )
+    }
     private var searchJob: Job? = null
     private var detailJob: Job? = null
     private var episodeJob: Job? = null
@@ -200,10 +214,26 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
     private var homeRefreshJob: Job? = null
     private var tvNetworksJob: Job? = null
     private var lastHomeRefreshAt = 0L
-    private var homeSnapshotLoaded = false
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val preloadedHomeSnapshot: PersistedHomeSnapshot? =
+        if (app.initialHomeSnapshot.isCompleted) runCatching { app.initialHomeSnapshot.getCompleted() }.getOrNull() else null
+    private var homeSnapshotLoaded = preloadedHomeSnapshot != null
 
-    private val _home = MutableStateFlow(HomeUiState())
+    private val _home = MutableStateFlow(
+        if (preloadedHomeSnapshot != null) {
+            HomeUiState(
+                loading = false,
+                content = preloadedHomeSnapshot.content,
+                editorialPicks = preloadedHomeSnapshot.editorialPicks,
+            )
+        } else {
+            HomeUiState()
+        },
+    )
     val home: StateFlow<HomeUiState> = _home.asStateFlow()
+    val isHomeReady: StateFlow<Boolean> = _home
+        .map { com.aliflix.app.ui.launch.isLaunchHomeReady(it.loading, it.content != null, it.error != null) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _tvNetworks = MutableStateFlow(TvNetworksUiState())
     val tvNetworks: StateFlow<TvNetworksUiState> = _tvNetworks.asStateFlow()
@@ -220,11 +250,11 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
     private val _person = MutableStateFlow(PersonUiState())
     val person: StateFlow<PersonUiState> = _person.asStateFlow()
 
-    val myList = library.myList
-    val recent = library.recent
-    val likes = library.likes
-    val accountState = accountServices.accountRepository.state
-    val accountSyncState = accountServices.syncRepository.state
+    val myList get() = library.myList
+    val recent get() = library.recent
+    val likes get() = library.likes
+    val accountState get() = accountServices.accountRepository.state
+    val accountSyncState get() = accountServices.syncRepository.state
     private val _pickedForYou = MutableStateFlow<List<Media>>(emptyList())
     val pickedForYou: StateFlow<List<Media>> = _pickedForYou.asStateFlow()
     val personalizationMetadata = com.aliflix.app.recommendation.MobileTasteModel.metadata
@@ -693,12 +723,12 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    val playbackPreferences: StateFlow<PlaybackPreferences> =
-        playbackProviderRepository.preferences
-    val aiRecommendationsEnabled: StateFlow<Boolean> =
-        recommendationStore.enabled
-    val recommendationAiModel: StateFlow<RecommendationAiModel> =
-        recommendationStore.aiModel
+    val playbackPreferences: StateFlow<PlaybackPreferences>
+        get() = playbackProviderRepository.preferences
+    val aiRecommendationsEnabled: StateFlow<Boolean>
+        get() = recommendationStore.enabled
+    val recommendationAiModel: StateFlow<RecommendationAiModel>
+        get() = recommendationStore.aiModel
 
     fun selectGeneralPlaybackProvider(provider: PlaybackProvider) =
         playbackProviderRepository.selectGeneralProvider(provider)
@@ -726,12 +756,20 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch {
-            var previous=accountState.value.uid
-            accountState.collect { account ->
-                if(previous!=account.uid){previous=account.uid;resetAskAliflix()}
+            com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()
+            delay(300)
+            val services = withContext(Dispatchers.IO) { app.accountServices }
+            var previous = services.accountRepository.state.value.uid
+            services.accountRepository.state.collect { account ->
+                if (previous != account.uid) {
+                    previous = account.uid
+                    resetAskAliflix()
+                }
             }
         }
         viewModelScope.launch(Dispatchers.Default) {
+            com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()
+            delay(500)
             val accounts=com.aliflix.app.recommendation.AskAccountScope(application)
             var picksOwner: com.aliflix.app.recommendation.AskAccountTicket? = null
             combine(likes, recent, playbackProgressStore.entries, accountState,accounts.changes()) { _, _, _, _, _ ->
@@ -800,16 +838,20 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         refreshHome()
-        val connectivityManager = application.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        val networkRequest = android.net.NetworkRequest.Builder()
-            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            .build()
-        connectivityManager.registerNetworkCallback(networkRequest, object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) {
-                refreshHomeIfStale()
-            }
-        })
+        viewModelScope.launch {
+            com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()
+            delay(500)
+            val connectivityManager = application.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val networkRequest = android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .build()
+            connectivityManager.registerNetworkCallback(networkRequest, object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    refreshHomeIfStale()
+                }
+            })
+        }
         viewModelScope.launch {
             while (true) {
                 delay(HOME_REFRESH_INTERVAL_MS)
@@ -864,16 +906,23 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
         if (!force && System.currentTimeMillis() - lastHomeRefreshAt < HOME_STALE_AFTER_MS) return
         if (homeRefreshJob?.isActive == true) return
         homeRefreshJob = viewModelScope.launch {
+            var hadCachedContent = _home.value.content != null
             if (!homeSnapshotLoaded) {
-                val cached = homeSnapshotStore.loadSnapshot()
+                val cached = runCatching { app.initialHomeSnapshot.await() }.getOrNull()
+                    ?: homeSnapshotStore.loadSnapshot()
                 homeSnapshotLoaded = true
                 if (cached != null) {
+                    hadCachedContent = true
                     _home.value = _home.value.copy(
                         loading = false,
                         content = cached.content,
                         editorialPicks = cached.editorialPicks,
                     )
                 }
+            }
+            if (hadCachedContent && com.aliflix.app.ui.launch.AliflixLaunchGate.isLaunching()) {
+                com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()
+                delay(400)
             }
             val previous = _home.value
             _home.value = previous.copy(
@@ -1089,17 +1138,21 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private val titleSearch = com.aliflix.app.data.TypoTolerantTitleSearch(knownTitles = {
-        _home.value.content?.let { listOf(it.hero) + it.rails.flatMap { rail -> rail.items } }.orEmpty() +
-            myList.value + likes.value + recent.value + personalizationMetadata.value.values
-    }) { query ->
-        aiClient.searchTitles(query).map { it.toMedia() }
+    private val titleSearch by lazy {
+        com.aliflix.app.data.TypoTolerantTitleSearch(knownTitles = {
+            _home.value.content?.let { listOf(it.hero) + it.rails.flatMap { rail -> rail.items } }.orEmpty() +
+                myList.value + likes.value + recent.value + personalizationMetadata.value.values
+        }) { query ->
+            aiClient.searchTitles(query).map { it.toMedia() }
+        }
     }
-    internal val discoverCatalogue = com.aliflix.app.ui.discover.DiscoverCatalogueStore(
-        aiClient,
-        titleSearch,
-        homeContent = { _home.value.content ?: client.bundledHome() },
-    )
+    internal val discoverCatalogue by lazy {
+        com.aliflix.app.ui.discover.DiscoverCatalogueStore(
+            aiClient,
+            titleSearch,
+            homeContent = { _home.value.content ?: client.bundledHome() },
+        )
+    }
 
     suspend fun searchTitles(query: String): List<Media> =
         titleSearch.search(query).items
@@ -1170,7 +1223,7 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val mobileEpisodes by lazy { com.aliflix.app.data.MobileEpisodeRepository(getApplication(), aiClient) }
-    private val offlineDetails = com.aliflix.app.data.OfflineDetailStore(getApplication())
+    private val offlineDetails by lazy { com.aliflix.app.data.OfflineDetailStore(getApplication()) }
     private val mobileDetailCache = object : LinkedHashMap<String, Media>(32, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Media>?) = size > 60
     }

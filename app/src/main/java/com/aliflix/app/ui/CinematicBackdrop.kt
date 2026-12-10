@@ -1,5 +1,7 @@
 package com.aliflix.app.ui
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -8,10 +10,9 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.BlendMode
@@ -20,10 +21,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Size
+import coil.transform.Transformation
 import com.aliflix.app.ui.theme.AliflixBackgroundBase
+import kotlin.math.roundToInt
 
 /**
  * The slice of the backdrop plane that the poster occupies, measured from the top of that plane.
@@ -167,24 +173,143 @@ internal fun Modifier.cinematicArtworkFade(): Modifier = graphicsLayer {
 }
 
 /**
- * The defocused copy behind the sharp crop. `Modifier.blur` is a no-op before API 31, so those
- * devices keep the oversized, low-opacity copy, which still softens the plane without the blur.
+ * Builds the pre-blurred, tiny [ImageRequest] shared between cold-start prewarm and
+ * [AmbientArtworkLayer] so no live GPU blur passes run per frame during exit or scroll.
+ */
+internal fun ambientArtworkImageRequest(context: Context, artwork: String): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(artwork)
+        .size(96, 96)
+        .transformations(AmbientBlurTransformation)
+        .crossfade(false)
+        .build()
+
+private object AmbientBlurTransformation : Transformation {
+    override val cacheKey: String = "aliflix:ambient_blur_v1"
+
+    override suspend fun transform(input: Bitmap, size: Size): Bitmap {
+        var tempCopy: Bitmap? = null
+        val src = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && input.config == Bitmap.Config.HARDWARE) {
+            input.copy(Bitmap.Config.ARGB_8888, false)?.also { tempCopy = it } ?: return input
+        } else {
+            input
+        }
+        return try {
+            val maxDim = maxOf(src.width, src.height).coerceAtLeast(1)
+            val scale = minOf(1f, 96f / maxDim)
+            val w = (src.width * scale).roundToInt().coerceAtLeast(1)
+            val h = (src.height * scale).roundToInt().coerceAtLeast(1)
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(out).drawBitmap(
+                src,
+                null,
+                android.graphics.Rect(0, 0, w, h),
+                android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG),
+            )
+            val pixels = IntArray(w * h)
+            out.getPixels(pixels, 0, w, 0, 0, w, h)
+            val radius = (minOf(w, h) * 0.08f).roundToInt().coerceIn(3, 6)
+            blurArgbPixels(pixels, w, h, radius, passes = 3)
+            out.setPixels(pixels, 0, w, 0, 0, w, h)
+            out
+        } finally {
+            tempCopy?.recycle()
+        }
+    }
+}
+
+/**
+ * Separable sliding-window box blur with clamp-to-edge sampling and unbiased channel rounding.
+ */
+internal fun blurArgbPixels(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    radius: Int,
+    passes: Int = 3,
+) {
+    if (width <= 0 || height <= 0 || pixels.size < width * height || radius <= 0 || passes <= 0) return
+    if (width == 1 && height == 1) return
+    val div = radius * 2 + 1
+    val halfDiv = radius
+    val tmp = IntArray(width * height)
+    repeat(passes) {
+        for (y in 0 until height) {
+            val rowOffset = y * width
+            var aSum = 0
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (i in -radius..radius) {
+                val c = pixels[rowOffset + i.coerceIn(0, width - 1)]
+                aSum += (c ushr 24) and 0xFF
+                rSum += (c ushr 16) and 0xFF
+                gSum += (c ushr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (x in 0 until width) {
+                tmp[rowOffset + x] = (((aSum + halfDiv) / div) shl 24) or
+                    (((rSum + halfDiv) / div) shl 16) or
+                    (((gSum + halfDiv) / div) shl 8) or
+                    ((bSum + halfDiv) / div)
+                if (x + 1 < width) {
+                    val add = pixels[rowOffset + (x + radius + 1).coerceIn(0, width - 1)]
+                    val sub = pixels[rowOffset + (x - radius).coerceIn(0, width - 1)]
+                    aSum += ((add ushr 24) and 0xFF) - ((sub ushr 24) and 0xFF)
+                    rSum += ((add ushr 16) and 0xFF) - ((sub ushr 16) and 0xFF)
+                    gSum += ((add ushr 8) and 0xFF) - ((sub ushr 8) and 0xFF)
+                    bSum += (add and 0xFF) - (sub and 0xFF)
+                }
+            }
+        }
+        for (x in 0 until width) {
+            var aSum = 0
+            var rSum = 0
+            var gSum = 0
+            var bSum = 0
+            for (i in -radius..radius) {
+                val c = tmp[i.coerceIn(0, height - 1) * width + x]
+                aSum += (c ushr 24) and 0xFF
+                rSum += (c ushr 16) and 0xFF
+                gSum += (c ushr 8) and 0xFF
+                bSum += c and 0xFF
+            }
+            for (y in 0 until height) {
+                pixels[y * width + x] = (((aSum + halfDiv) / div) shl 24) or
+                    (((rSum + halfDiv) / div) shl 16) or
+                    (((gSum + halfDiv) / div) shl 8) or
+                    ((bSum + halfDiv) / div)
+                if (y + 1 < height) {
+                    val add = tmp[(y + radius + 1).coerceIn(0, height - 1) * width + x]
+                    val sub = tmp[(y - radius).coerceIn(0, height - 1) * width + x]
+                    aSum += ((add ushr 24) and 0xFF) - ((sub ushr 24) and 0xFF)
+                    rSum += ((add ushr 16) and 0xFF) - ((sub ushr 16) and 0xFF)
+                    gSum += ((add ushr 8) and 0xFF) - ((sub ushr 8) and 0xFF)
+                    bSum += (add and 0xFF) - (sub and 0xFF)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The defocused copy behind the sharp crop, pre-blurred off the Main thread once and cached in
+ * memory so hero rendering and launch exit avoid running a live GPU blur pass per frame.
  */
 @Composable
 private fun AmbientArtworkLayer(artwork: String, modifier: Modifier = Modifier) {
-    val scaled = modifier.graphicsLayer {
-        scaleX = 1.34f
-        scaleY = 1.34f
-        alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.32f else 0.10f
+    val context = LocalContext.current
+    val blurredModel = remember(artwork, context) {
+        ambientArtworkImageRequest(context, artwork)
     }
     AsyncImage(
-        artwork,
+        blurredModel,
         null,
         contentScale = ContentScale.Crop,
-        modifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            scaled.blur(56.dp, BlurredEdgeTreatment.Unbounded)
-        } else {
-            scaled
+        modifier = modifier.graphicsLayer {
+            scaleX = 1.34f
+            scaleY = 1.34f
+            alpha = 0.32f
         },
     )
 }

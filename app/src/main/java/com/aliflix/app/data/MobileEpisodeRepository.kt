@@ -11,14 +11,19 @@ import java.io.File
 
 /** TMDB API metadata, cached independently of ratings and title details. */
 class MobileEpisodeRepository(context: Context, private val api: RecommendationAiClient) {
-    private val directory = File(context.filesDir, "mobile-episodes-v1")
+    private val appContext = context.applicationContext
+    private val directory by lazy { File(appContext.filesDir, "mobile-episodes-v1") }
 
     private suspend fun document(id: Int, season: Int?, onCached: suspend (JSONObject) -> Unit): JSONObject {
-        val file = File(directory, "$id-${season ?: "index"}.json")
-        val cached = withContext(Dispatchers.IO) { runCatching { JSONObject(file.readText()) }.getOrNull() }
+        val (file, cached, fresh) = withContext(Dispatchers.IO) {
+            val target = File(directory, "$id-${season ?: "index"}.json")
+            val parsed = runCatching { JSONObject(target.readText()) }.getOrNull()
+            val isFresh = parsed != null && System.currentTimeMillis() - target.lastModified() < 6 * 60 * 60 * 1000
+            Triple(target, parsed, isFresh)
+        }
         if (cached != null) {
             onCached(cached)
-            if (System.currentTimeMillis() - file.lastModified() < 6 * 60 * 60 * 1000) return cached
+            if (fresh) return cached
         }
         return try {
             api.getSeasonDocument(id, season).also { json ->

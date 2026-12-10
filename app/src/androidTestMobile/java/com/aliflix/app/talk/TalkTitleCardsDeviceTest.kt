@@ -106,7 +106,8 @@ class TalkTitleCardsDeviceTest {
             compose.runOnIdle { session.debugPreviewConversation(turn2, textMode = true) }
             compose.waitForIdle()
             compose.onNodeWithText("tell me something about each one of the posters appearing the screen").assertIsDisplayed()
-            compose.onNodeWithText("Surreal Movie 1", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("1. Surreal Movie 1 — concrete visual hook number 1.", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("12. Surreal Movie 12 — concrete visual hook number 12.", substring = true).assertIsDisplayed()
 
             val turn3 = turn2 + listOf(
                 TalkLine("user", "Empfiehl mir 6 düstere Mystery-Serien wie Dark"),
@@ -115,7 +116,7 @@ class TalkTitleCardsDeviceTest {
             compose.runOnIdle { session.debugPreviewConversation(turn3, textMode = true) }
             compose.waitForIdle()
             compose.onNodeWithText("Empfiehl mir 6 düstere Mystery-Serien wie Dark").assertIsDisplayed()
-            compose.onNodeWithText("Mystery Series 1", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("Mystery Series 1 und Mystery Series 2 fesseln sofort.", substring = true).assertIsDisplayed()
         } finally { session.close(); scope.cancel() }
     }
 

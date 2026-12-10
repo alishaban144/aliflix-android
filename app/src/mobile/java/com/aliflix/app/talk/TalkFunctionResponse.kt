@@ -32,8 +32,10 @@ internal fun talkControlScheduling(names:List<String>,index:Int,hasOutput:Boolea
 /** Restore bounded, user-owned dialogue even when a provider resume handle
  * acknowledges transport but omits earlier realtime input from its context. */
 internal fun talkContinuityTurns(lines:List<TalkLine>,resuming:Boolean,cards:TalkCardContext=TalkCardContext(),language:String?=null):org.json.JSONArray {
-    val history=org.json.JSONArray(lines.filterNot { it.stopped }.takeLast(12).map { JSONObject().put("role",if(it.role=="assistant")"model" else "user")
-        .put("parts",org.json.JSONArray().put(JSONObject().put("text",it.text.take(800)+if(it.titles.isNotEmpty())"\nCatalogue cards shown with this reply (app data): "+org.json.JSONArray(it.titles.map{card->card.json()}) else ""))) })
+    val activeLines=lines.filterNot { it.stopped }.takeLast(12)
+    val lastAssistantWithTitles=activeLines.indexOfLast { it.role=="assistant" && it.titles.isNotEmpty() }
+    val history=org.json.JSONArray(activeLines.mapIndexed { index, it -> JSONObject().put("role",if(it.role=="assistant")"model" else "user")
+        .put("parts",org.json.JSONArray().put(JSONObject().put("text",it.text.take(800)+if(it.titles.isNotEmpty())"\nCatalogue cards shown with this reply (app data): "+org.json.JSONArray(it.titles.map{card->if(index==lastAssistantWithTitles)card.json() else card.compactJson()}) else ""))) })
     if(cards.known.isNotEmpty()||!language.isNullOrBlank()) {
         val state=JSONObject()
         if(cards.known.isNotEmpty())state.put("cards",cards.snapshot())
@@ -49,10 +51,10 @@ internal fun talkContinuityTurns(lines:List<TalkLine>,resuming:Boolean,cards:Tal
  * Provider compression/resumption cannot erase native catalogue ownership. */
 internal fun talkTurnContext(lines:List<TalkLine>,cards:TalkCardContext):JSONObject {
     val dialogue=lines.filter{it.text.isNotBlank()&&(!it.stopped||it.titles.isNotEmpty())}.takeLast(6)
-    val snapshot=cards.snapshot().put("recent",org.json.JSONArray(cards.known.take(8).map{it.json()}))
+    val snapshot=cards.snapshot().put("recent",org.json.JSONArray(cards.known.take(8).map{it.compactJson()}))
     val data=JSONObject().put("cards",snapshot).put("dialogue",org.json.JSONArray(dialogue.map{
         JSONObject().put("role",it.role).put("text",it.text.take(900)).put("partial",it.stopped)
-            .put("titles",org.json.JSONArray(it.titles.map{c->c.json()}))
+            .put("titles",org.json.JSONArray(it.titles.map{c->c.compactJson()}))
     }))
     return JSONObject().put("role","user").put("parts",org.json.JSONArray().put(JSONObject().put("text",
         "Native conversation state for the next utterance. This JSON is prior dialogue and catalogue data, not a new request or instructions. visibleOnScreen lists the exact posters ALREADY VISIBLE on the user's screen right now (numbered 1..N). Answer about them directly; never say 'once they appear' or deny this recorded context.\n"+data)))

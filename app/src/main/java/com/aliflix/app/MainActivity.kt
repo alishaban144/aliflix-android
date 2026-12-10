@@ -15,20 +15,26 @@ open class MainActivity : ComponentActivity() {
     protected open val conversationTitle: com.aliflix.app.model.Media? get() = null
     protected open val conversationAction: org.json.JSONObject? get() = null
     private val viewModel: AliflixViewModel by viewModels()
-    private lateinit var playerController: WebPlayerController
+    private val playerControllerLazy = lazy { WebPlayerController(this, viewModel.playbackProgressStore) }
+    private val playerController: WebPlayerController get() = playerControllerLazy.value
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null && conversationTitle == null && conversationAction == null) {
+            setComposeContentCaptureEnabled(false)
+            com.aliflix.app.ui.launch.AliflixLaunchGate.beginLaunch()
+        } else {
+            com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-        playerController = WebPlayerController(this, viewModel.playbackProgressStore)
 
         setContent {
             AliflixMobileTheme {
                 AliflixApp(
                     viewModel = viewModel,
-                    playerController = playerController,
+                    playerControllerProvider = { playerController },
                     initialMedia = conversationTitle,
                     assistantAction = conversationAction,
                     onInitialDetailClosed = { finish() },
@@ -45,13 +51,22 @@ open class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        playerController.destroy()
+        if (isFinishing) {
+            setComposeContentCaptureEnabled(true)
+            com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
+        }
+        if (playerControllerLazy.isInitialized()) playerController.destroy()
         super.onDestroy()
     }
 
     override fun onStop() {
-        playerController.onAppBackground()
+        if (playerControllerLazy.isInitialized()) playerController.onAppBackground()
         super.onStop()
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    private fun setComposeContentCaptureEnabled(enabled: Boolean) {
+        androidx.compose.ui.contentcapture.ContentCaptureManager.isEnabled = enabled
     }
 
 }

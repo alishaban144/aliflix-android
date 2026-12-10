@@ -23,12 +23,17 @@ import kotlin.coroutines.resumeWithException
 
 /** Mobile research uses the existing authenticated guest/account identity.
  * No provider credentials or movie prose are shipped to the device. */
-class AskResearchClient internal constructor(private val context:Context,private val http:OkHttpClient,
+class AskResearchClient internal constructor(private val context:Context,private val httpProvider:()->OkHttpClient,
     private val base:String,private val accountState:()->AskAccountTicket,preferencesName:String,
     private val currentUser:()->com.google.firebase.auth.FirebaseUser?={FirebaseAuth.getInstance().currentUser}) {
-    constructor(context:Context):this(context,OkHttpClient.Builder().connectTimeout(8,TimeUnit.SECONDS).readTimeout(40,TimeUnit.SECONDS).callTimeout(45,TimeUnit.SECONDS).build(),
+    internal constructor(context:Context,http:OkHttpClient,
+        base:String,accountState:()->AskAccountTicket,preferencesName:String,
+        currentUser:()->com.google.firebase.auth.FirebaseUser?={FirebaseAuth.getInstance().currentUser}):this(
+        context,{http},base,accountState,preferencesName,currentUser)
+    constructor(context:Context):this(context,{OkHttpClient.Builder().connectTimeout(8,TimeUnit.SECONDS).readTimeout(40,TimeUnit.SECONDS).callTimeout(45,TimeUnit.SECONDS).build()},
         BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/'),AskAccountScope(context)::current,"aliflix-ask-identity")
-    private val prefs=context.applicationContext.getSharedPreferences(preferencesName,Context.MODE_PRIVATE)
+    private val http by lazy(httpProvider)
+    private val prefs by lazy { context.applicationContext.getSharedPreferences(preferencesName,Context.MODE_PRIVATE) }
     private fun currentAccount()=accountState()
     fun accountTicket():AskAccountTicket=currentAccount().also{
         if(!it.aligned)throw RecommendationAiClientException("ACCOUNT_SYNC_PENDING",true,"Account is still switching. Try again.")
