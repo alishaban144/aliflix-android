@@ -87,9 +87,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -399,6 +399,7 @@ fun AliflixApp(
         }
     }
     LaunchedEffect(homeMountStage, launchExiting, launchCompleted) {
+        if (launchExiting && !launchCompleted) return@LaunchedEffect
         when (homeMountStage) {
             1 -> {
                 withFrameNanos {}
@@ -408,12 +409,12 @@ fun AliflixApp(
                 withFrameNanos {}
                 homeMountStage = 3
             }
-            3 -> if (!launchExiting || launchCompleted) {
+            3 -> {
                 withFrameNanos {}
                 withFrameNanos {}
                 homeMountStage = 4
             }
-            4 -> if (!launchExiting || launchCompleted) {
+            4 -> {
                 withFrameNanos {}
                 withFrameNanos {}
                 homeMountStage = 5
@@ -424,6 +425,7 @@ fun AliflixApp(
         isHomeReady = isHomeReady,
         onStageSettled = { if (homeMountStage == 0) homeMountStage = 1 },
         onExitStarted = { launchExiting = true },
+        homeMountSettled = homeMountStage >= 4,
         onLaunchComplete = {
             launchExiting = false
             launchCompleted = true
@@ -1492,38 +1494,40 @@ private fun AliflixAppContent(
         }
         }
 
-        AnimatedVisibility(
-            visible = playerSelection != null && playerVisible,
-            enter = fadeIn(tween(500, easing = FastOutSlowInEasing)) +
-                slideInVertically(tween(500, easing = FastOutSlowInEasing)) { it / 10 } +
-                scaleIn(tween(500, easing = FastOutSlowInEasing), initialScale = 0.985f),
-            exit = fadeOut(tween(420, easing = FastOutSlowInEasing)) +
-                slideOutVertically(tween(500, easing = FastOutSlowInEasing)) { it / 10 } +
-                scaleOut(tween(420, easing = FastOutSlowInEasing), targetScale = 0.985f),
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(20f),
-        ) {
-            playerSelection?.let { selection ->
-                AliflixTheme {
-                    WebPlayerScreen(
-                        selection = selection,
-                        visible = playerVisible,
-                        controller = playerControllerLazy.value,
-                        onClose = { playerVisible = false },
-                        onSelectEpisode = { episode ->
-                            playSelection(
-                                selection.copy(
-                                    seasonNumber = episode.seasonNumber,
-                                    episodeNumber = episode.number,
-                                    episodeTitle = episode.title,
-                                ),
-                                requestedProvider = selection.source.identity,
-                            )
-                        },
-                        preferredSubtitleLanguage = playbackPreferences.preferredSubtitleLanguage,
-                        autoDisplayPreferredSubtitles = playbackPreferences.autoDisplaySubtitles,
-                    )
+        if (playerSelection != null) {
+            AnimatedVisibility(
+                visible = playerVisible,
+                enter = fadeIn(tween(500, easing = FastOutSlowInEasing)) +
+                    slideInVertically(tween(500, easing = FastOutSlowInEasing)) { it / 10 } +
+                    scaleIn(tween(500, easing = FastOutSlowInEasing), initialScale = 0.985f),
+                exit = fadeOut(tween(420, easing = FastOutSlowInEasing)) +
+                    slideOutVertically(tween(500, easing = FastOutSlowInEasing)) { it / 10 } +
+                    scaleOut(tween(420, easing = FastOutSlowInEasing), targetScale = 0.985f),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(20f),
+            ) {
+                playerSelection?.let { selection ->
+                    AliflixTheme {
+                        WebPlayerScreen(
+                            selection = selection,
+                            visible = playerVisible,
+                            controller = playerControllerLazy.value,
+                            onClose = { playerVisible = false },
+                            onSelectEpisode = { episode ->
+                                playSelection(
+                                    selection.copy(
+                                        seasonNumber = episode.seasonNumber,
+                                        episodeNumber = episode.number,
+                                        episodeTitle = episode.title,
+                                    ),
+                                    requestedProvider = selection.source.identity,
+                                )
+                            },
+                            preferredSubtitleLanguage = playbackPreferences.preferredSubtitleLanguage,
+                            autoDisplayPreferredSubtitles = playbackPreferences.autoDisplaySubtitles,
+                        )
+                    }
                 }
             }
         }
@@ -1603,7 +1607,10 @@ private fun AliflixBottomBar(
                     modifier = Modifier
                         .weight(1f)
                         .height(58.dp)
-                        .scale(navigationScale)
+                        .graphicsLayer {
+                            scaleX = navigationScale
+                            scaleY = navigationScale
+                        }
                         .clip(AliflixCorners.Card)
                         .aliflixSelection(isSelected)
                         .selectable(

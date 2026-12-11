@@ -28,6 +28,10 @@ open class AliflixApplication : Application(), ImageLoaderFactory {
                     ?: snapshot.content.hero.backdropUrl
                     ?: snapshot.content.hero.posterUrl
                 if (!artworkUrl.isNullOrBlank()) {
+                    runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                    if (com.aliflix.app.ui.launch.AliflixLaunchGate.isLaunching()) {
+                        kotlinx.coroutines.delay(500)
+                    }
                     val loader = coil.Coil.imageLoader(this@AliflixApplication)
                     loader.enqueue(
                         com.aliflix.app.ui.ambientArtworkImageRequest(this@AliflixApplication, artworkUrl),
@@ -97,25 +101,36 @@ open class AliflixApplication : Application(), ImageLoaderFactory {
             System.setProperty("java.net.preferIPv4Stack", "true")
             System.setProperty("java.net.preferIPv6Addresses", "false")
         }
-        // Pre-warm startup stores, image loader, logo geometry, and UI class verification off the Main thread.
+        // Pre-warm logo geometry and home snapshot immediately; defer secondary classloads/stores past 0.85s
+        // so active launch frames are never CPU-starved on constrained 2-core devices.
+        startupIoScope.launch { runCatching { com.aliflix.app.ui.common.AliflixLogoGeometry.load(resources) } }
+        startupIoScope.launch { runCatching { initialHomeSnapshot.start() } }
         startupIoScope.launch {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            if (com.aliflix.app.ui.launch.AliflixLaunchGate.isLaunching()) {
+                kotlinx.coroutines.delay(850)
+            }
             for (name in listOf(
                 "com.aliflix.app.ui.AliflixAppKt",
                 "com.aliflix.app.ui.HomeScreenKt",
                 "com.aliflix.app.ui.CinematicBackdropKt",
                 "com.aliflix.app.ui.MobilePinnedFiltersKt",
+                "androidx.compose.material3.ScaffoldKt",
+                "androidx.compose.foundation.lazy.LazyListState",
+                "androidx.compose.foundation.lazy.grid.LazyGridState",
+                "androidx.compose.foundation.lazy.layout.LazyLayoutItemAnimator",
+                "androidx.compose.animation.AnimatedContentKt",
+                "androidx.compose.animation.EnterExitTransitionKt",
+                "androidx.compose.foundation.pager.PagerKt",
             )) {
                 runCatching { Class.forName(name, false, classLoader) }
             }
+            runCatching { coil.Coil.imageLoader(this@AliflixApplication) }
+            runCatching { playbackProviderRepository }
+            runCatching { recommendationStore }
+            runCatching { libraryStore }
+            runCatching { playbackProgressStore }
         }
-        startupIoScope.launch { runCatching { coil.Coil.imageLoader(this@AliflixApplication) } }
-        startupIoScope.launch { runCatching { com.aliflix.app.ui.common.AliflixLogoGeometry.load(resources) } }
-        startupIoScope.launch { runCatching { initialHomeSnapshot.start() } }
-        startupIoScope.launch { runCatching { playbackProviderRepository } }
-        startupIoScope.launch { runCatching { recommendationStore } }
-        startupIoScope.launch { runCatching { libraryStore } }
-        startupIoScope.launch { runCatching { playbackProgressStore } }
         if (!BuildConfig.DEBUG) return
 
         StrictMode.setThreadPolicy(

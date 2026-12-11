@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -31,17 +34,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -49,6 +48,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -197,6 +197,7 @@ fun AliflixLaunchOverlay(
     skip: Boolean = false,
     onStageSettled: () -> Unit = {},
     onExitStarted: () -> Unit = {},
+    homeMountSettled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     if (skip) {
@@ -288,7 +289,7 @@ fun AliflixLaunchOverlay(
                         // 0.004f (~1/255) is the smallest non-zero 8-bit alpha so HWUI allocates and
                         // flushes Home's offscreen layer + glyph atlas during the motionless hold (>= 2.15s)
                         // instead of stalling the first frame of the exit fade.
-                        val warmExit = !isReducedMotion && clock.value >= 2.15f
+                        val warmExit = !isReducedMotion && homeMountSettled && clock.value >= 2.15f
                         compositingStrategy = if (warmExit) CompositingStrategy.Offscreen else CompositingStrategy.Auto
                         alpha = if (warmExit) 0.004f else 0f
                         val scale = if (warmExit) 1.018f else 1f
@@ -302,34 +303,45 @@ fun AliflixLaunchOverlay(
 
         // Branded Launch Overlay
         if (!isDismissed) {
+            val stageClock = remember(clock, isReducedMotion) {
+                derivedStateOf {
+                    if (isReducedMotion) 0f else clock.value.coerceAtMost(LAUNCH_STAGE_SETTLED_SECONDS)
+                }
+            }
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val warmExit = !isReducedMotion && clock.value >= 2.15f
-                        compositingStrategy = if (warmExit || exitStartSeconds >= 0f) {
-                            CompositingStrategy.Offscreen
-                        } else {
-                            CompositingStrategy.Auto
-                        }
-                        if (exitStartSeconds >= 0f) {
-                            val exit = easeInOut(calculateLaunchExitProgress(clock.value, exitStartSeconds))
-                            alpha = (1f - exit).pow(2)
-                            val scale = if (isReducedMotion) 1f else 1f + .025f * exit
-                            scaleX = scale
-                            scaleY = scale
-                        } else {
-                            alpha = 1f
-                            scaleX = 1f
-                            scaleY = 1f
-                        }
-                    },
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                AliflixLaunchStage(
-                    clock = clock,
-                    isReducedMotion = isReducedMotion,
-                )
+                Box(
+                    modifier = Modifier
+                        .wrapContentSize()
+                        .graphicsLayer {
+                            val warmExit = !isReducedMotion && homeMountSettled && clock.value >= 2.15f
+                            compositingStrategy = if (warmExit || exitStartSeconds >= 0f) {
+                                CompositingStrategy.Offscreen
+                            } else {
+                                CompositingStrategy.Auto
+                            }
+                            if (exitStartSeconds >= 0f) {
+                                val exit = easeInOut(calculateLaunchExitProgress(clock.value, exitStartSeconds))
+                                alpha = (1f - exit).pow(2)
+                                val scale = if (isReducedMotion) 1f else 1f + .025f * exit
+                                scaleX = scale
+                                scaleY = scale
+                            } else {
+                                alpha = 1f
+                                scaleX = 1f
+                                scaleY = 1f
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AliflixLaunchStage(
+                        clock = stageClock,
+                        isReducedMotion = isReducedMotion,
+                    )
+                }
             }
         }
     }
@@ -455,6 +467,7 @@ private fun PosterRevealLogo(clock: State<Float>, reducedMotion: Boolean, modifi
                 ) {
                     geometry.draw(this, bmpPx.toFloat(), 0f, 0f)
                 }
+                cachedLogo.prepareToDraw()
                 val dstOffset = IntOffset(leftPx, topPx)
                 val dstSize = IntSize(unitPx, unitPx)
                 onDrawBehind {
@@ -561,7 +574,11 @@ private fun AliflixLaunchWordmark(
             }
         }
 
-        val layerPaint = remember { Paint() }
+        val shaderPaint = remember {
+            android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG,
+            )
+        }
         Canvas(
             Modifier
                 .width(maxWidth)
@@ -605,35 +622,38 @@ private fun AliflixLaunchWordmark(
                     )
                 }
             } else {
-                val layerBounds = Rect(-padPx.toFloat(), -padPx.toFloat(), size.width + padPx.toFloat(), size.height + padPx.toFloat())
-                drawContext.canvas.saveLayer(layerBounds, layerPaint)
-                try {
-                    drawImage(
-                        image = bitmap,
-                        dstOffset = IntOffset(-padPx, -padPx),
-                        dstSize = IntSize(bmpW, bmpH),
-                        filterQuality = FilterQuality.Medium,
-                    )
-                    val feather = step * 1.15f * pixelDensity
-                    val y0 = size.height * reveal
-                    val fadeTop = (y0 - feather).coerceAtLeast(-padPx.toFloat())
-                    val fadeBottom = (y0 + feather).coerceAtLeast(fadeTop + 1f)
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White,
-                            0.5f to Color.White.copy(alpha = 0.5f),
-                            1f to Color.Transparent,
-                            startY = fadeTop,
-                            endY = fadeBottom,
-                            tileMode = TileMode.Clamp,
-                        ),
-                        topLeft = Offset(-padPx.toFloat(), -padPx.toFloat()),
-                        size = Size(size.width + padPx * 2f, size.height + padPx * 2f),
-                        blendMode = BlendMode.DstIn,
-                    )
-                } finally {
-                    drawContext.canvas.restore()
-                }
+                val feather = step * 1.15f * pixelDensity
+                val y0 = size.height * reveal
+                val fadeTop = (y0 - feather).coerceAtLeast(-padPx.toFloat())
+                val fadeBottom = (y0 + feather).coerceAtLeast(fadeTop + 1f)
+                val bmpShader = wordmarkFrames.stepShader(
+                    step = step,
+                    left = -padPx.toFloat(),
+                    top = -padPx.toFloat(),
+                    dstW = bmpW.toFloat(),
+                    dstH = bmpH.toFloat(),
+                )
+                val maskShader = android.graphics.LinearGradient(
+                    0f,
+                    fadeTop,
+                    0f,
+                    fadeBottom,
+                    intArrayOf(0xFFFFFFFF.toInt(), 0x80FFFFFF.toInt(), 0x00FFFFFF),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP,
+                )
+                shaderPaint.shader = android.graphics.ComposeShader(
+                    bmpShader,
+                    maskShader,
+                    android.graphics.PorterDuff.Mode.DST_IN,
+                )
+                drawContext.canvas.nativeCanvas.drawRect(
+                    -padPx.toFloat(),
+                    -padPx.toFloat(),
+                    size.width + padPx.toFloat(),
+                    fadeBottom.coerceAtMost(size.height + padPx.toFloat()),
+                    shaderPaint,
+                )
             }
         }
     }
@@ -647,6 +667,11 @@ private class WordmarkBlurFrames(
     private val density: Float,
 ) {
     private val cache = AtomicReferenceArray<ImageBitmap?>(9).apply { set(0, sharp) }
+    private val bitmaps = AtomicReferenceArray<Bitmap?>(9).apply { set(0, sharpBitmap) }
+    private val shaders = AtomicReferenceArray<android.graphics.BitmapShader?>(9)
+    init {
+        sharp.prepareToDraw()
+    }
     private val halfW = max(1, width / 2)
     private val halfH = max(1, height / 2)
     private val halfAlpha: Bitmap by lazy {
@@ -674,9 +699,37 @@ private class WordmarkBlurFrames(
             maskFilter = android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawBitmap(halfAlpha, 0f, 0f, blurPaint)
-        val rendered = out.asImageBitmap()
+        val rendered = out.asImageBitmap().apply { prepareToDraw() }
+        bitmaps.compareAndSet(clamped, null, out)
         cache.compareAndSet(clamped, null, rendered)
         return cache.get(clamped) ?: rendered
+    }
+
+    fun stepShader(
+        step: Int,
+        left: Float,
+        top: Float,
+        dstW: Float,
+        dstH: Float,
+    ): android.graphics.BitmapShader {
+        val clamped = step.coerceIn(0, 8)
+        shaders.get(clamped)?.let { return it }
+        stepBitmap(clamped)
+        val bmp = bitmaps.get(clamped) ?: sharpBitmap
+        val matrix = android.graphics.Matrix().apply {
+            setRectToRect(
+                android.graphics.RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat()),
+                android.graphics.RectF(left, top, left + dstW, top + dstH),
+                android.graphics.Matrix.ScaleToFit.FILL,
+            )
+        }
+        val shader = android.graphics.BitmapShader(
+            bmp,
+            android.graphics.Shader.TileMode.CLAMP,
+            android.graphics.Shader.TileMode.CLAMP,
+        ).apply { setLocalMatrix(matrix) }
+        shaders.compareAndSet(clamped, null, shader)
+        return shaders.get(clamped) ?: shader
     }
 }
 
