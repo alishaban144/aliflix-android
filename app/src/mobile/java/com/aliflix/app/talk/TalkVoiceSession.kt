@@ -1351,7 +1351,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             localActivityMode=live.optString("inputActivity")=="manual"
             check(localActivityMode){"This client requires explicit microphone activity ownership"}
             if(ticket!=epoch || !permitted) return
-            readyWatchdog?.cancel();readyWatchdog=scope.launch { delay(15000);if(ticket==epoch&&state.value.phase in listOf("Connecting","Reconnecting")) disconnected(ticket,false) }
+            readyWatchdog?.cancel();readyWatchdog=scope.launch { delay(7500);if(ticket==epoch&&state.value.phase in listOf("Connecting","Reconnecting")) disconnected(ticket,false,providerUnavailable=true) }
             val requestedHandle=resumeHandle
             if(requestedHandle.isNullOrBlank())providerContext++
             sentAttentionFrame=null;sentAttentionId=null
@@ -1376,7 +1376,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?) { scope.launch {
                     if(BuildConfig.DEBUG)debugConnectionIssue="socket:${response?.code?:0}:${t.javaClass.simpleName}:"+t.message.orEmpty().replace(Regex("(?:AIza|auth_tokens/)[A-Za-z0-9_./-]+"),"[redacted]").take(160)
                     if(ticket==epoch && response?.code in listOf(401,403)){ephemeral=null;resumeHandle=null}
-                    disconnected(ticket,response?.code==429,response?.code in setOf(401,403,408,500,502,503,504))
+                    disconnected(ticket,response?.code==429,response?.code in setOf(401,403,408,500,502,503,504)||t is java.net.SocketTimeoutException||t is java.net.ConnectException)
                 } }
                 override fun onClosing(webSocket:WebSocket,code:Int,reason:String) {
                     // onClosed requires BOTH peers to close. Without this acknowledgement
@@ -2692,7 +2692,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val echo=!ownedFixture&&probability>=.35f&&duplexGate.isEcho(frame,probability)
             val recentlySpeaking=speaking||(lastSpeakingAt>0L&&SystemClock.elapsedRealtime()-lastSpeakingAt<350L)
             inputTurns.accept(frame,probability,echo,outputActive=recentlySpeaking&&!ownedFixture,
-                endSilenceMs=if(conversationContext.optJSONObject("activePlayer")?.has("id")==true)620 else 760)
+                endSilenceMs=if(conversationContext.optJSONObject("activePlayer")?.has("id")==true)620 else 760,
+                outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy else 0.0)
         }
         if(!decision.start&&!decision.end&&decision.frames.isEmpty())return
         scope.launch(Dispatchers.Main.immediate) { applyMicrophoneDecision(decision,probability,ticket,replay=ownedFixture,captureTicket=captureTicket) }
@@ -2881,14 +2882,39 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val platformEcho = devices.echo.also { echo = it }
         val platformNoise = devices.noise.also { noise = it }
         if (platformEcho != null) {
-            fun lostEcho() { scope.launch(Dispatchers.Main) { if (ticket == epoch && permitted && echo === platformEcho) disconnected(ticket, false) } }
-            platformEcho.setEnableStatusListener { _, enabled -> if (!enabled) lostEcho() }
-            platformEcho.setControlStatusListener { _, controlled -> if (!controlled) lostEcho() }
+            fun swapToSoftwareAec() {
+                if (echo === platformEcho) echo = null
+                runCatching { platformEcho.release() }
+                if (echoProcessor == null && ticket == epoch && permitted) {
+                    scope.launch(Dispatchers.IO) {
+                        val fallback = TalkEchoProcessor.create()
+                        if (fallback == null) {
+                            withContext(Dispatchers.Main) {
+                                if (ticket == epoch && permitted) disconnected(ticket, false)
+                            }
+                            return@launch
+                        }
+                        var adopted = false
+                        synchronized(outputLock) {
+                            if (ticket == epoch && permitted && echoProcessor == null) {
+                                echoProcessor = fallback
+                                adopted = true
+                            }
+                        }
+                        if (!adopted) fallback.close()
+                    }
+                }
+            }
+            platformEcho.setEnableStatusListener { _, enabled -> if (!enabled) swapToSoftwareAec() }
+            platformEcho.setControlStatusListener { _, controlled -> if (!controlled) swapToSoftwareAec() }
         }
         if (platformNoise != null) {
-            fun lostNoise() { scope.launch(Dispatchers.Main) { if (ticket == epoch && permitted && noise === platformNoise) disconnected(ticket, false) } }
-            platformNoise.setEnableStatusListener { _, enabled -> if (!enabled) lostNoise() }
-            platformNoise.setControlStatusListener { _, controlled -> if (!controlled) lostNoise() }
+            fun releaseNoise() {
+                if (noise === platformNoise) noise = null
+                runCatching { platformNoise.release() }
+            }
+            platformNoise.setEnableStatusListener { _, enabled -> if (!enabled) releaseNoise() }
+            platformNoise.setControlStatusListener { _, controlled -> if (!controlled) releaseNoise() }
         }
         // play() alone does not lower Android's default full-capacity threshold.
         if(android.os.Build.VERSION.SDK_INT>=31)track.setStartThresholdInFrames(1)
@@ -2911,7 +2937,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     val wrote = synchronized(outputLock) {
                         if (!isActive || ticket != epoch || seq != sequence) -1
                         else if(awaitingInterrupt)0
-                        else runCatching { track.write(bytes, at, minOf(480, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);processor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
+                        else runCatching { track.write(bytes, at, minOf(480, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);echoProcessor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
                     }
                     if (wrote < 0) {if(seq==sequence&&ticket==epoch&&isActive)withContext(Dispatchers.Main){disconnected(ticket,false)};break}
                     if (wrote == 0) { delay(5); continue }
@@ -2967,10 +2993,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 }
                 synchronized(outputLock) {
                     if(ticket!=epoch||!isActive)return@synchronized
-                    if(endOfAudio&&!buffer.writing&&queue.isEmpty)processor?.flushRenderTail()
+                    if(endOfAudio&&!buffer.writing&&queue.isEmpty)echoProcessor?.flushRenderTail()
                     if(android.os.Build.VERSION.SDK_INT<31&&endOfAudio&&!buffer.writing&&queue.isEmpty&&writtenSamples>primingFrom){
                         val missing=(track.bufferSizeInFrames-(writtenSamples-primingFrom)).coerceAtLeast(0).toInt()
-                        if(missing>0){val silence=ByteArray(missing*2);val padded=track.write(silence,0,silence.size,AudioTrack.WRITE_NON_BLOCKING);if(padded>0){processor?.render(silence,0,padded);writtenSamples+=padded/2}}
+                        if(missing>0){val silence=ByteArray(missing*2);val padded=track.write(silence,0,silence.size,AudioTrack.WRITE_NON_BLOCKING);if(padded>0){echoProcessor?.render(silence,0,padded);writtenSamples+=padded/2}}
                     }
                     if(!awaitingInterrupt&&writtenSamples>primingFrom&&track.playState!=AudioTrack.PLAYSTATE_PLAYING&&
                         (endOfAudio||primingBegan>0&&SystemClock.elapsedRealtime()-primingBegan>=120))track.play()
@@ -2988,6 +3014,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         captureJob = scope.launch(Dispatchers.IO) {
             val samples=ShortArray(160)
             val latency=TalkAudioDelay()
+            val highPass=TalkAudioHighPass()
             var readSamples=0L
             var meterAt=0L
             try { while(isActive&&permitted&&ticket==epoch) {
@@ -2997,8 +3024,6 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 if(!isActive||ticket!=epoch||!permitted)break
                 if(count<=0)throw IllegalStateException("Audio input unavailable")
                 if(SystemClock.elapsedRealtime()-startedAt>1200000){withContext(Dispatchers.Main){suspendSession()};break}
-                var sum=0.0;for(i in 0 until count)sum+=samples[i].toDouble()*samples[i]
-                val energy=sqrt(sum/count)/32768.0
                 if(BuildConfig.DEBUG&&acousticProbe){
                     var real=0.0;var imaginary=0.0
                     for(i in 0 until count){val angle=2.0*Math.PI*997.0*i/16000.0;real+=samples[i]*kotlin.math.cos(angle);imaginary+=samples[i]*kotlin.math.sin(angle)}
@@ -3015,7 +3040,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     if(debugNearOnsetAt==0L&&sqrt(ownedPower/count)/32768>.003)debugNearOnsetAt=SystemClock.elapsedRealtime()
                     if(near.at>=near.samples.size){if(debugNearPcm===near)debugNearPcm=null;near.done.complete(Unit)}
                 }
-                val processed=processor?.capture(samples,count,latency.milliseconds(track,record,writtenSamples,readSamples,count),readGeneration)
+                val activeProcessor=echoProcessor
+                if(activeProcessor==null)highPass.process(samples,count)
+                var sum=0.0;for(i in 0 until count)sum+=samples[i].toDouble()*samples[i]
+                val energy=sqrt(sum/count)/32768.0
+                val processed=activeProcessor?.capture(samples,count,latency.milliseconds(track,record,writtenSamples,readSamples,count),readGeneration)
                 if(readGeneration!=captureGeneration)continue
                 if(!speaking&&SystemClock.elapsedRealtime()-meterAt>=50){meterAt=SystemClock.elapsedRealtime();update{it.copy(level=((if(muted)0.0 else energy)*12).toFloat().coerceIn(0f,1f))}}
                 if(muted)continue
@@ -3171,12 +3200,16 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         runCatching { record?.stop() };runCatching { record?.release() }
         val aec=echo;echo=null;runCatching { aec?.release() }
         val ns=noise;noise=null;runCatching { ns?.release() }
-        val processor=echoProcessor;echoProcessor=null;runCatching{processor?.close()}
-        audio?.chunks?.close();audio=null;outputJob?.cancel();outputJob=null
-        synchronized(outputLock) {
-            val track=output;output=null
-            runCatching { track?.pause() };runCatching { track?.flush() };runCatching { track?.release() }
+        val processor = synchronized(outputLock) {
+            val current = echoProcessor
+            echoProcessor = null
+            val track = output
+            output = null
+            runCatching { track?.pause() }; runCatching { track?.flush() }; runCatching { track?.release() }
+            current
         }
+        runCatching { processor?.close() }
+        audio?.chunks?.close(); audio = null; outputJob?.cancel(); outputJob = null
         speaking=false;lastSpeakingAt=0L;localVoice=false
         update { it.copy(microphoneReady=false) }
         if(cancelTools){tools.values.forEach {it.cancel()};tools.clear()}

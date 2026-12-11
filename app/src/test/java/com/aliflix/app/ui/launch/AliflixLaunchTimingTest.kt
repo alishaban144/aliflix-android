@@ -190,5 +190,8 @@ class AliflixLaunchTimingTest {
         assertEquals(1f, calculateWordOpacity(LAUNCH_STAGE_SETTLED_SECONDS, 2, false), 0f)
         assertEquals(0f, calculateWordOffsetY(LAUNCH_STAGE_SETTLED_SECONDS, 2, false), 0f)
         assertTrue(LAUNCH_STAGE_SETTLED_SECONDS < LAUNCH_SEQUENCE_SECONDS - 0.5f)
+        // Four-stage mount spans 5 frames (~55ms at 90Hz, ~83ms at 60Hz) and finishes well before 2.15s layer warmup.
+        assertTrue(2.15f - LAUNCH_STAGE_SETTLED_SECONDS >= 0.40f)
+        assertTrue(LAUNCH_SEQUENCE_SECONDS - 2.15f >= 0.20f)
     }
 }

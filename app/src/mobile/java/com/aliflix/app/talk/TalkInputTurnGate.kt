@@ -14,7 +14,7 @@ internal class TalkInputTurnGate {
     private var noiseFloor=0.0015
     var active=false; private set
     @Synchronized fun accept(pcm:ByteArray,probability:Float,echo:Boolean,outputActive:Boolean=false,
-        endSilenceMs:Int=1056,maxTurnMs:Int=22_000):Decision {
+        endSilenceMs:Int=1056,maxTurnMs:Int=22_000,outputEnergy:Double=0.0):Decision {
         val ms=pcm.size/32
         val sampleCount=(pcm.size/2).coerceAtLeast(1)
         var sum=0.0
@@ -47,8 +47,17 @@ internal class TalkInputTurnGate {
             outputActive || inEchoTail -> 2.6
             else -> 2.3
         }
-        val minLevel=if(noiseFloor<=0.0025) 0.0015 else maxOf(0.0015,noiseFloor*snrMultiplier)
+        val echoLeakFloor=if(outputActive && outputEnergy>0.01) {
+            (outputEnergy*0.14).coerceAtMost(0.045)
+        } else {
+            0.0
+        }
+        val baseMinLevel=if(noiseFloor<=0.0025) 0.0015 else maxOf(0.0015,noiseFloor*snrMultiplier)
+        val minLevel=maxOf(baseMinLevel,echoLeakFloor)
         val near=probability>=minProb&&level>minLevel
+        if(!active && !echo && !outputActive && probability>=0.45f && !near) {
+            noiseFloor=(noiseFloor*0.96+level.coerceAtMost(0.040)*0.04).coerceIn(0.0015,0.040)
+        }
         if(!active) {
             prefix.addLast(pcm);prefixBytes+=pcm.size
             while(prefixBytes>25_600&&prefix.isNotEmpty())prefixBytes-=prefix.removeFirst().size

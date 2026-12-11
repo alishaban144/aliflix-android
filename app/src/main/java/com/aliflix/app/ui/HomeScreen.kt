@@ -97,7 +97,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -159,6 +158,8 @@ internal fun HomeScreen(
     onSelectFilter: (HomeFilter) -> Unit,
     modifier: Modifier = Modifier,
     deferRails: Boolean = false,
+    heroMounted: Boolean = true,
+    maxVisibleRails: Int = Int.MAX_VALUE,
 ) {
     val movieListState = rememberLazyListState()
     val tvListState = rememberLazyListState()
@@ -203,6 +204,8 @@ internal fun HomeScreen(
                         onSelectFilter = onSelectFilter, modifier = Modifier.fillMaxSize(), controlsOutside = true,
                         pinnedHeaderBottom = { headerBottom }, showFilters = visibleFilter == selectedFilter,
                         deferRails = deferRails,
+                        heroMounted = heroMounted,
+                        maxVisibleRails = maxVisibleRails,
                     )
                 }
             }
@@ -238,6 +241,8 @@ internal fun HomeFeed(
     pinnedHeaderBottom: () -> Float = { 0f },
     showFilters: Boolean = true,
     deferRails: Boolean = false,
+    heroMounted: Boolean = true,
+    maxVisibleRails: Int = Int.MAX_VALUE,
 ) {
     if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
         Column(modifier.fillMaxSize().aliflixScreenBackground()) {
@@ -355,79 +360,83 @@ internal fun HomeFeed(
     ) {
         item {
             Box {
-                val heroPage = pagerState.currentPage
-                val heroPageOffset = pagerState.currentPageOffsetFraction
-                val heroFeatured = heroCandidates[heroPage % heroCandidates.size]
-                // The plane is bounded by the hero box, which scrolls with the list, so the
-                // poster only ever occupies the hero and the dark background takes over below.
-                CinematicPosterPlane(
-                    artwork = heroFeatured.backdropUrl ?: heroFeatured.posterUrl,
-                    modifier = Modifier.matchParentSize(),
-                )
-                if (heroPageOffset != 0f) {
-                    val neighbour = heroCandidates[
-                        Math.floorMod(
-                            heroPage + if (heroPageOffset > 0) 1 else -1,
-                            heroCandidates.size,
-                        )
-                    ]
+                if (heroMounted) {
+                    val heroPage = pagerState.currentPage
+                    val heroPageOffset = pagerState.currentPageOffsetFraction
+                    val heroFeatured = heroCandidates[heroPage % heroCandidates.size]
+                    // The plane is bounded by the hero box, which scrolls with the list, so the
+                    // poster only ever occupies the hero and the dark background takes over below.
                     CinematicPosterPlane(
-                        artwork = neighbour.backdropUrl ?: neighbour.posterUrl,
+                        artwork = heroFeatured.backdropUrl ?: heroFeatured.posterUrl,
                         modifier = Modifier.matchParentSize(),
-                        planeAlpha = heroPageOffset.absoluteValue,
                     )
-                }
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxWidth(),
-                    key = { page -> "$page:${heroCandidates[page % heroCandidates.size].key}" },
-                ) { page ->
-                    val featured = heroCandidates[page % heroCandidates.size]
-                    val pageOffset = (
-                        (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
-                    ).absoluteValue.coerceIn(0f, 1f)
-                    HeroBanner(
-                        item = featured,
-                        motionOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction) *
-                                (if (automaticHeroTransition) 1f else -1f),
-                        activeShot = pagerState.currentPage == page && listState.firstVisibleItemIndex == 0,
-                        personalMatch = PersonalizationEngine.match(featured, likes),
-                        onPlay = { onPlay(featured) },
-                        onInfo = { onOpen(featured) },
-                        modifier = Modifier
-                            .zIndex(if (pagerState.currentPage == page) 1f else 0f)
-                            .then(if (pagerState.currentPage != page) Modifier.clearAndSetSemantics {} else Modifier)
-                            .graphicsLayer {
-                            // Keep the frame fixed while artwork and typography dissolve separately.
-                            translationX = size.width * ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                            alpha = (1f - pageOffset).coerceIn(0f, 1f)
-                        },
-                    )
-                }
-
-                if (heroCandidates.size > 1) {
-                    val activeHeroIndex = Math.floorMod(heroPage, heroCandidates.size)
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        heroCandidates.indices.forEach { dotIndex ->
-                            val selected = dotIndex == activeHeroIndex
-                            Box(
-                                modifier = Modifier
-                                    .width(if (selected) 20.dp else 6.dp)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (selected) AliflixAccentSecondary
-                                        else Color.White.copy(alpha = 0.28f),
-                                    ),
+                    if (heroPageOffset != 0f) {
+                        val neighbour = heroCandidates[
+                            Math.floorMod(
+                                heroPage + if (heroPageOffset > 0) 1 else -1,
+                                heroCandidates.size,
                             )
+                        ]
+                        CinematicPosterPlane(
+                            artwork = neighbour.backdropUrl ?: neighbour.posterUrl,
+                            modifier = Modifier.matchParentSize(),
+                            planeAlpha = heroPageOffset.absoluteValue,
+                        )
+                    }
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxWidth(),
+                        key = { page -> "$page:${heroCandidates[page % heroCandidates.size].key}" },
+                    ) { page ->
+                        val featured = heroCandidates[page % heroCandidates.size]
+                        val pageOffset = (
+                            (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                        ).absoluteValue.coerceIn(0f, 1f)
+                        HeroBanner(
+                            item = featured,
+                            motionOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction) *
+                                    (if (automaticHeroTransition) 1f else -1f),
+                            activeShot = pagerState.currentPage == page && listState.firstVisibleItemIndex == 0,
+                            personalMatch = PersonalizationEngine.match(featured, likes),
+                            onPlay = { onPlay(featured) },
+                            onInfo = { onOpen(featured) },
+                            modifier = Modifier
+                                .zIndex(if (pagerState.currentPage == page) 1f else 0f)
+                                .then(if (pagerState.currentPage != page) Modifier.clearAndSetSemantics {} else Modifier)
+                                .graphicsLayer {
+                                // Keep the frame fixed while artwork and typography dissolve separately.
+                                translationX = size.width * ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                alpha = (1f - pageOffset).coerceIn(0f, 1f)
+                            },
+                        )
+                    }
+
+                    if (heroCandidates.size > 1) {
+                        val activeHeroIndex = Math.floorMod(heroPage, heroCandidates.size)
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            heroCandidates.indices.forEach { dotIndex ->
+                                val selected = dotIndex == activeHeroIndex
+                                Box(
+                                    modifier = Modifier
+                                        .width(if (selected) 20.dp else 6.dp)
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (selected) AliflixAccentSecondary
+                                            else Color.White.copy(alpha = 0.28f),
+                                        ),
+                                )
+                            }
                         }
                     }
+                } else {
+                    Spacer(Modifier.fillMaxWidth().height(homeHeroHeight(LocalDensity.current.fontScale)))
                 }
 
                 if (!controlsOutside) HomeHeader(
@@ -442,8 +451,11 @@ internal fun HomeFeed(
 
         item { Spacer(Modifier.fillMaxWidth().height(filterHeight)) }
 
-        if (!deferRails) {
-            if (recent.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+        val effectiveMaxRails = if (deferRails) 0 else maxVisibleRails
+        if (effectiveMaxRails > 0) {
+            var remainingRails = effectiveMaxRails
+            if (remainingRails > 0 && recent.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+                remainingRails--
                 item {
                     RecentRail(
                         items = recent,
@@ -453,7 +465,8 @@ internal fun HomeFeed(
                 }
             }
 
-            if (editorialPicks.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+            if (remainingRails > 0 && editorialPicks.isNotEmpty() && selectedFilter == HomeFilter.FOR_YOU) {
+                remainingRails--
                 item(key = "taste-picks") {
                     HomeMediaRail(
                         rail = ContentRail("Picked for you", editorialPicks),
@@ -463,7 +476,8 @@ internal fun HomeFeed(
                 }
             }
 
-            if (selectedFilter == HomeFilter.NEW && catalogueStore != null) {
+            if (remainingRails > 0 && selectedFilter == HomeFilter.NEW && catalogueStore != null) {
+                remainingRails--
                 item(key = "categories") {
                     com.aliflix.app.ui.discover.CategoryBrowser(
                         catalogueStore,
@@ -472,10 +486,12 @@ internal fun HomeFeed(
                     )
                 }
             }
-            items(if (selectedFilter == HomeFilter.NEW) emptyList() else filteredRails, key = { "${selectedFilter.name}:${it.title}" }) { rail ->
-                // A lazy item enters composition on every approach to the viewport. Sliding
-                // each rail on entry remeasured the list throughout a fling and the Home handoff.
-                HomeMediaRail(rail = rail, onOpen = onOpen, compact = false)
+            if (remainingRails > 0 && selectedFilter != HomeFilter.NEW) {
+                items(filteredRails.take(remainingRails), key = { "${selectedFilter.name}:${it.title}" }) { rail ->
+                    // A lazy item enters composition on every approach to the viewport. Sliding
+                    // each rail on entry remeasured the list throughout a fling and the Home handoff.
+                    HomeMediaRail(rail = rail, onOpen = onOpen, compact = false)
+                }
             }
         }
     }
@@ -821,7 +837,7 @@ private fun HomePosterCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val posterScale by animateFloatAsState(
+    val posterScale = animateFloatAsState(
         targetValue = if (pressed) 0.965f else 1f,
         animationSpec = AliflixMotion.press(),
         label = "home-poster-press",
@@ -829,7 +845,11 @@ private fun HomePosterCard(
     Column(
         modifier = Modifier
             .width(width)
-            .scale(posterScale)
+            .graphicsLayer {
+                val s = posterScale.value
+                scaleX = s
+                scaleY = s
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -966,7 +986,7 @@ private fun HomeLandscapeCard(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val cardScale by animateFloatAsState(
+    val cardScale = animateFloatAsState(
         targetValue = if (pressed) 0.97f else 1f,
         animationSpec = tween(durationMillis = AliflixMotion.Press),
         label = "home-landscape-press",
@@ -976,7 +996,11 @@ private fun HomeLandscapeCard(
         modifier = Modifier
             .width(if (compact) 210.dp else 238.dp)
             .aspectRatio(1.68f)
-            .scale(cardScale)
+            .graphicsLayer {
+                val s = cardScale.value
+                scaleX = s
+                scaleY = s
+            }
 
             .clickable(
                 interactionSource = interactionSource,

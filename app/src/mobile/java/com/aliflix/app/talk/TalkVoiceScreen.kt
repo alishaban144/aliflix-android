@@ -368,7 +368,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text(if(recent)"Recent chats" else if(voices)"Voice" else "Privacy",Modifier.weight(1f),color=AliflixContentPrimary,fontSize=22.sp,fontWeight=FontWeight.SemiBold)
                     AliflixIconButton(onClick={recent=false;privacy=false;voices=false}) { Icon(Icons.Rounded.Close,"Close panel",tint=AliflixContentSecondary) }
-                    if(recent)AliflixIconButton(onClick={session.newChat();session.setTextMode(true);recent=false}) { Icon(Icons.Rounded.AddComment,"New chat",tint=AliflixAccentSecondary) }
+                    if(recent)AliflixIconButton(onClick={session.newChat();session.setTextMode(true);recent=false;onStart()}) { Icon(Icons.Rounded.AddComment,"New chat",tint=AliflixAccentSecondary) }
                 }
                 if(recent) {
                     if(syncStatus.isNotBlank())TextButton(onClick={session.history.refresh()}) { Text(syncStatus,color=AliflixContentTertiary,fontSize=11.sp) }

@@ -97,7 +97,18 @@ open class AliflixApplication : Application(), ImageLoaderFactory {
             System.setProperty("java.net.preferIPv4Stack", "true")
             System.setProperty("java.net.preferIPv6Addresses", "false")
         }
-        // Pre-warm startup stores, image loader, and logo geometry concurrently off the Main thread.
+        // Pre-warm startup stores, image loader, logo geometry, and UI class verification off the Main thread.
+        startupIoScope.launch {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            for (name in listOf(
+                "com.aliflix.app.ui.AliflixAppKt",
+                "com.aliflix.app.ui.HomeScreenKt",
+                "com.aliflix.app.ui.CinematicBackdropKt",
+                "com.aliflix.app.ui.MobilePinnedFiltersKt",
+            )) {
+                runCatching { Class.forName(name, false, classLoader) }
+            }
+        }
         startupIoScope.launch { runCatching { coil.Coil.imageLoader(this@AliflixApplication) } }
         startupIoScope.launch { runCatching { com.aliflix.app.ui.common.AliflixLogoGeometry.load(resources) } }
         startupIoScope.launch { runCatching { initialHomeSnapshot.start() } }

@@ -82,6 +82,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -382,8 +383,8 @@ fun AliflixApp(
 ) {
     var launchCompleted by rememberSaveable { mutableStateOf(initialMedia != null || assistantAction != null) }
     val skipLaunchPresentation = remember { launchCompleted || initialMedia != null || assistantAction != null }
-    var homeMounted by rememberSaveable { mutableStateOf(skipLaunchPresentation) }
-    var homeRailsMounted by rememberSaveable { mutableStateOf(skipLaunchPresentation) }
+    var homeMountStage by rememberSaveable { mutableIntStateOf(if (skipLaunchPresentation) 5 else 0) }
+    var launchExiting by remember { mutableStateOf(false) }
     val isHomeReady by viewModel.isHomeReady.collectAsState()
     DisposableEffect(Unit) {
         onDispose {
@@ -397,33 +398,57 @@ fun AliflixApp(
             setComposeContentCaptureEnabled(true)
         }
     }
-    LaunchedEffect(homeMounted) {
-        if (homeMounted && !homeRailsMounted) {
-            delay(32)
-            homeRailsMounted = true
+    LaunchedEffect(homeMountStage, launchExiting, launchCompleted) {
+        when (homeMountStage) {
+            1 -> {
+                withFrameNanos {}
+                homeMountStage = 2
+            }
+            2 -> {
+                withFrameNanos {}
+                homeMountStage = 3
+            }
+            3 -> if (!launchExiting || launchCompleted) {
+                withFrameNanos {}
+                withFrameNanos {}
+                homeMountStage = 4
+            }
+            4 -> if (!launchExiting || launchCompleted) {
+                withFrameNanos {}
+                withFrameNanos {}
+                homeMountStage = 5
+            }
         }
     }
     AliflixLaunchOverlay(
         isHomeReady = isHomeReady,
-        onStageSettled = { homeMounted = true },
+        onStageSettled = { if (homeMountStage == 0) homeMountStage = 1 },
+        onExitStarted = { launchExiting = true },
         onLaunchComplete = {
+            launchExiting = false
             launchCompleted = true
             com.aliflix.app.ui.launch.AliflixLaunchGate.markComplete()
         },
         skip = skipLaunchPresentation,
     ) {
-        if (!homeMounted) {
+        if (homeMountStage == 0) {
             Box(Modifier.fillMaxSize().background(com.aliflix.app.ui.launch.AliflixLaunchTheme.Background))
         } else {
             AliflixAppContent(
                 viewModel = viewModel,
-                playerController = remember { playerControllerProvider() },
+                playerControllerProvider = playerControllerProvider,
                 initialMedia = initialMedia,
                 assistantAction = assistantAction,
                 onInitialDetailClosed = onInitialDetailClosed,
                 launchCompleted = launchCompleted,
                 isHomeReady = isHomeReady,
-                deferHomeRails = !homeRailsMounted,
+                homeShellMounted = homeMountStage >= 2,
+                heroMounted = homeMountStage >= 3,
+                maxVisibleRails = when {
+                    homeMountStage >= 5 -> Int.MAX_VALUE
+                    homeMountStage == 4 -> 1
+                    else -> 0
+                },
             )
         }
     }
@@ -437,14 +462,19 @@ private fun setComposeContentCaptureEnabled(enabled: Boolean) {
 @Composable
 private fun AliflixAppContent(
     viewModel: AliflixViewModel,
-    playerController: WebPlayerController,
+    playerControllerProvider: () -> WebPlayerController,
     initialMedia: Media? = null,
     assistantAction: JSONObject? = null,
     onInitialDetailClosed: (() -> Unit)? = null,
     launchCompleted: Boolean,
     isHomeReady: Boolean,
-    deferHomeRails: Boolean = false,
+    homeShellMounted: Boolean = true,
+    heroMounted: Boolean = true,
+    maxVisibleRails: Int = Int.MAX_VALUE,
 ) {
+    val playerControllerLazy = remember(playerControllerProvider) {
+        lazy(LazyThreadSafetyMode.NONE) { playerControllerProvider() }
+    }
     val home by viewModel.home.collectAsState()
     val pickedForYou by viewModel.pickedForYou.collectAsState()
     val tvNetworks by viewModel.tvNetworks.collectAsState()
@@ -456,7 +486,7 @@ private fun AliflixAppContent(
     val recent by viewModel.recent.collectAsState()
     val savedLikes by viewModel.likes.collectAsState()
     val matchMetadata by viewModel.personalizationMetadata.collectAsState()
-    val likes = savedLikes.map { matchMetadata[it.key] ?: it }
+    val likes = remember(savedLikes, matchMetadata) { savedLikes.map { matchMetadata[it.key] ?: it } }
     val aiRecommendationsEnabled by viewModel.aiRecommendationsEnabled.collectAsState()
     val recommendationAiModel by viewModel.recommendationAiModel.collectAsState()
     val askUiState by viewModel.askUiState.collectAsState()
@@ -488,7 +518,7 @@ private fun AliflixAppContent(
     val moviepireBaseUrl = playbackPreferences.moviepireBaseUrl
     val dorabyBaseUrl = playbackPreferences.dorabyBaseUrl
     val activity = LocalActivity.current as ComponentActivity
-    val updateManager = remember(activity) { AppUpdateManager(activity) }
+    val updateManagerLazy = remember(activity) { lazy(LazyThreadSafetyMode.NONE) { AppUpdateManager(activity) } }
     val updateScope = rememberCoroutineScope()
     var updateUi by remember { mutableStateOf(MobileUpdateUiState()) }
     var urlDialogProvider by remember { mutableStateOf<PlaybackProvider?>(null) }
@@ -904,7 +934,7 @@ private fun AliflixAppContent(
             progress = null,
         )
         updateScope.launch {
-            updateUi = when (val result = updateManager.checkForUpdate()) {
+            updateUi = when (val result = updateManagerLazy.value.checkForUpdate()) {
                 is UpdateCheckResult.Available -> MobileUpdateUiState(
                     message = "Version ${result.info.versionName} is available.",
                     available = result.info,
@@ -920,9 +950,10 @@ private fun AliflixAppContent(
     }
 
     val updateLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(updateManager, updateLifecycle, launchCompleted) {
+    LaunchedEffect(updateManagerLazy, updateLifecycle, launchCompleted) {
         if (!launchCompleted) return@LaunchedEffect
         delay(400)
+        val manager = updateManagerLazy.value
 
         var lastCheck = 0L
         updateLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
@@ -930,7 +961,7 @@ private fun AliflixAppContent(
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (!updateUi.busy && (lastCheck == 0L || now - lastCheck >= 4 * 60 * 60 * 1000L)) {
                     lastCheck = now
-                    val result = updateManager.checkForUpdate()
+                    val result = manager.checkForUpdate()
                     if (result is UpdateCheckResult.Available && !updateUi.busy)
                         updateUi = updateUi.copy(available = result.info)
                 }
@@ -941,7 +972,7 @@ private fun AliflixAppContent(
 
     fun installDownloadedUpdate() {
         val apk = updateUi.downloadedApk ?: return
-        val message = when (updateManager.launchInstaller(apk)) {
+        val message = when (updateManagerLazy.value.launchInstaller(apk)) {
             InstallLaunchResult.INSTALLER_OPENED ->
                 "Confirm the update in Android's installer."
             InstallLaunchResult.PERMISSION_REQUIRED ->
@@ -961,7 +992,7 @@ private fun AliflixAppContent(
             message = "Downloading ${info.versionName}...",
         )
         updateScope.launch {
-            updateManager.download(info) { progress ->
+            updateManagerLazy.value.download(info) { progress ->
                 updateUi = updateUi.copy(
                     progress = progress,
                     message = "Downloading ${info.versionName}... $progress%",
@@ -1331,33 +1362,43 @@ private fun AliflixAppContent(
                     }
 
                     AppScreen.HOME -> {
-                        val selectedHomeFilter = HomeFilter.entries.firstOrNull { filter ->
-                            filter.name == homeFilterName
-                        } ?: HomeFilter.FOR_YOU
-                        HomeScreen(
-                            state = home.copy(editorialPicks = pickedForYou),
-                            tvNetworks = tvNetworks,
-                            recent = recent,
-                            likes = likes,
-                            playbackProgress = playbackProgress,
-                            onRetry = viewModel::refreshHome,
-                            catalogueStore = if (selectedHomeFilter == HomeFilter.NEW) viewModel.discoverCatalogue else null,
-                            onRetryTvNetworks = { viewModel.loadTvNetworks(force = true) },
-                            onOpen = ::openDetails,
-                            onPlay = ::playMedia,
-                            onSearch = { showRoot(AppTab.SEARCH) },
-                            listState = homeScrollState,
-                            selectedFilter = selectedHomeFilter,
-                            previousFilter = HomeFilter.entries.firstOrNull { filter ->
-                                filter.name == previousHomeFilterName
-                            } ?: HomeFilter.FOR_YOU,
-                            onSelectFilter = {
-                                if (it != HomeFilter.NEW) previousHomeFilterName = it.name
-                                homeFilterName = it.name
-                            },
-                            modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                            deferRails = deferHomeRails,
-                        )
+                        if (!homeShellMounted) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .padding(bottom = padding.calculateBottomPadding())
+                                    .aliflixScreenBackground(),
+                            )
+                        } else {
+                            val selectedHomeFilter = HomeFilter.entries.firstOrNull { filter ->
+                                filter.name == homeFilterName
+                            } ?: HomeFilter.FOR_YOU
+                            HomeScreen(
+                                state = home.copy(editorialPicks = pickedForYou),
+                                tvNetworks = tvNetworks,
+                                recent = recent,
+                                likes = likes,
+                                playbackProgress = playbackProgress,
+                                onRetry = viewModel::refreshHome,
+                                catalogueStore = if (selectedHomeFilter == HomeFilter.NEW) viewModel.discoverCatalogue else null,
+                                onRetryTvNetworks = { viewModel.loadTvNetworks(force = true) },
+                                onOpen = ::openDetails,
+                                onPlay = ::playMedia,
+                                onSearch = { showRoot(AppTab.SEARCH) },
+                                listState = homeScrollState,
+                                selectedFilter = selectedHomeFilter,
+                                previousFilter = HomeFilter.entries.firstOrNull { filter ->
+                                    filter.name == previousHomeFilterName
+                                } ?: HomeFilter.FOR_YOU,
+                                onSelectFilter = {
+                                    if (it != HomeFilter.NEW) previousHomeFilterName = it.name
+                                    homeFilterName = it.name
+                                },
+                                modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
+                                heroMounted = heroMounted,
+                                maxVisibleRails = maxVisibleRails,
+                            )
+                        }
                     }
 
                     AppScreen.SEARCH -> DiscoverScreen(
@@ -1468,7 +1509,7 @@ private fun AliflixAppContent(
                     WebPlayerScreen(
                         selection = selection,
                         visible = playerVisible,
-                        controller = playerController,
+                        controller = playerControllerLazy.value,
                         onClose = { playerVisible = false },
                         onSelectEpisode = { episode ->
                             playSelection(

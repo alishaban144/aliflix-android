@@ -226,4 +226,93 @@ class Talk232NoisyPipelineDeviceTest {
             processor.close()
         }
     }
+
+    @Test
+    fun distortedSpeakerEchoWithoutWebRtcAecIsRejectedWhileDoubleTalkBargesIn() {
+        val farFile = talkValidationFixture("surreal-scifi.pcm")
+        val nearFile = talkValidationFixture("five-thrillers.pcm")
+        Assume.assumeTrue("Missing validation fixtures", farFile.isFile && nearFile.isFile)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val far = readPcmShorts("surreal-scifi.pcm")
+        val near = readPcmShorts("five-thrillers.pcm")
+        val farRms = activeRms(far)
+        val nearRms = activeRms(near)
+        val farScale = 0.25 / farRms
+        val nearScale = 0.26 / nearRms
+
+        val highPass = TalkAudioHighPass()
+        val duplex = TalkDuplexGate { 0L }
+        val gate = TalkInputTurnGate()
+
+        var falseStartsDuringEcho = 0
+        var bargeStartFrame = -1
+        var currentFrame = 0
+        var firstSpeechFrame = -1
+        var currentOutputEnergy = 0.0
+
+        val monitor = TalkSpeechMonitor(context) { frame, prob, _, _ ->
+            val echo = prob >= 0.35f && duplex.isEcho(frame, prob)
+            val decision = gate.accept(
+                frame,
+                prob,
+                echo = echo,
+                outputActive = true,
+                endSilenceMs = 760,
+                outputEnergy = currentOutputEnergy,
+            )
+            if (decision.start) {
+                if (currentFrame < 480) falseStartsDuringEcho++
+                else if (bargeStartFrame < 0) bargeStartFrame = currentFrame
+            }
+        }
+
+        try {
+            // Simulate platform OEM path (no WebRTC AEC3): distorted, high-passed, phase-inverted,
+            // soft-clipped 5-tap room echo + DC + hum for 4.8s, followed by simultaneous near speech.
+            val noise = synthesizeRoomNoise(800 * 160, targetRms = 0.005, dcBias = 1400, seed = 313L)
+            for (frame in 0 until 800) {
+                currentFrame = frame
+                val at16k = frame * 160
+                fun farSample(idx: Int): Double =
+                    if (idx < 0 || frame > 750) 0.0 else far[idx % far.size].toDouble() * farScale
+                val render = ByteArray(480)
+                var renderSq = 0.0
+                for (i in 0 until 240) {
+                    val p = at16k + i * 2.0 / 3.0
+                    val a = p.toInt()
+                    val v = (farSample(a) + (farSample(a + 1) - farSample(a)) * (p - a)).toInt().coerceIn(-32768, 32767)
+                    renderSq += (v / 32768.0) * (v / 32768.0)
+                    render[i * 2] = v.toByte()
+                    render[i * 2 + 1] = (v shr 8).toByte()
+                }
+                currentOutputEnergy = sqrt(renderSq / 240.0)
+                duplex.reference(render, 0, render.size)
+
+                val capture = ShortArray(160) { i ->
+                    val n = at16k + i
+                    val rawEcho =
+                        farSample(n - 320) * 0.45 +
+                            farSample(n - 640) * 0.25 +
+                            farSample(n - 1120) * 0.14 +
+                            farSample(n - 1600) * 0.08 +
+                            farSample(n - 2080) * 0.05
+                    // Nonlinear soft-clipped + phase-inverted speaker coupling at ~0.13x
+                    val nonlinearEcho = -(kotlin.math.tanh((rawEcho / 32768.0) * 1.9) * 32768.0) * 0.13
+                    val nearSample = if (frame >= 480 && (n - 480 * 160) < near.size) {
+                        val s = near[n - 480 * 160] * nearScale
+                        if (firstSpeechFrame < 0 && kotlin.math.abs(s) > 32768 * 0.03) firstSpeechFrame = frame
+                        s
+                    } else 0.0
+                    (noise[n] + nonlinearEcho + nearSample).toInt().coerceIn(-32768, 32767).toShort()
+                }
+                highPass.process(capture, capture.size)
+                monitor.offer(toBytes(capture, 0, capture.size), 1L)
+            }
+            val bargeMs = if (bargeStartFrame >= 0 && firstSpeechFrame >= 0) (bargeStartFrame - firstSpeechFrame) * 10 else -1
+            assertEquals("Distorted speaker echo without WebRTC AEC3 must never trigger false barge-in", 0, falseStartsDuringEcho)
+            assertTrue("Simultaneous near speech must barge in cleanly (latency=${bargeMs}ms)", bargeStartFrame >= 480 && bargeMs in 0..450)
+        } finally {
+            monitor.close()
+        }
+    }
 }

@@ -106,12 +106,31 @@ internal fun CinematicPosterPlane(
             ),
     ) {
         if (artwork.isNullOrBlank()) return@Box
-        BoxWithConstraints(Modifier.matchParentSize()) {
-            // The hero box is the whole plane, so the poster spans it and cannot reach past it.
-            // posterBand still clamps, so an unbounded or collapsed host draws no artwork.
-            CinematicPlane(artwork, posterBand(maxHeight, 0.dp, maxHeight))
-        }
+        // Fill the bounded hero host directly without an extra BoxWithConstraints subcomposition.
+        CinematicFullPlane(artwork)
     }
+}
+
+@Composable
+private fun BoxScope.CinematicFullPlane(artwork: String) {
+    AmbientArtworkLayer(artwork, Modifier.matchParentSize())
+    Box(
+        Modifier.matchParentSize().background(
+            Brush.verticalGradient(
+                0f to AliflixBackgroundBase.copy(alpha = 0.32f),
+                0.60f to AliflixBackgroundBase.copy(alpha = 0.64f),
+                1f to AliflixBackgroundBase,
+            ),
+        ),
+    )
+    AsyncImage(
+        model = artwork,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+            .matchParentSize()
+            .cinematicArtworkFade(),
+    )
 }
 
 /**

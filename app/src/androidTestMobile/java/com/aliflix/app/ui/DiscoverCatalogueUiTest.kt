@@ -59,8 +59,12 @@ class DiscoverCatalogueUiTest {
         compose.runOnIdle { assertEquals(person, openedPerson) }
         compose.onNodeWithText("Movies").assertDoesNotExist()
         compose.onNodeWithTag("discover-filters").performClick()
-        compose.onNodeWithText("Movies").performClick()
-        compose.onNodeWithText("Apply").performClick()
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Movies").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Movies").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Apply").assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Tom Hanks").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithText("Tom Hanks").assertDoesNotExist()
         compose.onNodeWithText("Inception").assertIsDisplayed()
         compose.onNodeWithTag("discover-catalogue-submit").assertDoesNotExist()

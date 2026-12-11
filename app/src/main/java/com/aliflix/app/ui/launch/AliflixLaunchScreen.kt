@@ -2,7 +2,6 @@ package com.aliflix.app.ui.launch
 
 import android.animation.ValueAnimator
 import android.graphics.Bitmap
-import android.os.Build
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -197,6 +196,7 @@ fun AliflixLaunchOverlay(
     modifier: Modifier = Modifier,
     skip: Boolean = false,
     onStageSettled: () -> Unit = {},
+    onExitStarted: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     if (skip) {
@@ -220,6 +220,7 @@ fun AliflixLaunchOverlay(
     var isDismissed by remember { mutableStateOf(false) }
     val latestComplete by androidx.compose.runtime.rememberUpdatedState(onLaunchComplete)
     val latestStageSettled by androidx.compose.runtime.rememberUpdatedState(onStageSettled)
+    val latestExitStarted by androidx.compose.runtime.rememberUpdatedState(onExitStarted)
     LaunchedEffect(Unit) {
         // First composition/layout happens behind the opaque launch layer before
         // its clock starts. Wait out slow cold-start frame deltas on device so
@@ -250,7 +251,10 @@ fun AliflixLaunchOverlay(
     LaunchedEffect(isHomeReady, isReducedMotion, homeFrameReady) {
         if (homeFrameReady && !isDismissed) {
             snapshotFlow { isLaunchExitReady(isHomeReady, clock.value, isReducedMotion) }.first { it }
-            if (exitStartSeconds < 0f) exitStartSeconds = clock.value
+            if (exitStartSeconds < 0f) {
+                exitStartSeconds = clock.value
+                latestExitStarted()
+            }
         }
     }
     LaunchedEffect(exitStartSeconds) {
@@ -488,7 +492,7 @@ private fun AliflixLaunchWordmark(
     val pixelDensity = density.density
     val layoutDirection = LocalLayoutDirection.current
     val measurer = rememberTextMeasurer()
-    val canBlur = Build.VERSION.SDK_INT >= 31 && !reducedMotion
+    val canBlur = !reducedMotion
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val desiredPx = remember(measurer, density) {
             ALIFLIX_WORDMARK.sumOf { letter ->

@@ -86,4 +86,59 @@ class TalkInputTurnGateTest {
   repeat(25){if(gate.accept(tone(0.05),0.92f,echo=false,endSilenceMs=1000,maxTurnMs=640).end)capped=true}
   assertTrue(capped)
  }
+ @Test fun outputEnergyFloorRejectsResidualEchoWhileCloseMicBargeInOpens(){
+  val gate=TalkInputTurnGate()
+  fun tone(amplitude:Double):ByteArray=ByteArray(1024).also{b->
+   val s=(amplitude*32767.0).toInt().coerceIn(-32768,32767)
+   for(i in b.indices step 2){b[i]=s.toByte();b[i+1]=(s shr 8).toByte()}
+  }
+  // Weak post-AEC speaker bleed (~0.020 RMS) during loud playback (outputEnergy=0.22 -> floor 0.0308) must not barge in.
+  repeat(12){assertFalse(gate.accept(tone(0.020),0.90f,echo=false,outputActive=true,outputEnergy=0.22).start)}
+  // Genuine close-mic barge-in (~0.080 RMS > 0.0308) opens cleanly in 128ms.
+  repeat(3){assertFalse(gate.accept(tone(0.080),0.90f,echo=false,outputActive=true,outputEnergy=0.22).start)}
+  assertTrue(gate.accept(tone(0.080),0.90f,echo=false,outputActive=true,outputEnergy=0.22).start)
+ }
+ @Test fun ongoingDistantBackgroundSpeechAdaptsNoiseFloorInsteadOfFreezing(){
+  val gate=TalkInputTurnGate()
+  fun tone(amplitude:Double):ByteArray=ByteArray(1024).also{b->
+   val s=(amplitude*32767.0).toInt().coerceIn(-32768,32767)
+   for(i in b.indices step 2){b[i]=s.toByte();b[i+1]=(s shr 8).toByte()}
+  }
+  // Initially quiet room moves to continuous background TV speech (~0.015 RMS, prob=0.72f after brief seed).
+  repeat(25){assertFalse(gate.accept(tone(0.014),0.20f,echo=false).start)}
+  // Feed continuous distant speech at 0.016 RMS with high VAD prob; previously froze noiseFloor when prob>=0.45f.
+  repeat(40){assertFalse(gate.accept(tone(0.016),0.70f,echo=false).start)}
+  // Slightly louder distant chatter at 0.031 RMS now stays under adapted minLevel (>0.033) instead of false-starting.
+  repeat(10){assertFalse(gate.accept(tone(0.031),0.75f,echo=false).start)}
+  // Real near speech (0.095 RMS) opens cleanly in 96ms.
+  repeat(2){assertFalse(gate.accept(tone(0.095),0.88f,echo=false).start)}
+  assertTrue(gate.accept(tone(0.095),0.88f,echo=false).start)
+ }
+ @Test fun highPassAttenuatesDcAnd60HzHumWhilePreserving1kHzSpeech(){
+  val hp=TalkAudioHighPass()
+  fun rms(s:ShortArray,from:Int=s.size/2):Double {
+   var sum=0.0
+   for(i in from until s.size){val v=s[i]/32768.0;sum+=v*v}
+   return kotlin.math.sqrt(sum/(s.size-from))
+  }
+  // DC + 60 Hz hum
+  val hum=ShortArray(16000){i->
+   val dc=4000.0
+   val h=3000.0*kotlin.math.sin(2.0*Math.PI*60.0*i/16000.0)
+   (dc+h).toInt().coerceIn(-32768,32767).toShort()
+  }
+  val inHumRms=rms(hum)
+  hp.process(hum)
+  val outHumRms=rms(hum)
+  val attDb=20.0*kotlin.math.log10(inHumRms/outHumRms.coerceAtLeast(1e-9))
+  assertTrue("Expected > 18 dB DC+60Hz attenuation, got $attDb dB",attDb>18.0)
+
+  // 1 kHz speech-band tone
+  hp.reset()
+  val speech=ShortArray(16000){i->(6000.0*kotlin.math.sin(2.0*Math.PI*1000.0*i/16000.0)).toInt().toShort()}
+  val inSpeechRms=rms(speech)
+  hp.process(speech)
+  val outSpeechRms=rms(speech)
+  assertTrue("Expected > 90% 1kHz speech preserved, ratio=${outSpeechRms/inSpeechRms}",outSpeechRms/inSpeechRms>0.90)
+ }
 }
