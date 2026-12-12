@@ -4,6 +4,18 @@
 
 Install JDK 17, Android SDK Platform 37 (SDK Manager package `platforms;android-37.0`), Build Tools 36.0.0 or later, and Platform Tools. Use Android Studio or set the SDK path in `local.properties`. Keep the Gradle wrapper as the source of the Gradle version.
 
+From the repository root, run the unit tests, lint and debug build together with [`scripts/verify-build.ps1`](../scripts/verify-build.ps1) on Windows or the Gradle wrapper on Unix.
+
+```powershell
+.\scripts\verify-build.ps1
+```
+
+```bash
+bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :app:assembleMobileDebug
+```
+
+The debug APK is written to `app/build/outputs/apk/mobile/debug/app-mobile-debug.apk`. By default it shares the production package name, `com.aliflix.app`. See the side-by-side install instructions below if you already have the signed app.
+
 | Task | Gradle command |
 | --- | --- |
 | Compile and package | `:app:assembleMobileDebug` |
