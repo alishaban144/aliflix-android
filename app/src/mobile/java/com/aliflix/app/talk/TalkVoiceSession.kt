@@ -39,7 +39,8 @@ internal data class TalkVoiceState(val phase: String = "Ready", val words: Strin
     val muted: Boolean = false, val keepHistory: Boolean = false, val lines: List<TalkLine> = emptyList(), val provider: String = "", val textMode:Boolean=false, val sending:Boolean=false,
     val conversationId:String=java.util.UUID.randomUUID().toString(),val cards:TalkCardContext=TalkCardContext(),val panelRequest:String="",val answerComplete:Boolean=true,val connectionDetail:String="",val spokenCardKey:String?=null,
     val evidenceStage:TalkEvidenceStage=TalkEvidenceStage.NONE,
-    val microphoneReady:Boolean=false,val frameTarget:TalkFrameTarget?=null)
+    val microphoneReady:Boolean=false,val frameTarget:TalkFrameTarget?=null,
+    val userSpeaking:Boolean=false,val bargeCount:Int=0)
 
 /** Live conversation. Scene media is ephemeral, with played PCM sent only to
  * the independent observer. Microphone input, source URLs and credentials stay separate. */
@@ -50,6 +51,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val owner=auth.currentUser?.uid ?: "guest"
         if(owner!=sessionOwner)scope.launch {
             TalkConversationRoutes.clear()
+            TalkVoicePrewarm.clearPrepared()
             nativeActions.clearUndo()
             textSend?.cancel();cancelPlayerPreparation();suspendSession();clearSceneObservations();sessionOwner=owner
             ephemeral=null;backendSession=null;resumeHandle=null;userTurn.incrementAndGet()
@@ -128,6 +130,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         markStoppedTurn();suspendSession();ephemeral=null;resumeHandle=null
         update { it.copy(phase=if(limited)"Try again later" else "Reconnect",sending=false) }
     }
+    private val pendingTailPcm = ArrayDeque<ByteArray>()
     private val playerSpeechReply = TalkUnconfirmedSpeech<JSONObject>()
     private var premiseReplyComplete = false
     private var fastChatReplyTurn = -1L
@@ -142,6 +145,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (state.value.textMode && TalkPlayerConnection.current() == null) 10_000L else defaultMs
 
     private fun beginUserTurn() {
+        pendingTailPcm.clear()
         playerSpeechReply.reset()
         premiseReplyComplete = false
         fastChatReplyTurn = -1L
@@ -244,7 +248,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
 
     private fun pausedImagePart(frame:TalkSceneFrame) = JSONObject().put("inlineData",
-        JSONObject().put("mimeType","image/jpeg").put("data",Base64.encodeToString(frame.jpeg,Base64.NO_WRAP)))
+        JSONObject().put("mimeType","image/jpeg").put("data",frame.encodedBase64))
 
     private fun preloadAttentionFrame() {
         if(state.value.textMode||conversationContext.optInt("companionVersion")<18)return
@@ -558,34 +562,55 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         return@launch
                     }
                 }
-                // Network/session setup and native source decoding are independent.
-                // Neither can deliver the question until BOTH are ready.
-                coroutineScope {
-                    val connection=async {
-                        if(!permitted)connect()
-                        withTimeout(20000){while(!socketReady){check(permitted){"Connection ended"};delay(30)}}
+                // Network/session setup, recall, and scene prep are independent; run concurrently.
+                val sceneQ = talkSceneQuestion(question) || talkEpisodeRecallQuestion(question)
+                val needsObs = sceneQ && talkNeedsCurrentSceneObservation(question)
+                val preparedScene = coroutineScope {
+                    val connection = async {
+                        if (!permitted) connect()
+                        withTimeout(20000) { while (!socketReady) { check(permitted) { "Connection ended" }; delay(30) } }
                     }
-                    if (talkSceneQuestion(question) || talkEpisodeRecallQuestion(question)) {
-                        update { it.copy(evidenceStage = TalkEvidenceStage.RECALL) }
-                        val recallStarted = SystemClock.elapsedRealtime()
-                        TalkPlayerConnection.current()?.prepareTalkRecall(question)
-                        if (BuildConfig.DEBUG) debugSceneRecallMs = SystemClock.elapsedRealtime() - recallStarted
+                    val recallJob = async {
+                        if (sceneQ) {
+                            update { it.copy(evidenceStage = TalkEvidenceStage.RECALL) }
+                            val recallStarted = SystemClock.elapsedRealtime()
+                            TalkPlayerConnection.current()?.prepareTalkRecall(question)
+                            if (BuildConfig.DEBUG) debugSceneRecallMs = SystemClock.elapsedRealtime() - recallStarted
+                        }
                     }
+                    val sceneJob = async {
+                        if (sceneQ) {
+                            val observationStarted = SystemClock.elapsedRealtime()
+                            val res = if (needsObs) {
+                                update { it.copy(evidenceStage = TalkEvidenceStage.OBSERVE) }
+                                awaitSceneObservation()
+                            } else TalkPlayerConnection.current()?.prepareTalkScene()
+                            if (BuildConfig.DEBUG) debugSceneObservationMs = SystemClock.elapsedRealtime() - observationStarted
+                            res
+                        } else {
+                            TalkPlayerConnection.current()?.prepareTalkScene()
+                        }
+                    }
+                    recallJob.await()
+                    val sceneRes = sceneJob.await()
                     connection.await()
+                    sceneRes
                 }
-                if (talkSceneQuestion(question) || talkEpisodeRecallQuestion(question)) {
-                    update { it.copy(evidenceStage = if(talkNeedsCurrentSceneObservation(question)) TalkEvidenceStage.OBSERVE else TalkEvidenceStage.NONE) }
-                    val observationStarted = SystemClock.elapsedRealtime()
-                    if (talkNeedsCurrentSceneObservation(question)) awaitSceneObservation() else TalkPlayerConnection.current()?.prepareTalkScene()
-                    if (BuildConfig.DEBUG) debugSceneObservationMs = SystemClock.elapsedRealtime() - observationStarted
-                } else TalkPlayerConnection.current()?.prepareTalkScene()
                 // Native retrieval can outlive a socket. Deliver the question only after
                 // its current connection is ready, and start the answer deadline here.
                 if(!permitted)connect()
                 withTimeout(20000){while(!socketReady){check(permitted){"Connection ended"};delay(30)}}
                 answerDeadline.awaiting(chatAnswerTimeoutMs(45000))
                 if(conversationContext.optInt("companionVersion")>=16)
-                    TalkPlayerConnection.current()?.let{host->host.prepareTalkScene()?.let{storyContext.await(it,host,question)}}
+                    TalkPlayerConnection.current()?.let{host->
+                        val scene = preparedScene ?: host.prepareTalkScene()
+                        if (scene != null) {
+                            val hasDialogue = (scene.metadata.optJSONArray("dialogue")?.length() ?: 0) > 0
+                            withTimeoutOrNull(if (hasDialogue) 2_400L else 6_000L) {
+                                storyContext.await(scene, host, question)
+                            } ?: run { storyContext.attach(scene) }
+                        }
+                    }
                 val parts = JSONArray()
                 sendTurnContext(userOwned=true,sceneParts=parts)
                 if (TalkPlayerConnection.current() != null && (talkSceneQuestion(question) || talkEpisodeRecallQuestion(question))) {
@@ -655,8 +680,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
       }
     }
 
-    private val http = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).retryOnConnectionFailure(true).build()
+    private val http = TalkVoicePrewarm.sharedHttp
     @Volatile private var closed = false
     private var ws: WebSocket? = null
     private var capture: AudioRecord? = null
@@ -917,7 +941,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (lease !== preparingRoute) lease?.close()
     }
     @Volatile private var outputEnergy = 0.0
+    @Volatile private var outputProsody = TalkVoiceProsody.SILENT
     private val outputEnvelope=TalkOutputEnvelope()
+    internal fun currentOutputProsody(): TalkVoiceProsody = if (speaking) outputProsody else TalkVoiceProsody.SILENT
     private var acousticProbe=false
     internal val debugAcousticLevels=java.util.concurrent.ConcurrentLinkedDeque<Double>()
     internal val debugAcousticCommunicationLevels=java.util.concurrent.ConcurrentLinkedDeque<Double>()
@@ -1004,17 +1030,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
         }catch(timeout:TimeoutCancellationException){if(attempt==connectAttempt)update{it.copy(phase="Reconnect")};return}
         catch(cancelled:CancellationException){if(attempt==connectAttempt&&!permitted)update{it.copy(phase="Ready")};throw cancelled}
-        try {
-            if(!player && !state.value.textMode)TalkAudioLease.awaitOwnRelease(context)
-        } catch(cancelled: CancellationException) {
-            if(attempt==connectAttempt&&!permitted)update{it.copy(phase="Ready")}
-            throw cancelled
-        }
         if(closed||sessionOwner!=account||attempt!=connectAttempt)return
         reconnects = 0; projectFailovers=0; permitted = true; startedAt = SystemClock.elapsedRealtime()
         conversationContext = buildConversationContext(22)
         val ticket = ++epoch
-        if(player && !state.value.textMode) {
+        if(!state.value.textMode) {
             initialAudio = scope.launch(Dispatchers.Main, start=CoroutineStart.LAZY) {
                 TalkAudioLease.awaitOwnRelease(context)
                 if(ticket==epoch&&permitted)try {
@@ -1027,17 +1047,31 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     update{it.copy(phase="Audio unavailable")}
                 }
             }
-            val key = playerConnectionKey(conversationContext)
-            if(key!=null && playerPreparationKey==key) {
-                val prepared = preparedPlayerSocket
-                if(prepared!=null && adoptPlayerSocket(prepared,ticket))return
-                initialAudio?.start()
-                val warm = withTimeoutOrNull(1_500) {
-                    playerPreparation?.join()
-                    preparedPlayerSocket?.takeIf { it.ready.await() }
+            if (player) {
+                val key = playerConnectionKey(conversationContext)
+                if(key!=null && playerPreparationKey==key) {
+                    val prepared = preparedPlayerSocket
+                    if(prepared!=null && adoptPlayerSocket(prepared,ticket))return
+                    initialAudio?.start()
+                    val warm = withTimeoutOrNull(1_500) {
+                        playerPreparation?.join()
+                        preparedPlayerSocket?.takeIf { it.ready.await() }
+                    }
+                    if(ticket!=epoch || !permitted)return
+                    if(warm!=null && adoptPlayerSocket(warm,ticket))return
                 }
-                if(ticket!=epoch || !permitted)return
-                if(warm!=null && adoptPlayerSocket(warm,ticket))return
+            } else {
+                val expectedScope = if (account == "guest") "guest" else "user:$account"
+                val prewarmed = TalkVoicePrewarm.takePreparedDiscover(account, expectedScope, state.value.voice)
+                if (prewarmed != null) {
+                    initialAudio?.start()
+                    val warm = withTimeoutOrNull(1_200) {
+                        prewarmed.takeIf { it.ready.await() }
+                    }
+                    if (ticket != epoch || !permitted) { prewarmed.close(); return }
+                    if (warm != null && adoptPreparedSocket(warm, ticket, prewarmed.key)) return
+                    prewarmed.close()
+                }
             }
             initialAudio?.start()
         }
@@ -1059,7 +1093,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         ducked = false
         update { it.copy(phase="Resume",level=0f) }
         parkedPlayerExpiry = scope.launch {
-            delay(20_000)
+            delay(90_000)
             suspendSession()
         }
         return true
@@ -1206,33 +1240,39 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         playerPreparationKey = null
     }
 
-    private fun adoptPlayerSocket(prepared: TalkPreparedSocket,ticket: Long): Boolean {
-        if(prepared.key!=playerConnectionKey(conversationContext) ||
-            prepared.credential.optString("inputActivity")!="manual" ||
-            prepared.credential.optString("voice")!=state.value.voice ||
-            prepared.credential.optString("model")!="gemini-4-live")return false
-        val claimed=prepared.claim(
-            receive={ message ->
-                if(ticket==epoch&&permitted)scope.launch {
-                    if(ticket==epoch&&permitted)
-                        runCatching { receiveLive(message,ticket,false) }.onFailure { disconnected(ticket,false) }
+    private fun adoptPlayerSocket(prepared: TalkPreparedSocket, ticket: Long): Boolean {
+        val expectedKey = playerConnectionKey(conversationContext) ?: return false
+        if (!adoptPreparedSocket(prepared, ticket, expectedKey)) return false
+        preparedPlayerSocket = null
+        playerPreparation = null
+        playerPreparationKey = null
+        if (BuildConfig.DEBUG) debugPreparedSocketClaims++
+        return true
+    }
+
+    private fun adoptPreparedSocket(prepared: TalkPreparedSocket, ticket: Long, expectedKey: String): Boolean {
+        if (prepared.key != expectedKey ||
+            prepared.credential.optString("inputActivity") != "manual" ||
+            prepared.credential.optString("voice") != state.value.voice ||
+            prepared.credential.optString("model") != "gemini-4-live") return false
+        val claimed = prepared.claim(
+            receive = { message ->
+                if (ticket == epoch && permitted) scope.launch {
+                    if (ticket == epoch && permitted)
+                        runCatching { receiveLive(message, ticket, false) }.onFailure { disconnected(ticket, false) }
                 }
             },
-            onFailure={ limited -> scope.launch { disconnected(ticket,limited) } },
+            onFailure = { limited -> scope.launch { disconnected(ticket, limited) } },
         )
-        if(!claimed)return false
-        conversationContext.put("companionVersion",prepared.context.optInt("companionVersion"))
-        preparedPlayerSocket=null
-        playerPreparation=null
-        playerPreparationKey=null
-        ws=prepared.socket
-        ephemeral=prepared.credential
-        backendSession=prepared.credential.getString("session")
-        localActivityMode=true
+        if (!claimed) return false
+        conversationContext.put("companionVersion", prepared.context.optInt("companionVersion"))
+        ws = prepared.socket
+        ephemeral = prepared.credential
+        backendSession = prepared.credential.getString("session")
+        localActivityMode = true
         providerContext++
-        sentAttentionFrame=null;sentAttentionId=null
-        if(BuildConfig.DEBUG)debugPreparedSocketClaims++
-        receiveLive(JSONObject().put("setupComplete",JSONObject()),ticket,false)
+        sentAttentionFrame = null; sentAttentionId = null
+        receiveLive(JSONObject().put("setupComplete", JSONObject()), ticket, false)
         return true
     }
 
@@ -1514,8 +1554,12 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 debugReadyGeneration=ticket;update{it.copy(phase=when {
                     remoteSpeechActive -> "Listening"
                     pending -> "Thinking"
+                    muted && !it.textMode -> "Muted"
                     else -> "Listening"
                 },provider="gemini-4-live · ${it.voice}",connectionDetail="")}
+                if(!state.value.textMode && TalkPlayerConnection.current()?.talkAttentionFrame()!=null && !(BuildConfig.DEBUG&&localAudioValidation)) {
+                    preloadAttentionFrame()
+                }
                 if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)chatAnswerTimeoutMs(12000) else chatAnswerTimeoutMs(45000))
                 val changedVoice=pendingVoiceAcknowledgement
                 if(changedVoice!=null){
@@ -1950,7 +1994,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         while ((generationOpen || speaking || (audio?.bytes?.get() ?: 0) > 0 || audio?.writing == true ||
                                 researchNote != null) && permitted && toolTurn == userTurn.get() && toolSession == backendSession) delay(25)
                     }
-                    if (standaloneDiscovery) withTimeoutOrNull(1_200) { awaitOutputBoundary() }
+                    if (standaloneDiscovery) withTimeoutOrNull(350) { awaitOutputBoundary() }
                     else if (!visualOnly) awaitOutputBoundary()
                     // A final result is the only response for this tool ID.
                     // WHEN_IDLE schedules it without replacing spoken output.
@@ -2300,6 +2344,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 persistHistory()
                 if(!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
                 if(tools.isNotEmpty())answerDeadline.awaiting(45000) else if(awaitingToolAnswer)answerDeadline.awaiting(4000)
+            } else if(content.optBoolean("turnComplete")&&!sceneAudioPending&&researchNote==null&&tools.isEmpty()) {
+                endOfAudio=true
             }
         }
     }
@@ -2312,8 +2358,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (state.value.textMode || TalkPlayerConnection.current() != null) return
         val turn = userTurn.get()
         val transcriptAt = lastSpeechInputAt
+        val q = currentQuestion()
+        val words = q.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size >= 3 && talkDiscoveryQuestion(q, state.value.cards.group.isNotEmpty())) {
+            startStandaloneSpokenDiscovery()
+            return
+        }
         scope.launch {
-            delay(220)
+            delay(120)
             if (!closed && permitted && turn == userTurn.get() && !remoteSpeechActive && transcriptAt == lastSpeechInputAt)
                 startStandaloneSpokenDiscovery()
         }
@@ -2324,6 +2376,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (!permitted || !state.value.sending || speechInputTurn != turn || recommendationRequestTurn == turn ||
             recommendationResultTurn == turn || pendingAnswerNeedsTitle || awaitingToolAnswer) return
         val question = currentQuestion()
+        val words = question.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size < 2 && remoteSpeechActive) return
         if (!talkDiscoveryQuestion(question, state.value.cards.group.isNotEmpty())) return
         commitQuestion()
         val wasLookingUp = recommendationLookup
@@ -2372,14 +2426,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     tools.remove(key)
                     publishChatCollection()
                     if(!socketReady&&pendingTitles.isNotEmpty()) {
-                        withTimeoutOrNull(3500) { while(!socketReady&&!closed&&turn==userTurn.get())delay(25) }
+                        withTimeoutOrNull(1800) { while(!socketReady&&!closed&&turn==userTurn.get())delay(25) }
                     }
                     if(pendingTitles.isNotEmpty()) {
                         val fallbackSummary=result.optString("summary").orEmpty()
                         if(socketReady) {
                             chatFallbackJob?.cancel()
                             chatFallbackJob=scope.launch {
-                                delay(4500L)
+                                delay(2800L)
                                 if(turn==userTurn.get()&&!closed&&state.value.textMode&&state.value.sending&&!state.value.answerComplete&&outputText.isBlank()) {
                                     settleChatCollectionFallback(turn,fallbackSummary)
                                 }
@@ -2406,7 +2460,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 tools.remove(key)
                 if (TalkPlayerConnection.current() == null && recommendationPool.isNotEmpty()) {
                     publishVoiceCards(turn, recommendationPool, recommendationCount)
-                    withTimeoutOrNull(1_200) { while (socketReady && !continuationIsIdle()) delay(25) }
+                    withTimeoutOrNull(350) { while (socketReady && !continuationIsIdle()) delay(25) }
                     val chosen = recommendationPool.take(recommendationCount.coerceIn(1, 16))
                     if (socketReady && result.optString("status") == "displayed_on_screen") {
                         recommendationLookup = false
@@ -2692,9 +2746,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val echo=!ownedFixture&&probability>=.35f&&duplexGate.isEcho(frame,probability)
             val recentlySpeaking=speaking||(lastSpeakingAt>0L&&SystemClock.elapsedRealtime()-lastSpeakingAt<350L)
             inputTurns.accept(frame,probability,echo,outputActive=recentlySpeaking&&!ownedFixture,
-                endSilenceMs=if(conversationContext.optJSONObject("activePlayer")?.has("id")==true)620 else 760,
+                endSilenceMs=if(conversationContext.optJSONObject("activePlayer")?.has("id")==true)440 else if(inputTurns.isNoisyEnvironment)420 else 500,
                 outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy else 0.0)
         }
+        val activeNow=inputTurns.active
+        if(state.value.userSpeaking!=activeNow)update{it.copy(userSpeaking=activeNow)}
         if(!decision.start&&!decision.end&&decision.frames.isEmpty())return
         scope.launch(Dispatchers.Main.immediate) { applyMicrophoneDecision(decision,probability,ticket,replay=ownedFixture,captureTicket=captureTicket) }
     }
@@ -2705,6 +2761,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 return
             }
             if(decision.start){
+                pendingTailPcm.clear()
                 val continuing=speechInputTurn==userTurn.get()&&speechInputText.isNotBlank()&&!state.value.answerComplete&&!speaking&&remoteSpeechEndedAt>0&&SystemClock.elapsedRealtime()-remoteSpeechEndedAt<450
                 val prefix=if(continuing)speechInputText else ""
                 val interrupted=speaking||generationOpen
@@ -2723,24 +2780,39 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 }
                 sendTurnContext(userOwned = true)
                 remoteSpeechActive=true;remoteActivitySeen=true;speechInputTurn=userTurn.get()
-                update{it.copy(phase="Listening")}
+                update{it.copy(phase="Listening",userSpeaking=true,bargeCount=if(interrupted)it.bargeCount+1 else it.bargeCount)}
                 if(interrupted)debugLocalBarges++
                 if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("start",SystemClock.elapsedRealtime()).put("barge",interrupted).put("probability",probability))
                 emit(JSONObject().put("realtimeInput",JSONObject().put("activityStart",JSONObject())))
             }
-            for(bytes in decision.frames) {
-                playerVoicePcm?.let { saved ->
-                    if (saved.size() + bytes.size <= 384_000) saved.write(bytes) else playerVoicePcm = null
+            if(decision.holdTail && !decision.end) {
+                for(bytes in decision.frames) {
+                    if(pendingTailPcm.size>=24)pendingTailPcm.removeFirst()
+                    pendingTailPcm.addLast(bytes)
                 }
-                emitPcm(bytes)
+            } else if(!decision.end) {
+                while(pendingTailPcm.isNotEmpty()) {
+                    val tail=pendingTailPcm.removeFirst()
+                    playerVoicePcm?.let { saved ->
+                        if (saved.size() + tail.size <= 384_000) saved.write(tail) else playerVoicePcm = null
+                    }
+                    emitPcm(tail)
+                }
+                for(bytes in decision.frames) {
+                    playerVoicePcm?.let { saved ->
+                        if (saved.size() + bytes.size <= 384_000) saved.write(bytes) else playerVoicePcm = null
+                    }
+                    emitPcm(bytes)
+                }
             }
             if(decision.end&&remoteSpeechActive){
+                pendingTailPcm.clear()
                 remoteSpeechActive=false;remoteSpeechEndedAt=SystemClock.elapsedRealtime()
-                update{it.copy(phase="Thinking")}
+                update{it.copy(phase="Thinking",userSpeaking=false)}
                 commitQuestion()
                 emit(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
                 queueStandaloneSpokenDiscovery()
-                answerDeadline.awaiting(if (playerSpeechReply.waiting) 4_000 else if(TalkPlayerConnection.current()==null)45_000 else 6_000)
+                answerDeadline.awaiting(if (playerSpeechReply.waiting) 2_400 else if(TalkPlayerConnection.current()==null)45_000 else 6_000)
                 if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("end",SystemClock.elapsedRealtime()))
             }
     }
@@ -2885,6 +2957,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             fun swapToSoftwareAec() {
                 if (echo === platformEcho) echo = null
                 runCatching { platformEcho.release() }
+                if (platformNoise != null) {
+                    if (noise === platformNoise) noise = null
+                    runCatching { platformNoise.release() }
+                }
                 if (echoProcessor == null && ticket == epoch && permitted) {
                     scope.launch(Dispatchers.IO) {
                         val fallback = TalkEchoProcessor.create()
@@ -2921,7 +2997,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         else track.setBufferSizeInFrames(2880)
         audioLease?.outputDevice?.let{device->runCatching{track.setPreferredDevice(device)}}
         track.setVolume(if(BuildConfig.DEBUG && debugDigitalSpeech)0f else if(ducked).25f else 1f)
-        outputEnvelope.clear();writtenSamples=0;primingFrom=0;primingBegan=0;debugRenderedBaseline=0;endOfAudio=false;outputEnergy=0.0
+        outputEnvelope.clear();writtenSamples=0;primingFrom=0;primingBegan=0;debugRenderedBaseline=0;endOfAudio=false;outputEnergy=0.0;outputProsody=TalkVoiceProsody.SILENT
         val buffer=AudioBuffer();val queue=buffer.chunks;audio=buffer
         outputJob = scope.launch(Dispatchers.IO) {
             try {for ((seq, bytes) in queue) {
@@ -2937,16 +3013,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     val wrote = synchronized(outputLock) {
                         if (!isActive || ticket != epoch || seq != sequence) -1
                         else if(awaitingInterrupt)0
-                        else runCatching { track.write(bytes, at, minOf(480, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);echoProcessor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
+                        else runCatching { track.write(bytes, at, minOf(1920, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);echoProcessor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
                     }
                     if (wrote < 0) {if(seq==sequence&&ticket==epoch&&isActive)withContext(Dispatchers.Main){disconnected(ticket,false)};break}
                     if (wrote == 0) { delay(5); continue }
                     at += wrote
                     if(primingBegan==0L)primingBegan=SystemClock.elapsedRealtime()
-                    // A bounded 120ms reservoir absorbs packet jitter; short
-                    // completed replies start immediately. Playback callbacks
-                    // never wait for network or research work.
-                    if(!awaitingInterrupt&&track.playState!=AudioTrack.PLAYSTATE_PLAYING && (writtenSamples-primingFrom>=2880||endOfAudio))
+                    // A tight 40ms buffer absorbs jitter while keeping speech onset near-instant.
+                    if(!awaitingInterrupt&&track.playState!=AudioTrack.PLAYSTATE_PLAYING && (writtenSamples-primingFrom>=960||endOfAudio))
                         synchronized(outputLock){if(seq==sequence&&ticket==epoch)runCatching{track.play()}}
                 }
                 } finally {buffer.writing=false}
@@ -2966,7 +3040,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     break
                 }
                 val rendered=track.playbackHeadPosition.toLong() and 0xffffffffL
-                outputEnergy=outputEnvelope.at(rendered)
+                val prosody=outputEnvelope.prosodyAt(rendered)
+                outputProsody=prosody
+                outputEnergy=prosody.rms.toDouble()
                 val attention=if(speaking)spokenAttention?.cardAt(rendered)else null
                 if(attention!=state.value.spokenCardKey)update{it.copy(spokenCardKey=attention)}
                 val plan=frameAttention
@@ -2999,7 +3075,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         if(missing>0){val silence=ByteArray(missing*2);val padded=track.write(silence,0,silence.size,AudioTrack.WRITE_NON_BLOCKING);if(padded>0){echoProcessor?.render(silence,0,padded);writtenSamples+=padded/2}}
                     }
                     if(!awaitingInterrupt&&writtenSamples>primingFrom&&track.playState!=AudioTrack.PLAYSTATE_PLAYING&&
-                        (endOfAudio||primingBegan>0&&SystemClock.elapsedRealtime()-primingBegan>=120))track.play()
+                        (endOfAudio||primingBegan>0&&SystemClock.elapsedRealtime()-primingBegan>=45))track.play()
                     if(debugFirstAudioAt==0L&&writtenSamples>0&&debugRenderedSamples>0)debugFirstAudioAt=SystemClock.elapsedRealtime()
                     if(speaking&&endOfAudio&&!buffer.writing&&queue.isEmpty&&(track.playbackHeadPosition.toLong() and 0xffffffffL)>=writtenSamples){
                         track.pause();primingFrom=writtenSamples;primingBegan=0;speaking=false;lastSpeakingAt=SystemClock.elapsedRealtime();spokenAttention=null
@@ -3046,7 +3122,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val energy=sqrt(sum/count)/32768.0
                 val processed=activeProcessor?.capture(samples,count,latency.milliseconds(track,record,writtenSamples,readSamples,count),readGeneration)
                 if(readGeneration!=captureGeneration)continue
-                if(!speaking&&SystemClock.elapsedRealtime()-meterAt>=50){meterAt=SystemClock.elapsedRealtime();update{it.copy(level=((if(muted)0.0 else energy)*12).toFloat().coerceIn(0f,1f))}}
+                if(!speaking&&SystemClock.elapsedRealtime()-meterAt>=50){
+                    meterAt=SystemClock.elapsedRealtime()
+                    val cleanEnergy=(energy-inputTurns.currentNoiseFloor*1.15).coerceAtLeast(0.0)
+                    update{it.copy(level=((if(muted)0.0 else cleanEnergy)*12).toFloat().coerceIn(0f,1f))}
+                }
                 if(muted)continue
                 // The socket queue also carries scene JPEGs. Its transport limit
                 // already bounds buffering without stopping microphone capture.
@@ -3077,6 +3157,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     fun selectVoice(voice:String) {
         if(voice !in VOICES||voice==state.value.voice||closed)return
         val oldSession=ephemeral?.optString("session")
+        TalkVoicePrewarm.clearPrepared()
         pauseSession();ephemeral=null;backendSession=null;resumeHandle=null
         update{it.copy(voice=voice,phase="Ready")}
         prefs.edit().putString("voice",voice).apply()
@@ -3155,7 +3236,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         // The wire owner can still be active after the neural gate queued End.
         // Conversely a queued Start that was never emitted owns no wire activity.
         if(remoteSpeechActive){
+            pendingTailPcm.clear()
             remoteSpeechActive=false;remoteSpeechEndedAt=SystemClock.elapsedRealtime()
+            update{it.copy(userSpeaking=false)}
             emit(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
             if(inputTurnActive&&!quietTurn)answerDeadline.awaiting(45000)
             if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("end",remoteSpeechEndedAt).put("reason",reason))
@@ -3168,6 +3251,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     fun setHistory(keep:Boolean){prefs.edit().putBoolean("keep-history",keep).apply();update{it.copy(keepHistory=keep)};if(keep)persistHistory()else prefs.edit().remove("history").remove("suggestions").remove("suggestions-at").apply()}
     fun clearHistory(){
         TalkConversationRoutes.clear()
+        TalkVoicePrewarm.clearPrepared()
         pauseSession()
         clearSceneObservations()
         history.clear();userTurn.incrementAndGet();chatId=java.util.UUID.randomUUID().toString();
@@ -3184,6 +3268,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         connectAttempt++
         initialAudio?.cancel();initialAudio=null
         openingSpeech.clear()
+        pendingTailPcm.clear()
         clearFrameAttention()
         speechToolJobs.values.toList().forEach{it.cancel()};speechToolJobs.clear()
         remoteSpeechActive=false;remoteActivitySeen=false;remoteSpeechEndedAt=0L;speechInputTurn=-1L;microphoneTurn=-1L;speechInputText="";joinSpeechInput=false

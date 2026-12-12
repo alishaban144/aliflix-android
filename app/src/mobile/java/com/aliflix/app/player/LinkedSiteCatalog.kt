@@ -183,9 +183,17 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
         val document=followPublicVoeRelay(page(url),url)
         val config=decodeVoeConfig(document)
         val source=config.optString("source").takeIf(::isNativeStreamUrl) ?: error("Video host has no stream")
+        val voeTitle = listOf(
+            config.optString("title"),
+            document.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(),
+            document.title(),
+        ).map(VideoReleaseParser::cleanWrapperNoise).firstOrNull {
+            it.isNotBlank() && VideoReleaseParser.looksInformativeReleaseName(it)
+        }.orEmpty()
         return NativePlaybackRequest(source,if(source.substringBefore('?').endsWith(".m3u8")) "application/x-mpegURL" else "video/mp4",
             document.location(),SerienstreamNativeCatalog.USER_AGENT,"",selection.media.title,position,false,
-            selectionJson=selection.nativeJson(),sourceSubtitleOptions=config.optJSONArray("captions")?.toString().orEmpty())
+            selectionJson=selection.nativeJson(),sourceSubtitleOptions=config.optJSONArray("captions")?.toString().orEmpty(),
+            detectedReleaseName=voeTitle)
     }
     companion object {
         private val titles=ConcurrentHashMap<String,String>()

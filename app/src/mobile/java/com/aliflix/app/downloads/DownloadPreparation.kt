@@ -523,7 +523,7 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     }
     val saved = playback.copy(subtitlesVtt = if (language.isBlank()) "" else vtt, subtitleLanguage = language.lowercase(),
         preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(), offlineDownloadId = playbackProgressKey(selection),
-        offlineAutoSubtitles = autoSubtitles)
+        offlineAutoSubtitles = autoSubtitles, releaseInfoJson = buildDownloadReleaseInfo(selection, playback, quality, audioTracks, audioIndex)?.toJson() ?: playback.releaseInfoJson)
     val size = estimatedDownloadQuality(quality, audioTracks, audioIndex)
     val keys = downloadStreamKeys(quality, audioTracks, audioIndex)
     val requestedKeys = when {
@@ -536,4 +536,40 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
         .setMimeType(playback.mimeType).setStreamKeys(requestedKeys)
         .setData(JSONObject().put("playback", saved.toJson()).put("quality", quality.label)
             .put("estimate", size.bytes).put("sizeEstimated", size.estimated).toString().toByteArray(Charsets.UTF_8)).build()
+}
+
+private fun buildDownloadReleaseInfo(
+    selection: PlaybackSelection,
+    playback: NativePlaybackRequest,
+    quality: DownloadQuality,
+    audioTracks: List<DownloadAudioTrack>,
+    audioIndex: Int?,
+): VideoReleaseInfo? {
+    val seed = VideoReleaseInspector.initialFromRequest(selection, playback)
+    val media = selection.media
+    val title = media.title.ifBlank { playback.title }
+    val year = media.year.take(4).toIntOrNull()
+    val season = if (media.type == MediaType.TV) selection.seasonNumber else null
+    val episode = if (media.type == MediaType.TV) selection.episodeNumber else null
+    val res = if (quality.height > 0) VideoReleaseParser.resolutionFromDimensions(0, quality.height) else ""
+    val sizeTag = VideoReleaseParser.formatSizeTag(estimatedDownloadQuality(quality, audioTracks, audioIndex).bytes)
+    val audioSpec = audioTracks.firstOrNull { it.index == audioIndex }?.label.orEmpty()
+    val parsedAudio = if (audioSpec.isNotBlank()) {
+        VideoReleaseParser.parseReleaseString(audioSpec, confidence = ReleaseConfidence.STREAM_DETECTED)
+    } else null
+    val fromQuality = VideoReleaseInfo(
+        title = title,
+        year = year,
+        season = season,
+        episode = episode,
+        resolution = res,
+        sourceType = if (playback.mimeType.contains("mpegurl", true)) "WEB" else "",
+        sizeTag = sizeTag,
+        audioCodec = parsedAudio?.audioCodec.orEmpty(),
+        audioChannels = parsedAudio?.audioChannels.orEmpty(),
+        audioObjectTag = parsedAudio?.audioObjectTag.orEmpty(),
+        confidence = ReleaseConfidence.STREAM_DETECTED,
+        sourceSignal = "download-prep",
+    ).takeIf { it.hasTechnicalSignals() }
+    return VideoReleaseParser.mergeReleaseInfo(seed, fromQuality)
 }

@@ -33,6 +33,8 @@ internal data class NativePlaybackRequest(
     val localThumbnailPath: String = "",
     val localFileName: String = "",
     val localFileSize: Long = 0L,
+    val detectedReleaseName: String = "",
+    val releaseInfoJson: String = "",
 ) {
     val isLocalMedia: Boolean get() = localMediaId.isNotBlank()
 
@@ -54,6 +56,8 @@ internal data class NativePlaybackRequest(
         if (localThumbnailPath.isNotBlank()) put("localThumbnailPath", localThumbnailPath)
         if (localFileName.isNotBlank()) put("localFileName", localFileName)
         if (localFileSize > 0L) put("localFileSize", localFileSize)
+        if (detectedReleaseName.isNotBlank()) put("detectedReleaseName", detectedReleaseName)
+        if (releaseInfoJson.isNotBlank()) put("releaseInfoJson", releaseInfoJson)
     }.toString()
 
     companion object {
@@ -85,6 +89,8 @@ internal data class NativePlaybackRequest(
                 json.optString("localThumbnailPath"),
                 json.optString("localFileName"),
                 json.optLong("localFileSize").coerceAtLeast(0L),
+                json.optString("detectedReleaseName"),
+                json.optString("releaseInfoJson"),
             )
         }
     }
@@ -192,20 +198,43 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
     (() => {
       if (window.__aliflixStreamDiscovery) return;
       window.__aliflixStreamDiscovery = true;
-      let master = null, variant = null, reportedUrl = '', reportedRank = 0;
+      let master = null, variant = null, reportedUrl = '', reportedRank = 0, releaseHint = '';
       const startedAt = Date.now();
       const isHls = url => /\.m3u8(?:[?#]|$)/i.test(String(url || ''));
+      const hasReleaseTags = text => /(?:2160p|1440p|1080p|720p|480p|webrip|web-?dl|bluray|bdrip|remux|x264|x265|hevc|10bit|ddp|dd\+|dts|atmos|galaxy|tigx|tgx|psa|mgb|rem-)/i.test(String(text || ''));
+      const pickReleaseHint = candidate => {
+        const clean = String(candidate || '').trim();
+        if (!clean || clean.length > 260) return;
+        if (hasReleaseTags(clean) && (!releaseHint || clean.length > releaseHint.length)) releaseHint = clean;
+      };
+      const inspectDisposition = header => {
+        if (!header) return;
+        const m = /filename\*?=(?:UTF-8''|utf-8'')?"?([^";\r\n]+)"?/i.exec(String(header));
+        if (m && m[1]) {
+          try { pickReleaseHint(decodeURIComponent(m[1])); } catch (_) { pickReleaseHint(m[1]); }
+        }
+      };
+      const inspectDocHints = () => {
+        try {
+          pickReleaseHint(document.title);
+          const og = document.querySelector('meta[property="og:title"]');
+          if (og) pickReleaseHint(og.getAttribute('content'));
+        } catch (_) {}
+      };
+      inspectDocHints();
       const reportStream = (url, mimeType, rank) => {
         const clean = String(url || '');
         if (!/^https?:\/\//i.test(clean) || rank < reportedRank ||
             (rank === reportedRank && clean === reportedUrl)) return;
+        inspectDocHints();
         reportedRank = rank;
         reportedUrl = clean;
         const stream = {
           url: clean,
           mimeType: mimeType || 'application/x-mpegURL',
           referer: location.href,
-          manifestKind: rank === 3 ? 'master' : rank === 2 ? 'variant' : 'direct'
+          manifestKind: rank === 3 ? 'master' : rank === 2 ? 'variant' : 'direct',
+          releaseHint: releaseHint || ''
         };
         const bridge = window.AliflixPlaybackProgress;
         if (bridge && typeof bridge.postMessage === 'function') {
@@ -226,12 +255,26 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
           variant = url;
         }
       };
+      const inspectJsonHints = text => {
+        if (typeof text !== 'string' || text.length > 262144) return;
+        const trimmed = text.trimStart();
+        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
+        const matches = text.match(/"(?:fileName|filename|releaseName|release_name|file_title|title)"\s*:\s*"([^"\\]{4,220})"/gi);
+        if (!matches) return;
+        for (let i = 0; i < Math.min(matches.length, 6); i++) {
+          const inner = matches[i].replace(/^"[^"]+"\s*:\s*"/, '').replace(/"$/, '');
+          pickReleaseHint(inner);
+        }
+      };
       const originalFetch = window.fetch;
       if (originalFetch) window.fetch = function(...args) {
         return originalFetch.apply(this, args).then(response => {
+          inspectDisposition(response.headers.get('content-disposition'));
           const type = response.headers.get('content-type') || '';
           if (/mpegurl/i.test(type) || isHls(response.url)) {
             response.clone().text().then(text => remember(response.url, text)).catch(() => {});
+          } else if (/json/i.test(type)) {
+            response.clone().text().then(inspectJsonHints).catch(() => {});
           }
           return response;
         });
@@ -240,8 +283,11 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
       XMLHttpRequest.prototype.open = function(...args) {
         this.addEventListener('load', () => {
           try {
-            if (this.responseType === '' || this.responseType === 'text') remember(this.responseURL, this.responseText);
-            else if (this.responseType === 'arraybuffer' && this.response?.byteLength < 2097152)
+            inspectDisposition(this.getResponseHeader && this.getResponseHeader('content-disposition'));
+            if (this.responseType === '' || this.responseType === 'text') {
+              remember(this.responseURL, this.responseText);
+              inspectJsonHints(this.responseText);
+            } else if (this.responseType === 'arraybuffer' && this.response?.byteLength < 2097152)
               remember(this.responseURL, new TextDecoder().decode(this.response));
           } catch (_) {}
         }, {once: true});
@@ -249,12 +295,13 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
       };
       window.__aliflixNativeStream = video => {
         if (video?.mediaKeys) return null;
-        if (master) return {url:master, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'master'};
+        inspectDocHints();
+        if (master) return {url:master, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'master', releaseHint:releaseHint || ''};
         const src = video ? (video.currentSrc || video.src) : '';
-        if (variant) return {url:variant, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'variant'};
+        if (variant) return {url:variant, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'variant', releaseHint:releaseHint || ''};
         if (/^https?:\/\//i.test(src)) return {
           url:src, mimeType:isHls(src) ? 'application/x-mpegURL' : 'video/mp4',
-          referer:location.href, manifestKind:isHls(src) ? 'variant' : 'direct'
+          referer:location.href, manifestKind:isHls(src) ? 'variant' : 'direct', releaseHint:releaseHint || ''
         };
         return null;
       };

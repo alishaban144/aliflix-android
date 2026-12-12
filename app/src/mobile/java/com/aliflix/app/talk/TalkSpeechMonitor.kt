@@ -8,7 +8,7 @@ import com.aliflix.app.player.SileroSpeechSession
 internal class TalkSpeechMonitor(context:Context,private val onFrame:(ByteArray,Float,Long,Boolean)->Unit):AutoCloseable {
     // Inference runs on the independent capture dispatcher, never the renderer.
     // No asynchronous probability can be applied to a different microphone frame.
-    private val detector=SileroSpeechSession(context.assets.open("silero-vad-8k.onnx").use{it.readBytes()})
+    private val detector=SileroSpeechSession(loadModelBytes(context))
     private val frame=ByteArray(1024)
     private var count=0
     private var closed=false
@@ -30,4 +30,14 @@ internal class TalkSpeechMonitor(context:Context,private val onFrame:(ByteArray,
     }
     @Synchronized fun reset(){if(!closed){detector.reset();frame.fill(0);count=0;frameGeneration=Long.MIN_VALUE}}
     @Synchronized override fun close(){if(!closed){closed=true;detector.close();frame.fill(0);count=0}}
+
+    companion object {
+        @Volatile private var cachedModelBytes: ByteArray? = null
+        fun loadModelBytes(context: Context): ByteArray =
+            cachedModelBytes ?: synchronized(this) {
+                cachedModelBytes ?: context.assets.open("silero-vad-8k.onnx").use { it.readBytes() }.also {
+                    cachedModelBytes = it
+                }
+            }
+    }
 }

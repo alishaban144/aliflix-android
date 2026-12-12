@@ -141,4 +141,45 @@ class TalkInputTurnGateTest {
   val outSpeechRms=rms(speech)
   assertTrue("Expected > 90% 1kHz speech preserved, ratio=${outSpeechRms/inSpeechRms}",outSpeechRms/inSpeechRms>0.90)
  }
+
+ @Test fun loudNoiseFloorAndDistantTvSpeechSettleQuicklyInsteadOfHangingTurn() {
+  val gate = TalkInputTurnGate()
+  fun tone(amplitude: Double): ByteArray = ByteArray(1024).also { b ->
+   val s = (amplitude * 32767.0).toInt().coerceIn(-32768, 32767)
+   for (i in b.indices step 2) {
+    b[i] = s.toByte()
+    b[i + 1] = (s shr 8).toByte()
+   }
+  }
+  // High ambient restaurant/traffic floor (~0.09 RMS, above old 0.045 ceiling).
+  val loudNoise = tone(0.09)
+  repeat(50) { assertFalse(gate.accept(loudNoise, 0.25f, echo = false).start) }
+  assertTrue("Noise floor should track above 0.045 (got ${gate.currentNoiseFloor})", gate.currentNoiseFloor > 0.06)
+
+  // Near-field speaker talks at 0.24 RMS -> opens cleanly in 96ms.
+  val nearSpeech = tone(0.24)
+  repeat(2) { assertFalse(gate.accept(nearSpeech, 0.90f, echo = false, endSilenceMs = 420).start) }
+  assertTrue(gate.accept(nearSpeech, 0.90f, echo = false, endSilenceMs = 420).start)
+  repeat(12) { gate.accept(nearSpeech, 0.90f, echo = false, endSilenceMs = 420) }
+
+  // User stops, while background TV/cafe chatter (~0.080 RMS, 0.65 prob) + single transient spike continues.
+  var sawHoldTail = false
+  var endedAt = -1
+  val distantTv = tone(0.080)
+  for (step in 0 until 24) {
+   val d = if (step == 6) {
+    // Single marginal 32ms noise spike during silence pause must NOT reset quietMs in noisy room.
+    gate.accept(tone(0.11), 0.62f, echo = false, endSilenceMs = 420)
+   } else {
+    gate.accept(distantTv, 0.65f, echo = false, endSilenceMs = 420)
+   }
+   if (d.holdTail) sawHoldTail = true
+   if (d.end) {
+    endedAt = step
+    break
+   }
+  }
+  assertTrue("Expected tail-silence hold before turn end", sawHoldTail)
+  assertTrue("Turn must end promptly in noisy room (ended at frame $endedAt)", endedAt in 12..16)
+ }
 }

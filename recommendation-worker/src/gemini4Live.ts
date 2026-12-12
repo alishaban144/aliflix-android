@@ -232,7 +232,7 @@ export async function raceGemini4LiveAcrossKeys<T>(
   timeoutMs: number,
   inputTokens: number,
   runAttempt: (socket: WebSocket, attemptSignal: AbortSignal) => Promise<T>,
-  hedgeDelayMs = 500,
+  hedgeDelayMs = 250,
 ): Promise<{ data: T; keySlot: GeminiKeySlot }> {
   if (!hasGeminiCredentials(env)) {
     throw new Gemini4LiveError('LIVE_UNAVAILABLE', 503, 'Gemini credentials not configured');

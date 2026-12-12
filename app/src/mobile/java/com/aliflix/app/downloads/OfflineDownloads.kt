@@ -23,8 +23,23 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
 
-internal data class SavedDownload(val download: Download, val playback: NativePlaybackRequest, val quality: String, val estimate: Long,
-    val downloadedBytes: Long = download.bytesDownloaded, val percent: Float = download.percentDownloaded) {
+internal data class SavedDownload(
+    val download: Download,
+    val playback: NativePlaybackRequest,
+    val quality: String,
+    val estimate: Long,
+    val downloadedBytes: Long = download.bytesDownloaded,
+    val percent: Float = download.percentDownloaded,
+    val releaseInfo: VideoReleaseInfo? = VideoReleaseInfo.fromJson(playback.releaseInfoJson)
+        ?: playback.detectedReleaseName.takeIf { VideoReleaseParser.looksInformativeReleaseName(it) }?.let {
+            VideoReleaseParser.parseReleaseString(
+                raw = it,
+                fallbackTitle = playback.title,
+                confidence = ReleaseConfidence.EXACT_SOURCE,
+                sourceSignal = "provider-title",
+            )
+        },
+) {
     val id get() = download.request.id
     val selection get() = nativeSelection(playback.selectionJson)
 }
@@ -68,7 +83,11 @@ internal class OfflineDownloads private constructor(val context: Context) {
                 refresh()
             }
             override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
-                preferences.edit().remove("error:${download.request.id}").apply(); refresh()
+                preferences.edit()
+                    .remove("error:${download.request.id}")
+                    .remove("release:${download.request.id}")
+                    .apply()
+                refresh()
             }
         })
         // Media3's index restores completed and interrupted downloads after process death.
@@ -91,7 +110,11 @@ internal class OfflineDownloads private constructor(val context: Context) {
                 val d = cursor.download
                 runCatching {
                     val json = JSONObject(String(d.request.data, Charsets.UTF_8))
-                    SavedDownload(d, NativePlaybackRequest.fromJson(json.getString("playback")), json.optString("quality"), json.optLong("estimate"))
+                    val playback = NativePlaybackRequest.fromJson(json.getString("playback"))
+                    val cachedRelease = VideoReleaseInfo.fromJson(preferences.getString("release:${d.request.id}", null))
+                    val baseSaved = SavedDownload(d, playback, json.optString("quality"), json.optLong("estimate"))
+                    val mergedRelease = VideoReleaseParser.mergeReleaseInfo(baseSaved.releaseInfo, cachedRelease)
+                    if (mergedRelease != baseSaved.releaseInfo) baseSaved.copy(releaseInfo = mergedRelease) else baseSaved
                 }.getOrNull()?.let(::add)
             }
         } } }.getOrDefault(emptyList())
@@ -102,7 +125,36 @@ internal class OfflineDownloads private constructor(val context: Context) {
             } ?: saved }.sortedByDescending { it.download.startTimeMs }
             loaded.value = true
         }
+        enrichOfflineReleases(values)
     } } }
+
+    private fun enrichOfflineReleases(values: List<SavedDownload>) {
+        val candidates = values.filter { saved ->
+            saved.download.state == Download.STATE_COMPLETED &&
+                (saved.releaseInfo == null || saved.releaseInfo.confidence == ReleaseConfidence.STREAM_DETECTED) &&
+                preferences.getString("release:${saved.id}", null) == null
+        }
+        if (candidates.isEmpty()) return
+        scope.launch {
+            var anyUpdated = false
+            for (saved in candidates) {
+                val probed = runCatching {
+                    VideoReleaseInspector.inspectOfflineDownload(saved, offlineFactory())
+                }.getOrNull() ?: continue
+                preferences.edit().putString("release:${saved.id}", probed.toJson()).apply()
+                anyUpdated = true
+            }
+            if (anyUpdated) {
+                withContext(Dispatchers.Main.immediate) {
+                    entries.value = entries.value.map { item ->
+                        val cached = VideoReleaseInfo.fromJson(preferences.getString("release:${item.id}", null))
+                        val merged = VideoReleaseParser.mergeReleaseInfo(item.releaseInfo, cached)
+                        if (merged != null && merged != item.releaseInfo) item.copy(releaseInfo = merged) else item
+                    }
+                }
+            }
+        }
+    }
 
     fun completed(selection: PlaybackSelection): SavedDownload? = entries.value.firstOrNull {
         it.id == playbackProgressKey(selection) && it.download.state == Download.STATE_COMPLETED

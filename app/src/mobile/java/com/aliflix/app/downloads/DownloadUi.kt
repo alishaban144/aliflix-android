@@ -852,6 +852,15 @@ private suspend fun DownloadOption.pickerRequest(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                saved.releaseInfo?.digitalTags()?.takeIf { it.isNotEmpty() }?.let { tags ->
+                                    Text(
+                                        text = tags.joinToString(" · "),
+                                        color = AliflixContentTertiary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             AliflixIconButton(
                                 onClick = { menuSaved = saved },
@@ -977,6 +986,11 @@ private fun AliflixDownloadActionSheet(
         }
         if (saved.quality.isNotBlank()) add(saved.quality)
         if (saved.downloadedBytes > 0L) add(downloadSize(saved.downloadedBytes))
+        saved.releaseInfo?.let { rel ->
+            if (rel.bitDepth.isNotBlank()) add(rel.bitDepth)
+            if (rel.dynamicRange.isNotBlank()) add(rel.dynamicRange)
+            if (rel.videoCodec.isNotBlank()) add(rel.videoCodec)
+        }
         if (dateLabel.isNotBlank()) add(dateLabel)
     }.joinToString(" · ")
 

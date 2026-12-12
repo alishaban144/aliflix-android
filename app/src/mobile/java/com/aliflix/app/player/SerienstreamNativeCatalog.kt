@@ -158,10 +158,18 @@ internal object SerienstreamNativeCatalog {
         val config = decodeVoeConfig(document)
         val stream = config.optString("source").takeIf(::isNativeStreamUrl)
             ?: error("VOE did not expose a playable stream")
+        val voeTitle = listOf(
+            config.optString("title"),
+            document.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(),
+            document.title(),
+        ).map(VideoReleaseParser::cleanWrapperNoise).firstOrNull {
+            it.isNotBlank() && VideoReleaseParser.looksInformativeReleaseName(it)
+        }.orEmpty()
         // Preserve the multivariant master, subtitles and embedded audio exactly as supplied by the host.
         NativePlaybackRequest(stream, if (stream.substringBefore('?').endsWith(".m3u8")) "application/x-mpegURL" else "video/mp4",
             document.location(), USER_AGENT, "", selection.media.title, positionMs, false,
-            selectionJson = selection.nativeJson(), sourceSubtitleOptions = config.optJSONArray("captions")?.toString().orEmpty())
+            selectionJson = selection.nativeJson(), sourceSubtitleOptions = config.optJSONArray("captions")?.toString().orEmpty(),
+            detectedReleaseName = voeTitle)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
             currentCoroutineContext().ensureActive()

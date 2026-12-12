@@ -75,6 +75,9 @@ import kotlin.math.roundToInt
     var dragY by rememberSaveable { mutableFloatStateOf(0f) }
     var panelHeight by remember { mutableIntStateOf(0) }
     var dragging by remember { mutableStateOf(false) }
+    var dragVelocityX by remember { mutableFloatStateOf(0f) }
+    var glideBank by remember { mutableFloatStateOf(0f) }
+    val dragLookOffset = remember { mutableStateOf<Offset?>(null) }
     val density = LocalDensity.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -85,6 +88,53 @@ import kotlin.math.roundToInt
     val observedActivity = talkOrbActivity(state, typing && !state.sending)
     val activity = if (capturing && observedActivity == TalkOrbActivity.CONNECT) TalkOrbActivity.LISTEN else observedActivity
     val appearance = remember(activity) { talkOrbAppearance(activity) }
+    val lastUserLine = remember(state.lines) { state.lines.lastOrNull { it.role == "user" }?.text.orEmpty() }
+    val lastAssistantLine = remember(state.lines) { state.lines.lastOrNull { it.role == "assistant" }?.text.orEmpty() }
+    val emotionState = remember(activity, state.userSpeaking, lastUserLine, lastAssistantLine, state.cards.visible.size) {
+        TalkOrbEmotionAnalyzer.classify(
+            activity = activity,
+            userSpeaking = state.userSpeaking,
+            userText = lastUserLine,
+            assistantText = lastAssistantLine,
+            cardCount = state.cards.visible.size,
+            idleSeconds = 0f,
+        )
+    }
+    var playerBeat by remember { mutableStateOf(TalkOrbBeat.NONE) }
+    var playerBeatSeq by remember { mutableIntStateOf(0) }
+    var prevPlayerActivity by remember { mutableStateOf(activity) }
+    var prevPlayerBarge by remember { mutableIntStateOf(state.bargeCount) }
+    LaunchedEffect(activity, state.bargeCount, emotionState.beat) {
+        val next = when {
+            state.bargeCount > prevPlayerBarge -> TalkOrbBeat.BARGE_IN
+            prevPlayerActivity in setOf(TalkOrbActivity.THINK, TalkOrbActivity.RECALL, TalkOrbActivity.OBSERVE) &&
+                activity == TalkOrbActivity.SPEAK -> TalkOrbBeat.AHA
+            emotionState.beat != TalkOrbBeat.NONE -> emotionState.beat
+            else -> null
+        }
+        prevPlayerActivity = activity
+        prevPlayerBarge = state.bargeCount
+        if (next != null) {
+            playerBeat = next
+            playerBeatSeq++
+        }
+    }
+    LaunchedEffect(dragging, motion) {
+        if (!dragging) {
+            if (!motion) {
+                dragVelocityX = 0f
+                glideBank = 0f
+                dragLookOffset.value = null
+                return@LaunchedEffect
+            }
+            dragLookOffset.value = null
+            while (kotlin.math.abs(dragVelocityX) > 0.25f) {
+                kotlinx.coroutines.delay(16L)
+                dragVelocityX *= 0.80f
+            }
+            dragVelocityX = 0f
+        }
+    }
     val openingLine = remember(state.conversationId, opened) { state.lines.size }
     val lastUser = state.lines.indexOfLast { it.role == "user" }
     val currentLines = state.lines.drop(maxOf(openingLine,lastUser))
@@ -194,6 +244,7 @@ import kotlin.math.roundToInt
             val duration = (330 + 115 * distance / (2 * radius)).roundToInt().coerceIn(420,990)
             hasSceneTravel = true
             glide.snapTo(0f)
+            var prevPoint = from
             glide.animateTo(1f,keyframes {
                 durationMillis = duration
                 0f at 0 using LinearOutSlowInEasing
@@ -201,8 +252,13 @@ import kotlin.math.roundToInt
                 .82f at (duration * .70f).roundToInt() using LinearOutSlowInEasing
                 1f at duration
             }) {
-                orbCenter = talkOrbGlidePoint(from,control,destination,value)
+                val pt = talkOrbGlidePoint(from,control,destination,value)
+                val stepDx = pt.x - prevPoint.x
+                prevPoint = pt
+                glideBank = (stepDx * 0.45f).coerceIn(-7f, 7f)
+                orbCenter = pt
             }
+            glideBank = 0f
             if(target==null)hasSceneTravel=false
         }
         val downStart=if(roomLeft)orbY else orbY+orbPixels+gap
@@ -257,34 +313,56 @@ import kotlin.math.roundToInt
         }
         // Clip the interaction layer too: clipping only the halo Canvas leaves
         // Compose's bounded pressed indication as a visible rectangular square.
+        val animatedDragBank by animateFloatAsState(
+            targetValue = if (motion) (dragVelocityX * 0.35f).coerceIn(-10f, 10f) + glideBank else 0f,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "player-orb-bank",
+        )
         Box(Modifier.absoluteOffset {
             val center=if(dragging || !hasSceneTravel)home else orbCenter
             val drift=if(motion && connected && !controls && !typing && !dragging && !speaking && !hasSceneTravel)
                 kotlin.math.sin(floatClock.value * .94f) * floatDistance else 0f
             IntOffset((center.x.coerceIn(viewport.left,viewport.right)-radius).roundToInt(),
                 ((center.y+drift).coerceIn(viewport.top,viewport.bottom)-radius).roundToInt())
+        }.graphicsLayer {
+            rotationZ = animatedDragBank
         }.then(orbTransition).size(orbSize).clip(CircleShape).testTag("talk-player-orb-container").measured("player-orb").then(
             if (!opened) Modifier else Modifier.semantics {
             contentDescription="Talk controls";stateDescription=appearance.label
             customActions=listOf(CustomAccessibilityAction("Move to other side") { dragX=if(orbX>maxX/2)-maxX else 0f;true })
-        }.clickable(role=Role.Button,onClickLabel=if(controls)"Collapse conversation" else "Expand conversation") { controls=!controls;if(!controls)returnToVoice() }
+        }.clickable(role=Role.Button,onClickLabel=if(controls)"Collapse conversation" else "Expand conversation") {
+            controls=!controls
+            if(!controls)returnToVoice()
+            playerBeat = TalkOrbBeat.PLAYFUL_WINK
+            playerBeatSeq++
+        }
             .pointerInput(maxX,maxY,top) {
                 detectDragGestures(
-                    onDragStart={controls=false;dragging=true},
-                    onDragEnd={dragging=false},
-                    onDragCancel={dragging=false},
+                    onDragStart={controls=false;dragging=true;dragVelocityX=0f},
+                    onDragEnd={dragging=false;dragLookOffset.value=null},
+                    onDragCancel={dragging=false;dragLookOffset.value=null},
                 ) { change,delta ->
                     change.consume()
                     dragX=(dragX+delta.x).coerceIn(-maxX,0f)
                     dragY=(dragY+delta.y).coerceIn(-top,maxY-top)
+                    dragVelocityX = (dragVelocityX * 0.65f + delta.x * 0.55f).coerceIn(-35f, 35f)
+                    dragLookOffset.value = Offset(
+                        (orbX + radius + delta.x * 18f) + overlayRootOrigin.x,
+                        (orbY + radius + delta.y * 18f) + overlayRootOrigin.y,
+                    )
                 }
             })) {
             TalkLiveOrb(state.phase,{session.state.value.level},motion,Modifier.fillMaxSize().testTag("talk-player-orb"),activity=activity,tracker=tracker,
-                attention=target?.center?.plus(overlayRootOrigin),
+                attention=dragLookOffset.value ?: target?.center?.plus(overlayRootOrigin),
                 sceneFocus=target!=null,faceFloat=false,
                 compactHalo=true, haloReady=!typing && (connected && talkVoiceHaloReady(state) || capturing),
                 eyesClosed=!opened,blinkOnConnect=capturing,
-                playerThinking=thinking)
+                playerThinking=thinking,
+                emotionState=emotionState,
+                userSpeaking=state.userSpeaking,
+                prosody=session::currentOutputProsody,
+                activeBeat=playerBeat,
+                beatSeq=playerBeatSeq)
         }
     }
 }

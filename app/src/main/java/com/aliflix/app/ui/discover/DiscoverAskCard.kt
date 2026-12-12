@@ -38,6 +38,13 @@ import kotlin.math.sin
 internal fun DiscoverAskCard(touchTracker: DiscoverTouchTracker = remember { DiscoverTouchTracker() }) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val haptic = LocalHapticFeedback.current
+    LaunchedEffect(Unit) {
+        runCatching {
+            Class.forName("com.aliflix.app.talk.TalkVoicePrewarm")
+                .getMethod("warmDiscover", android.content.Context::class.java)
+                .invoke(null, context)
+        }
+    }
     AliflixSurface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Small)
             .then(Modifier.clickable {

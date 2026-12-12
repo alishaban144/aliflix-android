@@ -65,6 +65,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private var talkConnectTextMode: Boolean? = null
     private var talkSceneJob: Job? = null
     private var talkPreparationJob: Job? = null
+    private var releaseInspectionJob: Job? = null
+    private var inspectedReleaseRequestId: String? = null
+    private var lastTrackReleaseSignature: String? = null
     private var talkVideoBounds by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
     private var talkCaptionBounds by mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
     internal val talkTouches = com.aliflix.app.ui.discover.DiscoverTouchTracker()
@@ -1922,7 +1925,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         // Server lists are per title and per episode, so never reuse a stale browse result.
         discoveryJob?.cancel()
         discoveredServers.clear()
-        ui = ui.copy(providerDiscovery = ProviderServerDiscovery())
+        ui = ui.copy(providerDiscovery = ProviderServerDiscovery(), videoReleaseInfo = null)
         recordCurrentProgress(urgent = true)
         val startingSource = current.source
         val active = NativePlaybackService.activeRequest?.selectionJson?.let { runCatching { nativeSelection(it) }.getOrNull() }
@@ -2373,11 +2376,16 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
 
     private fun startNative(request: NativePlaybackRequest): String {
         invalidateSubtitleWork()
+        releaseInspectionJob?.cancel(); releaseInspectionJob = null
+        inspectedReleaseRequestId = null; lastTrackReleaseSignature = null
         subtitleCatalogueJob?.cancel()
         subtitleCatalogueKey = null
         localSubtitleTitleSearchJob?.cancel()
         subtitleDelayCommit?.cancel()
-        ui = ui.copy(subtitleCatalogueLoading = false)
+        ui = ui.copy(
+            subtitleCatalogueLoading = false,
+            videoReleaseInfo = VideoReleaseInspector.initialFromRequest(selection, request),
+        )
         automaticAttemptKey = null
         selection = runCatching { nativeSelection(request.selectionJson) }.getOrNull() ?: selection
         updateSelectionUi()
@@ -2667,9 +2675,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 val mergedTracks = (defaultResult.getOrDefault(emptyList()) + langResult?.getOrNull().orEmpty())
                     .distinctBy { it.downloadToken.ifBlank { "${it.id}:${it.languageCode}:${it.releaseName}" } }
                 if (defaultResult.isSuccess || langResult?.isSuccess == true) subtitleCatalogueKey = owner
+                val hashTrack = mergedTracks.firstOrNull { it.hashMatched && it.releaseName.isNotBlank() }
+                val updatedRelease = if (hashTrack != null) {
+                    VideoReleaseInspector.corroborateFromVerifiedSubtitle(ui.videoReleaseInfo, current, hashTrack)
+                } else ui.videoReleaseInfo
                 ui = ui.copy(
                     subtitleCatalogueLoading = false,
                     subtitleTracks = normalizeMobileSubtitleTracks(ui.subtitleTracks + mergedTracks),
+                    videoReleaseInfo = updatedRelease,
                 )
             }
         }
@@ -2949,8 +2962,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         }.orEmpty() }
                         originals.await() to external.await()
                     }
-                    val originalCandidates = mobileSubtitleCandidates(catalogues.first, language, current.seasonNumber, current.episodeNumber, current.media.title)
-                    val externalCandidates = mobileSubtitleCandidates(catalogues.second, language, current.seasonNumber, current.episodeNumber, current.media.title)
+                    val hintName = ui.videoReleaseInfo?.displayReleaseName()?.ifBlank { current.media.title } ?: current.media.title
+                    val originalCandidates = mobileSubtitleCandidates(catalogues.first, language, current.seasonNumber, current.episodeNumber, hintName)
+                    val externalCandidates = mobileSubtitleCandidates(catalogues.second, language, current.seasonNumber, current.episodeNumber, hintName)
                     val primary = if (current.source.identity == MobilePlaybackProvider.FLIXER) originalCandidates else externalCandidates
                     val secondary = if (current.source.identity == MobilePlaybackProvider.FLIXER) externalCandidates else originalCandidates
                     val candidates = interleaveSubtitleCandidates(
@@ -3092,9 +3106,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             val searchStart = if (originals.size < 4) CoroutineStart.DEFAULT else CoroutineStart.LAZY
             fun rankedTracks(tracks: List<SubtitleTrack>): List<SubtitleTrack> {
                 val current = syncSelection
+                val hintName = ui.videoReleaseInfo?.displayReleaseName()?.ifBlank { current?.media?.title.orEmpty() }
+                    ?: current?.media?.title.orEmpty()
                 return rankCompleteSubtitleCandidates(mobileSubtitleCandidates(
                     normalizeMobileSubtitleTracks(tracks), canonicalCaption, current?.seasonNumber,
-                    current?.episodeNumber, current?.media?.title.orEmpty(),
+                    current?.episodeNumber, hintName,
                 ), videoFrameRate)
             }
             fun findTracks(search: suspend (PlaybackSelection) -> List<SubtitleTrack>) = async(start = searchStart) {
@@ -3408,12 +3424,13 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     ui.subtitleTracks + flixerJob.await() + remoteJobs.flatMap { it.await() },
                                 )
                                 refLangPool.flatMap { langCode ->
+                                    val hintName = ui.videoReleaseInfo?.displayReleaseName()?.ifBlank { currentSel.media.title } ?: currentSel.media.title
                                     val pool = mobileSubtitleCandidates(
                                         combined,
                                         langCode,
                                         currentSel.seasonNumber,
                                         currentSel.episodeNumber,
-                                        currentSel.media.title,
+                                        hintName,
                                     )
                                     rankCompleteSubtitleCandidates(pool, videoFrameRate)
                                 }
@@ -3670,6 +3687,16 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         "AliflixAudioSync",
                         "synced:key=$effectiveKey,reason=${finalResult.reason},offset=${correction.offset},rate=${correction.rate},switched=${switchedTrack != null}",
                     )
+                    val matchedTrack = switchedTrack ?: ui.activeSubtitleTrack
+                    val corroboratedRelease = if (matchedTrack != null) {
+                        VideoReleaseInspector.corroborateFromVerifiedSubtitle(
+                            current = ui.videoReleaseInfo,
+                            selection = selection,
+                            track = matchedTrack,
+                            offsetSeconds = correction.offset,
+                            rate = correction.rate,
+                        )
+                    } else ui.videoReleaseInfo
                     ui = ui.copy(
                         audioSyncState = "Synced",
                         audioSyncApplied = true,
@@ -3677,6 +3704,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         audioSyncProgress = null,
                         audioSyncMessage = null,
                         audioSyncRemainingSeconds = null,
+                        videoReleaseInfo = corroboratedRelease,
                         message = if (!subtitleSheetVisible) "Synced $summary" else ui.message,
                     )
                 } else {
@@ -3955,6 +3983,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         ui = ui.copy(external = external, revision = ui.revision + 1,
             ready = ui.ready || (ui.stage == null && current.playbackState == Player.STATE_READY),
             title = selection?.media?.title ?: current.mediaMetadata.title?.toString().orEmpty().ifBlank { "Aliflix" })
+        silentlyInspectReleaseMetadata(current)
         if (ui.ready && preparation?.isActive != true && allowAutomaticSubtitles()) {
             val selected = selection
             val language = selectedSubtitleLanguage()
@@ -3968,6 +3997,59 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
         if (!NativePlaybackService.handlesCineJoyRecovery && (current.playerError != null || NativePlaybackService.cineJoyRecoveryExhausted) && preparation?.isActive != true && ui.error == null) {
             if (selection != null) recover() else ui = ui.copy(error = "This stream couldn't play. Choose the title again to get a fresh stream.")
+        }
+    }
+
+    private fun silentlyInspectReleaseMetadata(current: Player) {
+        val activeRequestId = NativePlaybackService.activeRequestId ?: return
+        val activeRequest = NativePlaybackService.activeRequest ?: return
+        val currentSelection = selection
+        val durationMs = current.duration.takeIf { it > 0L } ?: 0L
+        val sig = buildString {
+            append(activeRequestId).append('|').append(current.videoSize.width).append('x').append(current.videoSize.height)
+            current.currentTracks.groups.forEach { group ->
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        val f = group.getTrackFormat(i)
+                        append('|').append(group.type).append(':').append(f.width).append('x').append(f.height)
+                            .append(':').append(f.codecs).append(':').append(f.sampleMimeType)
+                            .append(':').append(f.channelCount).append(':').append(f.colorInfo?.colorTransfer)
+                    }
+                }
+            }
+        }
+        if (sig != lastTrackReleaseSignature) {
+            lastTrackReleaseSignature = sig
+            val fromTracks = VideoReleaseInspector.fromMedia3Tracks(
+                selection = currentSelection,
+                request = activeRequest,
+                tracks = current.currentTracks,
+                mediaMetadata = current.mediaMetadata,
+                durationMs = durationMs,
+            )
+            val merged = VideoReleaseParser.mergeReleaseInfo(ui.videoReleaseInfo, fromTracks)
+            if (merged != null && merged != ui.videoReleaseInfo) {
+                ui = ui.copy(videoReleaseInfo = merged)
+            }
+        }
+        if (inspectedReleaseRequestId != activeRequestId) {
+            inspectedReleaseRequestId = activeRequestId
+            releaseInspectionJob?.cancel()
+            releaseInspectionJob = lifecycleScope.launch {
+                val probed = VideoReleaseInspector.inspectStreamBackground(
+                    context = this@NativePlayerActivity,
+                    selection = currentSelection,
+                    request = activeRequest,
+                    current = ui.videoReleaseInfo,
+                    durationMs = durationMs,
+                )
+                if (NativePlaybackService.activeRequestId == activeRequestId && probed != null) {
+                    val merged = VideoReleaseParser.mergeReleaseInfo(ui.videoReleaseInfo, probed)
+                    if (merged != null && merged != ui.videoReleaseInfo) {
+                        ui = ui.copy(videoReleaseInfo = merged)
+                    }
+                }
+            }
         }
     }
 
@@ -4015,6 +4097,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         super.onStop()
     }
     override fun onDestroy() {
+        releaseInspectionJob?.cancel()
         if (talkCreated) talkVoice.close()
         subtitleCatalogueJob?.cancel()
         subtitleDelayCommit?.cancel()

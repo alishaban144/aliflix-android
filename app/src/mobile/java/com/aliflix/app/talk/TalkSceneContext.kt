@@ -5,7 +5,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Ephemeral evidence from the player's video surface, never the app window or camera. */
-data class TalkSceneFrame(val seconds: Double, val jpeg: ByteArray)
+data class TalkSceneFrame(val seconds: Double, val jpeg: ByteArray) {
+    val encodedBase64: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        Base64.encodeToString(jpeg, Base64.NO_WRAP)
+    }
+}
 data class TalkSceneAudio(val startSeconds: Double, val endSeconds: Double, val wav: ByteArray)
 
 data class TalkSceneContext(val identity: String, val revision: Long, val anchorSeconds: Double,
@@ -17,7 +21,7 @@ data class TalkSceneContext(val identity: String, val revision: Long, val anchor
         .put("frames", JSONArray((if (frameLimit >= frames.size) frames else
             listOf(32.0, 16.0, 6.0, 0.0).mapNotNull { behind -> frames.minByOrNull { kotlin.math.abs(it.seconds - (anchorSeconds - behind)) } }.distinctBy { it.seconds })
             .map { JSONObject().put("seconds", it.seconds)
-            .put("data", Base64.encodeToString(it.jpeg, Base64.NO_WRAP)) }))
+            .put("data", it.encodedBase64) }))
         .put("dialogue", metadata.optJSONArray("dialogue") ?: JSONArray())
         .put("heardDialogue", metadata.optString("heardDialogue"))
         .apply { audio?.let { put("audio", JSONObject().put("startSeconds", it.startSeconds).put("endSeconds", it.endSeconds)
@@ -29,7 +33,7 @@ data class TalkSceneContext(val identity: String, val revision: Long, val anchor
             if(frame === attentionFrame)return@forEach
             put(JSONObject().put("text", "Player video frame at %.2f seconds, at or before the viewing boundary.".format(java.util.Locale.ROOT, frame.seconds)))
             put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg")
-                .put("data", Base64.encodeToString(frame.jpeg, Base64.NO_WRAP))))
+                .put("data", frame.encodedBase64)))
         }
         // A reverse shot can be selected by both current-scene and recall paths.
         // Send that image once, retaining its actual timestamp and full evidence.
@@ -38,7 +42,7 @@ data class TalkSceneContext(val identity: String, val revision: Long, val anchor
         }.forEach { frame ->
             put(JSONObject().put("text", "Retrieved earlier video frame at %.2f seconds. This is an earlier moment, not the pause frame; use its own timestamp.".format(java.util.Locale.ROOT, frame.seconds)))
             put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg")
-                .put("data", Base64.encodeToString(frame.jpeg, Base64.NO_WRAP))))
+                .put("data", frame.encodedBase64)))
         }
     }
 }

@@ -69,6 +69,29 @@ internal object DownloadShareHelper {
     }
 
     fun sanitizedOfflineFileName(saved: SavedDownload): String {
+        val detected = saved.releaseInfo
+            ?: com.aliflix.app.player.VideoReleaseInfo.fromJson(saved.playback.releaseInfoJson)
+            ?: saved.playback.detectedReleaseName.takeIf {
+                com.aliflix.app.player.VideoReleaseParser.looksInformativeReleaseName(it)
+            }?.let {
+                com.aliflix.app.player.VideoReleaseParser.parseReleaseString(
+                    raw = it,
+                    fallbackTitle = saved.selection.media.title.ifBlank { saved.playback.title },
+                    fallbackYear = saved.selection.media.year.take(4).toIntOrNull(),
+                    season = saved.selection.seasonNumber,
+                    episode = saved.selection.episodeNumber,
+                    confidence = com.aliflix.app.player.ReleaseConfidence.EXACT_SOURCE,
+                    sourceSignal = "provider-title",
+                )
+            }
+        if (detected != null && detected.hasTechnicalSignals()) {
+            val totalBytes = saved.downloadedBytes.coerceAtLeast(saved.download.contentLength)
+            val sizeTag = detected.sizeTag.ifBlank {
+                com.aliflix.app.player.VideoReleaseParser.formatSizeTag(totalBytes)
+            }
+            val enriched = if (sizeTag != detected.sizeTag) detected.copy(sizeTag = sizeTag) else detected
+            return enriched.sanitizedFileName("mp4")
+        }
         val sel = saved.selection
         val title = sel.media.title.ifBlank { saved.playback.title }.ifBlank { "Aliflix" }
         val base = if (sel.media.type == com.aliflix.app.model.MediaType.TV && sel.seasonNumber != null && sel.episodeNumber != null) {

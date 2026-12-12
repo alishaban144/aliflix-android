@@ -90,7 +90,10 @@ class WebPlayerController(
         return NativePlaybackRequest(url, stream.optString("mimeType", "video/mp4"),
             stream.optString("referer"), view.settings.userAgentString,
             CookieManager.getInstance().getCookie(url).orEmpty(),
-            selection.media.title, positionMs, true, selectionJson = selection.nativeJson())
+            selection.media.title, positionMs, true, selectionJson = selection.nativeJson(),
+            detectedReleaseName = stream.optString("releaseHint").takeIf {
+                VideoReleaseParser.looksInformativeReleaseName(it)
+            }.orEmpty())
     }
 
     internal fun refreshNativeServers() {

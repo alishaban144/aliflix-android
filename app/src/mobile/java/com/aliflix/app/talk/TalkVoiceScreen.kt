@@ -110,6 +110,52 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
     val motion=rememberMobileMotionEnabled() && resumed
     val orbActivity=talkOrbActivity(state)
     val orbAppearance=remember(orbActivity) { talkOrbAppearance(orbActivity) }
+    val lastUserLine = remember(state.lines) { state.lines.lastOrNull { it.role == "user" }?.text.orEmpty() }
+    val lastAssistantLine = remember(state.lines) { state.lines.lastOrNull { it.role == "assistant" }?.text.orEmpty() }
+    var idleListeningSeconds by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(state.phase, state.userSpeaking, state.sending, state.cards.visible.size) {
+        idleListeningSeconds = 0f
+        if (state.phase == "Listening" && !state.userSpeaking && !state.sending) {
+            while (true) {
+                kotlinx.coroutines.delay(1_000L)
+                idleListeningSeconds += 1f
+            }
+        }
+    }
+    val emotionState = remember(
+        orbActivity, state.userSpeaking, lastUserLine, lastAssistantLine, state.cards.visible.size, (idleListeningSeconds / 2f).toInt(),
+    ) {
+        TalkOrbEmotionAnalyzer.classify(
+            activity = orbActivity,
+            userSpeaking = state.userSpeaking,
+            userText = lastUserLine,
+            assistantText = lastAssistantLine,
+            cardCount = state.cards.visible.size,
+            idleSeconds = idleListeningSeconds,
+        )
+    }
+    var activeBeat by remember { mutableStateOf(TalkOrbBeat.NONE) }
+    var beatSeq by remember { mutableIntStateOf(0) }
+    var prevActivity by remember { mutableStateOf(orbActivity) }
+    var prevCards by remember { mutableIntStateOf(state.cards.visible.size) }
+    var prevBarge by remember { mutableIntStateOf(state.bargeCount) }
+    LaunchedEffect(orbActivity, state.cards.visible.size, state.bargeCount, emotionState.beat) {
+        val nextBeat = when {
+            state.bargeCount > prevBarge -> TalkOrbBeat.BARGE_IN
+            prevActivity in setOf(TalkOrbActivity.THINK, TalkOrbActivity.RECALL, TalkOrbActivity.OBSERVE) &&
+                orbActivity == TalkOrbActivity.SPEAK -> TalkOrbBeat.AHA
+            state.cards.visible.size > prevCards && state.cards.visible.isNotEmpty() -> TalkOrbBeat.CARD_REVEAL
+            emotionState.beat != TalkOrbBeat.NONE -> emotionState.beat
+            else -> null
+        }
+        prevActivity = orbActivity
+        prevCards = state.cards.visible.size
+        prevBarge = state.bargeCount
+        if (nextBeat != null) {
+            activeBeat = nextBeat
+            beatSeq++
+        }
+    }
     val playerMoment=remember(playerOverlay,state.phase,state.conversationId) {
         if(playerOverlay)TalkPlayerConnection.current()?.talkSnapshot()?.let { player ->
             val seconds=player.optDouble("positionSeconds",0.0).toInt().coerceAtLeast(0)
@@ -361,7 +407,13 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 activity=talkOrbActivity(state,keyboardOpen&&!state.sending),initialPose=initialOrbPose,haloReady=talkVoiceHaloReady(state),
                 eyesClosed=!state.textMode && state.phase in setOf("Connecting","Reconnecting"),
                 blinkOnConnect=!state.textMode && state.microphoneReady,
-                motionBounds=orbBounds)
+                motionBounds=orbBounds,
+                emotionState=emotionState,
+                userSpeaking=state.userSpeaking,
+                prosody=session::currentOutputProsody,
+                externalBeat=activeBeat,
+                externalBeatSeq=beatSeq,
+                enableTactile=!panel && !compact)
         }
         if(recent||privacy||voices) ModalBottomSheet(onDismissRequest={recent=false;privacy=false;voices=false},containerColor=AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated)) {
             Column(Modifier.fillMaxWidth().padding(horizontal=22.dp).navigationBarsPadding().padding(bottom=20.dp)) {
@@ -493,51 +545,145 @@ private class TalkParticleField(private val width: Int, private val height: Int,
 }
 
 /** Carries the same speech envelope and animation clock between listening and speaking. */
-@Composable internal fun TalkLiveOrb(phase:String,level:()->Float,motion:Boolean,modifier:Modifier=Modifier,tracker:DiscoverTouchTracker=remember{DiscoverTouchTracker()},attention:Offset?=null,
-    activity:TalkOrbActivity?=null,compactHalo:Boolean=false,haloReady:Boolean=true,playerThinking:Boolean=false,
-    eyesClosed:Boolean=false,blinkOnConnect:Boolean=false,sceneFocus:Boolean=false,faceFloat:Boolean=true) {
-    val appearance=remember(activity,phase) { talkOrbAppearance(activity ?: talkOrbPhaseActivity(phase)) }
-    val animate=motion&&android.animation.ValueAnimator.areAnimatorsEnabled()
-    val seconds=rememberMobileAnimationClock(animate)
-    val thoughtStart=remember(playerThinking){seconds.value}
+@Composable internal fun TalkLiveOrb(
+    phase: String,
+    level: () -> Float,
+    motion: Boolean,
+    modifier: Modifier = Modifier,
+    tracker: DiscoverTouchTracker = remember { DiscoverTouchTracker() },
+    attention: Offset? = null,
+    activity: TalkOrbActivity? = null,
+    compactHalo: Boolean = false,
+    haloReady: Boolean = true,
+    playerThinking: Boolean = false,
+    eyesClosed: Boolean = false,
+    blinkOnConnect: Boolean = false,
+    sceneFocus: Boolean = false,
+    faceFloat: Boolean = true,
+    emotionState: OrbEmotionState = OrbEmotionState(),
+    userSpeaking: Boolean = false,
+    prosody: () -> TalkVoiceProsody = { TalkVoiceProsody.SILENT },
+    activeBeat: TalkOrbBeat = TalkOrbBeat.NONE,
+    beatSeq: Int = 0,
+    isPetted: Boolean = false,
+) {
+    val resolvedActivity = activity ?: talkOrbPhaseActivity(phase)
+    val appearance = remember(activity, phase) { talkOrbAppearance(resolvedActivity) }
+    val animate = motion && android.animation.ValueAnimator.areAnimatorsEnabled()
+    val seconds = rememberMobileAnimationClock(animate)
+    val discoverThinking = !playerThinking && resolvedActivity in setOf(TalkOrbActivity.THINK, TalkOrbActivity.RECALL, TalkOrbActivity.OBSERVE)
+    val thinkingActive = playerThinking || discoverThinking
+    val thoughtStart = remember(thinkingActive) { seconds.value }
     val currentLevel by rememberUpdatedState(level)
-    var energy by remember{mutableFloatStateOf(0f)}
+    val prosodyReader by rememberUpdatedState(prosody)
+    var energy by remember { mutableFloatStateOf(0f) }
     var wavePhase by remember { mutableFloatStateOf(0f) }
-    val glow=animateFloatAsState(if(haloReady).72f+.28f*appearance.glow else if(eyesClosed).18f else 0f,tween(if(animate)240 else 0),label="orb-activity-light")
-    val flow=animateFloatAsState(appearance.flow,tween(if(animate)320 else 0),label="orb-activity-flow")
-    val tilt=animateFloatAsState(if(sceneFocus)appearance.tilt*.35f else appearance.tilt,
-        if(animate)tween(if(sceneFocus)540 else 360,easing=FastOutSlowInEasing)else tween(0),label="orb-attention-tilt")
-    LaunchedEffect(animate){
-        if(!animate){energy=0f;return@LaunchedEffect}
-        var previous=0L
-        while(true)withInfiniteAnimationFrameNanos{now->
-            if(previous!=0L){val target=currentLevel().coerceIn(0f,1f);val dt=((now-previous)/1_000_000_000f).coerceIn(0f,.05f)
-                // Prompt onset, long soft release: fast syllables remain visible
-                // while the light never collapses between phonemes.
-                val tau=if(target>energy).05f else .23f
-                energy+=(target-energy)*(1f-exp(-dt/tau))
-                wavePhase += dt * (.48f + .68f * flow.value + 1.25f * energy)
-            };previous=now
+    var beatStartedAt by remember { mutableFloatStateOf(-10f) }
+    LaunchedEffect(beatSeq) {
+        if (beatSeq > 0 && animate) {
+            beatStartedAt = seconds.value
         }
     }
-    Box(modifier.semantics {contentDescription="Aliflix voice: ${appearance.label}";stateDescription=appearance.label},contentAlignment=Alignment.Center){
+
+    val glow = animateFloatAsState(
+        if (haloReady) .72f + .28f * appearance.glow else if (eyesClosed) .18f else 0f,
+        tween(if (animate) 240 else 0),
+        label = "orb-activity-light",
+    )
+    val flow = animateFloatAsState(appearance.flow, tween(if (animate) 320 else 0), label = "orb-activity-flow")
+    val tilt = animateFloatAsState(
+        if (sceneFocus) appearance.tilt * .35f else appearance.tilt,
+        if (animate) tween(if (sceneFocus) 540 else 360, easing = FastOutSlowInEasing) else tween(0),
+        label = "orb-attention-tilt",
+    )
+
+    LaunchedEffect(animate) {
+        if (!animate) {
+            energy = 0f
+            return@LaunchedEffect
+        }
+        var previous = 0L
+        while (true) withInfiniteAnimationFrameNanos { now ->
+            if (previous != 0L) {
+                val target = currentLevel().coerceIn(0f, 1f)
+                val dt = ((now - previous) / 1_000_000_000f).coerceIn(0f, .05f)
+                // Prompt onset, long soft release: fast syllables remain visible
+                // while the light never collapses between phonemes.
+                val tau = if (target > energy) .05f else .23f
+                energy += (target - energy) * (1f - exp(-dt / tau))
+                wavePhase += dt * (.48f + .68f * flow.value + 1.25f * energy)
+            }
+            previous = now
+        }
+    }
+
+    Box(
+        modifier.semantics {
+            contentDescription = "Aliflix voice: ${appearance.label}"
+            stateDescription = appearance.label
+        },
+        contentAlignment = Alignment.Center,
+    ) {
         TalkOrbHalo(
             compact = compactHalo,
             strength = { glow.value },
             speech = { if (animate) energy else currentLevel().coerceIn(0f, 1f) },
             phase = { if (animate) wavePhase else 0f },
         )
-        DiscoverLiveOrb(tracker,Modifier.fillMaxSize(.66f).graphicsLayer{
-            val thought=if(playerThinking&&animate)sin((seconds.value-thoughtStart)*2f*PI.toFloat()/3.8f)else 0f
-            val breath=if(animate)appearance.breath*sin(seconds.value*.82f)else 0f
-            scaleX=1f+breath+energy*.012f+thought*.007f;scaleY=1f+breath-energy*.004f-thought*.005f
-            rotationZ=tilt.value+thought*if(playerThinking)1.8f else 0f
-            val drift=if(faceFloat)sin(seconds.value*.95f)*.65f else 0f
-            translationY=if(animate)(drift+thought*if(playerThinking)1.2f else 0f).dp.toPx() else 0f
-        },conversing=phase=="Speaking",voiceCompanion=true,voiceEnergy={energy},attention=attention,
-            expression=if(sceneFocus)appearance.face.copy(openness=.9f,asymmetry=0f)else appearance.face,
-            expressionAtFrame=if(playerThinking&&animate&&!sceneFocus)
-                ({playerThinkingExpression(seconds.value-thoughtStart,activity?:TalkOrbActivity.THINK)}) else null,
-            motionEnabled=animate,eyesClosed=eyesClosed,blinkOnConnect=blinkOnConnect)
+        DiscoverLiveOrb(
+            tracker = tracker,
+            modifier = Modifier
+                .fillMaxSize(.66f)
+                .graphicsLayer {
+                    val tSec = seconds.value
+                    val thought = if (thinkingActive && animate) sin((tSec - thoughtStart) * 2f * PI.toFloat() / 3.8f) else 0f
+                    // Natural asymmetric breathing rhythm: 38% inhale crest, 62% relaxed exhale.
+                    val cycle = (tSec * 0.24f) % 1f
+                    val asymmetricWave = if (cycle < 0.38f) {
+                        sin((cycle / 0.38f) * PI.toFloat() - PI.toFloat() / 2f)
+                    } else {
+                        cos(((cycle - 0.38f) / 0.62f) * PI.toFloat())
+                    }
+                    val breath = if (animate) appearance.breath * asymmetricWave else 0f
+                    scaleX = 1f + breath + energy * .012f + thought * .007f
+                    scaleY = 1f + breath - energy * .004f - thought * .005f
+                    rotationZ = tilt.value + thought * if (thinkingActive) 1.8f else 0f
+                    val drift = if (faceFloat) sin(tSec * .95f) * .65f else 0f
+                    translationY = if (animate) (drift + thought * if (thinkingActive) 1.2f else 0f).dp.toPx() else 0f
+                },
+            conversing = phase == "Speaking",
+            voiceCompanion = true,
+            voiceEnergy = { energy },
+            attention = attention,
+            expression = if (sceneFocus) appearance.face.copy(openness = .9f, asymmetry = 0f) else appearance.face,
+            expressionAtFrame = if (animate) {
+                {
+                    val baseExpr = when {
+                        sceneFocus -> appearance.face.copy(openness = .9f, asymmetry = 0f)
+                        thinkingActive -> playerThinkingExpression(seconds.value - thoughtStart, resolvedActivity)
+                        else -> appearance.face
+                    }
+                    val beatAge = if (beatStartedAt >= 0f) (seconds.value - beatStartedAt).coerceAtLeast(0f) else 99f
+                    TalkOrbEmotionAnalyzer.composeExpression(
+                        base = baseExpr,
+                        emotionState = emotionState,
+                        userSpeaking = userSpeaking,
+                        speaking = phase == "Speaking",
+                        prosody = prosodyReader(),
+                        seconds = seconds.value,
+                        activeBeat = activeBeat,
+                        beatAgeSeconds = beatAge,
+                        isPetted = isPetted,
+                        motion = true,
+                    )
+                }
+            } else null,
+            phrasePauseAtFrame = if (animate) {
+                { prosodyReader().phrasePause }
+            } else null,
+            motionEnabled = animate,
+            eyesClosed = eyesClosed,
+            blinkOnConnect = blinkOnConnect,
+        )
     }
 }

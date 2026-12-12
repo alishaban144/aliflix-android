@@ -1116,19 +1116,19 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const tastePromise=Promise.all(researchTaste(request.library).filter(v=>v.kind==='favorite').slice(0,4).map(v=>this.env.ASK_RESEARCH.getByName('taste:'+v.type+':'+v.id).identity(v.type,'',0,v.id,started+4000).catch(()=>null)));
       const recentRequested=(effectiveFilters.minimumYear??0)>=new Date().getUTCFullYear()-1||/\b(?:recent|latest|new|current|this year|2025|2026)\b|حديث|جديد|aktuell/i.test(query);
       const needsWebGrounding=recentRequested||request.mode==='similar'||Boolean(request.candidateHints?.length)||/\b(?:award|oscar|cannes|sundance|emmy|box office|true story|based on)\b/i.test(query);
-      const [canonicalAnchors,tasteRows,relatedRows]=await Promise.all([
-        boundedInference(anchorPromise,signal,600).catch(()=>anchors.map(a=>({...a,year:'',creators:[] as string[],originalTitle:a.title}))),
-        boundedInference(tastePromise,signal,550).catch(()=>[]),
-        boundedInference(relatedPromise,signal,550).catch(()=>[] as RelatedPick[]),
-      ]);
+      const boundedTaste=boundedInference(tastePromise,signal,300).catch(()=>[]);
+      const boundedRelated=boundedInference(relatedPromise,signal,400).catch(()=>[] as RelatedPick[]);
+      const canonicalAnchors=await boundedInference(anchorPromise,signal,450).catch(()=>anchors.map(a=>({...a,year:'',creators:[] as string[],originalTitle:a.title})));
       remaining(signal);
       let research:Research={evidence:[],cached:false,credits:0,retrievedAt:Date.now()};
-      if(needsWebGrounding&&this.env.TAVILY_API_KEY){
+      const webPromise=(needsWebGrounding&&this.env.TAVILY_API_KEY)?(async()=>{
         const searchQuery=[anchors.length?'Best '+(request.mediaType==='tv'?'TV series':'films')+' similar to '+canonicalAnchors.map(a=>'"'+a.title+'" '+a.year+(a.originalTitle!==a.title?' '+a.originalTitle:'')+' '+(a.creators||[]).join(' ')).join(' and '):query||'Excellent distinctive films and series',anchors.length?query:'',anchors.length?'same creator tone atmosphere strongest related recommendations with release years':request.mediaType==='tv'?'released TV series recommendations with release years':'released film recommendations titles and release years',!request.filters.minimumYear&&!request.filters.maximumYear?'best matches across decades, not upcoming releases':'',request.filters.includedGenres.join(' '),request.filters.minimumYear?'since '+request.filters.minimumYear:'',request.filters.maximumYear?'before '+request.filters.maximumYear:'',...request.filters.excludedTitles.slice(0,3).map(t=>'-"'+t+'"')].filter(Boolean).join(' ').slice(0,600);
-        const searchSignal=AbortSignal.any([signal,AbortSignal.timeout(recentRequested?1800:1000)]);
-        try{research=await this.web({query:searchQuery,recent:false},searchSignal);}
-        catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));}
-      }
+        const searchSignal=AbortSignal.any([signal,AbortSignal.timeout(recentRequested?1600:950)]);
+        try{return await this.web({query:searchQuery,recent:false},searchSignal);}
+        catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));return research;}
+      })():Promise.resolve(research);
+      const [tasteRows,relatedRows,resolvedResearch]=await Promise.all([boundedTaste,boundedRelated,webPromise]);
+      research=resolvedResearch;
       remaining(signal);
       const filmFindings=research.evidence.filter(e=>!/complaints|reportfraud|robocalls/i.test(e.url)&&/\b(?:films?|movies?|cinema|director|television|series|thriller|comedy|drama|sci.fi)\b|أفلام|فيلم|مسلسل|Filme/i.test(e.title+' '+e.text));
       if(!filmFindings.length)research.answer=undefined;

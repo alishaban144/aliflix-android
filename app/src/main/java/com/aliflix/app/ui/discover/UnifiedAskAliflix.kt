@@ -147,7 +147,16 @@ internal fun UnifiedAskAliflix(
         } else if(surprisePending&&state is AskAliflixUiState.Error)surprisePending=false
     }
     BackHandler(sheet){sheet=false}
-    CompositionLocalProvider(LocalAskTouchTracker provides tracker) {
+    var askCelebratePulse by remember { mutableIntStateOf(0) }
+    var wasAskBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(busy, results.size) {
+        if (wasAskBusy && !busy && results.isNotEmpty()) {
+            askCelebratePulse++
+        }
+        wasAskBusy = busy
+    }
+    val askOrbState = remember(busy, askCelebratePulse) { AskOrbState(isThinking = busy, celebratePulse = askCelebratePulse) }
+    CompositionLocalProvider(LocalAskTouchTracker provides tracker, LocalAskOrbState provides askOrbState) {
     Box(modifier.fillMaxSize().aliflixScreenBackground().observeDiscoverTouches(tracker).testTag("ask-unified")) {
         Column(Modifier.fillMaxSize().then(if(sheet)Modifier.clearAndSetSemantics{}else Modifier)) {
             MobileTopSafeArea(extraPadding=8.dp)

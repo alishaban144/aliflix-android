@@ -207,6 +207,30 @@ internal object LocalMediaFilenameParser {
         .replace(Regex("[^a-z0-9]+"), " ")
         .trim()
 
+    internal fun extractReleaseInfo(
+        fileName: String,
+        fileSizeBytes: Long = 0L,
+        fallbackTitle: String = "",
+        fallbackYear: Int? = null,
+        season: Int? = null,
+        episode: Int? = null,
+    ): com.aliflix.app.player.VideoReleaseInfo? {
+        val parsed = parse(fileName)
+        val info = com.aliflix.app.player.VideoReleaseParser.parseReleaseString(
+            raw = fileName,
+            fallbackTitle = fallbackTitle.ifBlank { parsed.cleanTitle },
+            fallbackYear = fallbackYear ?: parsed.year.toIntOrNull(),
+            season = season ?: parsed.seasonNumber,
+            episode = episode ?: parsed.episodeNumber,
+            confidence = com.aliflix.app.player.ReleaseConfidence.EXACT_SOURCE,
+            sourceSignal = "local-filename",
+        ) ?: return null
+        val sizeTag = info.sizeTag.ifBlank {
+            if (fileSizeBytes > 0L) com.aliflix.app.player.VideoReleaseParser.formatSizeTag(fileSizeBytes) else ""
+        }
+        return if (sizeTag != info.sizeTag) info.copy(sizeTag = sizeTag) else info
+    }
+
     private data class FolderHints(
         val seriesTitle: String = "",
         val seasonNumber: Int? = null,

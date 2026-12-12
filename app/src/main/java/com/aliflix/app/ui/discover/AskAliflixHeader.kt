@@ -34,6 +34,7 @@ fun AskAliflixHeader(
     modifier: Modifier = Modifier,
 ) {
     val touchTracker = LocalAskTouchTracker.current
+    val orbState = LocalAskOrbState.current
     val context = androidx.compose.ui.platform.LocalContext.current
     Row(
         modifier = modifier
@@ -51,7 +52,12 @@ fun AskAliflixHeader(
                     tint = AliflixContentPrimary,
                 )
             }
-            if (touchTracker != null) DiscoverLiveOrb(touchTracker, Modifier.size(38.dp))
+            if (touchTracker != null) DiscoverLiveOrb(
+                touchTracker,
+                Modifier.size(38.dp),
+                isThinking = orbState.isThinking,
+                celebratePulse = orbState.celebratePulse,
+            )
             else AnimatedAliflixHeatmapLogo(modifier = Modifier.size(42.dp))
             Spacer(modifier = Modifier.width(10.dp))
             Text(
@@ -102,4 +108,10 @@ fun AskAliflixHeader(
     }
 }
 
+internal data class AskOrbState(
+    val isThinking: Boolean = false,
+    val celebratePulse: Int = 0,
+)
+
+internal val LocalAskOrbState = androidx.compose.runtime.staticCompositionLocalOf { AskOrbState() }
 internal val LocalAskTouchTracker = androidx.compose.runtime.staticCompositionLocalOf<DiscoverTouchTracker?> { null }

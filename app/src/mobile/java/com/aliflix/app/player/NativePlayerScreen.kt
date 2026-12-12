@@ -69,6 +69,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
@@ -133,9 +134,14 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.semantics.Role
@@ -221,6 +227,7 @@ internal data class NativePlayerUi(
     val companionAudioId: String? = null,
     val pendingSourceAudioLanguage: String? = null,
     val verificationRequired: Boolean = false,
+    val videoReleaseInfo: VideoReleaseInfo? = null,
 )
 
 private val PlayerInk = Color(0xFF07080C)
@@ -1084,6 +1091,12 @@ internal fun NativePlayerScreen(
                     }
 
                     "Audio & subtitles", "Languages & subtitles", "Subtitles" -> {
+                        state.videoReleaseInfo?.takeIf { it.displayReleaseName().isNotBlank() }?.let { releaseInfo ->
+                            PlayerReleaseIdentityStrip(
+                                info = releaseInfo,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                            )
+                        }
                         if (sheet != "Subtitles") {
                         Text("AUDIO", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         if (state.sourceAudioOptions.isNotEmpty()) {
@@ -1532,6 +1545,106 @@ private fun LocalEpisodeStepperChip(
         )
         IconButton(onClick = { onStep(1) }, modifier = Modifier.size(36.dp)) {
             Text("+", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun PlayerReleaseIdentityStrip(
+    info: VideoReleaseInfo,
+    modifier: Modifier = Modifier,
+) {
+    val releaseName = remember(info) { info.displayReleaseName() }
+    val tags = remember(info) { info.digitalTags() }
+    var expanded by remember(releaseName) { mutableStateOf(false) }
+    var copied by remember(releaseName) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600)
+            copied = false
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .testTag("player-release-identity")
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color.White.copy(alpha = 0.045f))
+            .animateContentSize()
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = releaseName,
+                color = Color.White.copy(alpha = 0.90f),
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = if (expanded) 4 else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { expanded = !expanded },
+            )
+            IconButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(releaseName))
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    copied = true
+                },
+                modifier = Modifier.size(30.dp).testTag("player-release-copy"),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Filled.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = "Copy",
+                    tint = if (copied) AliflixAccentSecondary else Color.White.copy(alpha = 0.62f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        if (tags.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                tags.forEach { tag ->
+                    val highlighted = tag.equals("2160p", true) || tag.equals("4K", true) ||
+                        tag.equals("10bit", true) || tag.equals("DV", true) ||
+                        tag.startsWith("HDR", true) || tag.equals("HLG", true) ||
+                        tag.contains("Atmos", true)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (highlighted) AliflixAccentPrimary.copy(alpha = 0.22f)
+                                else Color.White.copy(alpha = 0.08f),
+                            )
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = tag,
+                            color = if (highlighted) Color.White.copy(alpha = 0.96f) else Color.White.copy(alpha = 0.78f),
+                            fontSize = 10.5.sp,
+                            lineHeight = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }

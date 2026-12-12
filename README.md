@@ -46,6 +46,7 @@ Ask for mysteries like *Dark* by voice or text. The orb moves between posters as
 
 ## More ways to watch
 
+- **Release tags & renamed downloads.** Aliflix silently identifies release names and digital tags (`WEBRip`, `1080p`/`2160p`, `10bit`, `DD+ 5.1 Atmos`, `x265`/`HEVC`) across provider hints, manifests, tracks, and subtitles — showing them in **Audio & subtitles** and naming offline files automatically.
 - **Plan a double feature.** Talk can [check runtimes in the background](app/src/androidTestMobile/java/com/aliflix/app/talk/TalkAgentGoalDeviceTest.kt) to fit two films and a break into three hours.
 - **Watch Together.** Share playback controls while everyone keeps their own source and subtitles.
 - **Take a season offline.** Queue ready episodes while Aliflix checks the rest.
@@ -53,8 +54,9 @@ Ask for mysteries like *Dark* by voice or text. The orb moves between posters as
 ## Inside Aliflix
 
 - The **Kotlin** app pairs **Jetpack Compose** with one [Media3 session](app/src/mobile/java/com/aliflix/app/player/NativePlaybackService.kt) for streams, downloads and Cast. If a stream fails, another source can resume at the same timestamp.
-- A [TypeScript Worker](recommendation-worker/src/talk.ts) manages **Gemini 4 Live** sessions with Cloudflare Durable Objects and matches spoken titles to TMDB entries.
-- [Silero VAD](app/src/mobile/java/com/aliflix/app/player/NeuralSpeechDetector.kt) detects speech on the phone with **ONNX Runtime**. The [sync engine](app/src/mobile/java/com/aliflix/app/player/SubtitleAudioSyncEngine.kt) aligns captions by cross-correlation and verifies large shifts across scenes.
+- A [release inspector](app/src/mobile/java/com/aliflix/app/player/VideoReleaseInspector.kt) merges [scene naming, container atoms and Media3 tracks](app/src/main/java/com/aliflix/app/player/VideoReleaseMetadata.kt) in the background without blocking playback.
+- A [TypeScript Worker](recommendation-worker/src/talk.ts) manages pre-warmed **Gemini 4 Live** sessions with Cloudflare Durable Objects and matches spoken titles to TMDB entries.
+- [Silero VAD](app/src/mobile/java/com/aliflix/app/player/NeuralSpeechDetector.kt) and [noisy-room turn gating](app/src/mobile/java/com/aliflix/app/talk/TalkInputTurnGate.kt) run on the phone while [multilingual emotion cues](app/src/mobile/java/com/aliflix/app/talk/TalkOrbEmotionEngine.kt) animate the orb inside its halo. The [sync engine](app/src/mobile/java/com/aliflix/app/player/SubtitleAudioSyncEngine.kt) aligns captions by cross-correlation and verifies large shifts across scenes.
 
 [Code map](docs/ARCHITECTURE.md) · [Build and test](docs/DEVELOPMENT.md) · [Releasing](docs/RELEASING.md) · [All docs](docs/README.md)
 

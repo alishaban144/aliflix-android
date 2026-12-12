@@ -86,12 +86,15 @@ class SubtitleRepository(
             val query = buildString {
                 append("$baseUrl/v3/subtitles?type=${selection.media.type.routeName}")
                 append("&tmdbId=${selection.media.id}")
+                if (preferredLanguage != null || fingerprint != null) {
+                    append("&mode=phone")
+                }
                 if (preferredLanguage != null) {
-                    append("&mode=phone&language=${canonicalSubtitleLanguageCode(preferredLanguage)}")
-                    fingerprint?.let {
-                        append("&videoHash=${it.hash}&videoSize=${it.size}")
-                        append("&filename=${java.net.URLEncoder.encode(it.fileName, "UTF-8")}")
-                    }
+                    append("&language=${canonicalSubtitleLanguageCode(preferredLanguage)}")
+                }
+                fingerprint?.let {
+                    append("&videoHash=${it.hash}&videoSize=${it.size}")
+                    append("&filename=${java.net.URLEncoder.encode(it.fileName, "UTF-8")}")
                 }
                 if (selection.media.type == MediaType.TV) {
                     append("&season=${selection.seasonNumber ?: 1}")

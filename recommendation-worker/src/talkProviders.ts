@@ -192,7 +192,7 @@ export async function issueLiveToken(env: RecommendationEnv, context: TalkContex
     bidiGenerateContentSetup:lockedSetup,fieldMask:mask}),signal:AbortSignal.timeout(8000) };
  const decode=async(response:Response)=>z.object({name:z.string().min(8).max(4096)}).parse(await boundedJson(response,16384));
  const grant=pinned ? await geminiProjectRequest(env,url,init,pinned,excluded) :
-  await raceGeminiGeneration(env,url,init,decode,excluded,retain,450);
+  await raceGeminiGeneration(env,url,init,decode,excluded,retain,220);
  if('response' in grant&&!grant.response.ok){
   await grant.response.body?.cancel();console.warn('talk_live_token_status',grant.response.status);throw Error('LIVE_UNAVAILABLE');
  }

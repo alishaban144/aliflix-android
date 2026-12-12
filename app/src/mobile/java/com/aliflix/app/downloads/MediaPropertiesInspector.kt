@@ -226,7 +226,29 @@ internal object MediaPropertiesInspector {
         val isHls = saved.playback.mimeType.contains("mpegurl", ignoreCase = true) ||
             uri.toString().substringBefore('?').endsWith(".m3u8", ignoreCase = true)
         if (!isHls) {
-            return OfflineStreamProbe(containerLabel = "MP4")
+            val headBytes = runCatching {
+                val ds = factory.createDataSource()
+                DataSourceInputStream(ds, DataSpec.Builder().setUri(uri).setPosition(0L).setLength(65_536L).build()).use { input ->
+                    val buf = ByteArray(65_536)
+                    var readTotal = 0
+                    while (readTotal < buf.size) {
+                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                        if (n <= 0) break
+                        readTotal += n
+                    }
+                    buf.copyOf(readTotal)
+                }
+            }.getOrNull()
+            val binInfo = headBytes?.let { com.aliflix.app.player.VideoReleaseParser.parseBinaryStreamBytes(it) }
+            val releaseCodecs = listOfNotNull(
+                binInfo?.videoCodec?.takeIf(String::isNotBlank),
+                binInfo?.audioCodec?.takeIf(String::isNotBlank),
+            ).joinToString(", ")
+            return OfflineStreamProbe(
+                containerLabel = "MP4",
+                resolution = saved.releaseInfo?.resolution.orEmpty(),
+                codecs = releaseCodecs,
+            )
         }
         val ds = factory.createDataSource()
         val playlist = DataSourceInputStream(ds, DataSpec(uri)).use { HlsPlaylistParser().parse(uri, it) }
@@ -404,6 +426,13 @@ internal object MediaPropertiesInspector {
             }
             if (saved.quality.isNotBlank()) add(MediaPropertyRow("Quality", saved.quality))
             if (providerName.isNotBlank()) add(MediaPropertyRow("Source", providerName))
+            saved.releaseInfo?.let { rel ->
+                if (rel.sourceType.isNotBlank()) add(MediaPropertyRow("Release source", rel.sourceType))
+                if (rel.bitDepth.isNotBlank()) add(MediaPropertyRow("Bit depth", rel.bitDepth))
+                if (rel.dynamicRange.isNotBlank()) add(MediaPropertyRow("Dynamic range", rel.dynamicRange))
+                if (rel.edition.isNotBlank()) add(MediaPropertyRow("Edition", rel.edition))
+                if (rel.releaseGroup.isNotBlank()) add(MediaPropertyRow("Release group", rel.releaseGroup))
+            }
             if (probe != null) {
                 if (probe.durationUs > 0L) formatLocalDuration(probe.durationUs / 1000L).takeIf(String::isNotBlank)?.let {
                     add(MediaPropertyRow("Duration", it))
