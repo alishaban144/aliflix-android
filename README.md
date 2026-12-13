@@ -26,7 +26,7 @@ Ask for mysteries like *Dark* by voice or text. The orb moves between posters as
 
 **“What did that envelope say?”** At 02:31 in *Dark*, Talk points to the note and reads it back. Ask why it matters or replay the last exchange. To limit spoilers, Talk draws on [frames, audio and dialogue](https://github.com/alishaban144/aliflix-android/blob/v3.1.234/app/src/mobile/java/com/aliflix/app/player/PlayerSceneMemory.kt) only up to the moment you paused.
 
-https://github.com/user-attachments/assets/7ea30ffb-1b38-41b9-ab8b-9479f87a8e83
+https://github.com/user-attachments/assets/b872020b-0783-49a0-92b3-6544f363b498
 
 [Open the scene in Aliflix](https://aliflix-recommendations.equable-equipment.workers.dev/scene/tv/70523/1/1/146000/156000?title=Dark&imdb=tt5753856&lang=de&year=2017)
 
