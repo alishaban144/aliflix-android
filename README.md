@@ -1,6 +1,4 @@
-<h1 align="center">
-  <a href="https://cdn.jsdelivr.net/gh/alishaban144/aliflix-android@v3.1.234/docs/readme/aliflix.mp4"><img src="docs/readme/aliflix.webp" width="100%" alt="Aliflix — Movies and series for Android. Watch the 35-second demo."></a>
-</h1>
+https://github.com/user-attachments/assets/7c9a555a-5ce6-48f5-9a9d-f10abb77140d
 
 <p align="center">
   <strong>Ask Aliflix what to watch. Then&nbsp;ask&nbsp;what&nbsp;just&nbsp;happened.</strong><br>
@@ -10,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/alishaban144/aliflix-android/releases/latest/download/aliflix-mobile.apk"><img src="docs/readme/download.svg" width="236" alt="Download the latest Aliflix APK"></a>
   <br>
-  <sub>Android 10+ · ARM64 · <a href="https://cdn.jsdelivr.net/gh/alishaban144/aliflix-android@v3.1.234/docs/readme/aliflix.mp4">Watch demo</a> · <a href="https://github.com/alishaban144/aliflix-android/releases/latest">Release notes</a></sub>
+  <sub>Android 10+ · ARM64 · <a href="https://github.com/alishaban144/aliflix-android/releases/latest">Release notes</a></sub>
 </p>
 
 ## Talk in Discover
@@ -28,9 +26,9 @@ Ask for mysteries like *Dark* by voice or text. The orb moves between posters as
 
 **“What did that envelope say?”** At 02:31 in *Dark*, Talk points to the note and reads it back. Ask why it matters or replay the last exchange. To limit spoilers, Talk draws on [frames, audio and dialogue](https://github.com/alishaban144/aliflix-android/blob/v3.1.234/app/src/mobile/java/com/aliflix/app/player/PlayerSceneMemory.kt) only up to the moment you paused.
 
-<a href="https://cdn.jsdelivr.net/gh/alishaban144/aliflix-android@c5f9bcb91ef68d365794c65a0973e0ea9804a3be/docs/readme/talk-player.mp4"><picture><source media="(max-width: 640px)" srcset="docs/readme/scene-mobile.webp"><img src="docs/readme/scene.webp" width="100%" alt="Play the conversation. In the player, Talk reads the instruction on the envelope to wait until November 4 at 10:13 p.m."></picture></a>
+https://github.com/user-attachments/assets/7ea30ffb-1b38-41b9-ab8b-9479f87a8e83
 
-[Watch the conversation](https://cdn.jsdelivr.net/gh/alishaban144/aliflix-android@c5f9bcb91ef68d365794c65a0973e0ea9804a3be/docs/readme/talk-player.mp4) · [Open the scene in Aliflix](https://aliflix-recommendations.equable-equipment.workers.dev/scene/tv/70523/1/1/146000/156000?title=Dark&imdb=tt5753856&lang=de&year=2017)
+[Open the scene in Aliflix](https://aliflix-recommendations.equable-equipment.workers.dev/scene/tv/70523/1/1/146000/156000?title=Dark&imdb=tt5753856&lang=de&year=2017)
 
 ## Sync with Audio
 
