@@ -77,7 +77,7 @@ internal fun sceneReplayStart(anchor: Double, dialogue: List<Pair<Double, Double
 
 internal fun talkSceneQuestion(question: String): Boolean = Regex(
     "(?i)\\b(scene|dialogue|dialog|understand|happened|what (?:did|does|is|was|are|were)|why (?:did|does|is|was|are|were)|who (?:is|was)|that (?:line|exchange)|said|meaning|translate|recap|catch me up|szene|passiert|versteh|gesagt|bedeutet|erkl[aä]r)\\b|المشهد|فهم|ماذا حدث|اشرح|قال|ترجم"
-).containsMatchIn(question) || talkVisualReference(question) ||
+).containsMatchIn(question) || talkVisualReference(question) || talkSceneAction(question) ||
     // Player follow-ups often omit "scene" and the character's name. Keep their
     // evidence/answer contract instead of routing them as a catalogue overview.
     Regex("(?i)^\\s*(?:(?:so|and|but|then)[, ]+)*(?:is|are|was|were|does|do|did|can|could|would|should|has|have|had|isn't|aren't|doesn't|didn't|what about|how about)\\b").containsMatchIn(question)
@@ -86,13 +86,28 @@ internal fun talkCurrentIdentityQuestion(question:String):Boolean = Regex("(?i)\
 
 internal fun talkVisualReference(question:String):Boolean = talkCurrentIdentityQuestion(question) || Regex("(?i)\\b(?:wearing|dressed in) (?:a |an |the )?(?:red|blue|green|yellow|white|black|pink|purple|orange)\\b|\\b(?:red|blue|green|yellow|white|black|pink|purple|orange) (?:dress|shirt|coat|jacket|woman|man|one)|\\b(?:woman|man|girl|boy|person|one) (?:in|wearing|on the|beside|next to)\\b|\\b(?:that|this|the) (?:cup|glass|watch|phone|bag|suitcase|shoe|hat|ring|photograph|photo|door|window)|\\b(?:left|right) (?:side|hand|corner)\\b").containsMatchIn(question)
 
-private val talkNarrativeIntent = Regex("(?i)\\b(?:why|because|whose|who|before|earlier|previous|remember|said|say|mean|know|learn|after|led to|happened|story|recap|plot|actor|actress|plays)\\b|warum|vorher|المشهد السابق|لماذا")
+// Routes extra decoding and retrieval only. Neither an untranscribed utterance nor
+// a question outside these patterns is permission to discard the story.
+private val sceneAction = Regex(
+    """(?iu)\b(?:(?:pour|spill|fill|empty|mix|add|hand|pass|hide|swallow|inject|carry|throw|put|pack|plant|remove|take|drink|burn|switch|swap|give|leave|pick|pull|use|load|open|close|place|break|steal|send|bring|drop|trade|dump|spray|smear|apply|spread|slip|cut|bury|deliver|insert|replace|exchange|grab|transfer|tip|push)(?:s|es|d|ed|ing)?|emptied|carried|carrying|hid|hidden|hiding|threw|thrown|took|taken|drank|drinking|gave|given|left|broke|stole|stolen|sent|brought|buried|putting|using|taking|giving|placing|leaving|material|substance|liquid|powder|contents?|ingredient|mixture|chemicals?|what(?:'s| is| was) (?:it|that|this) for|what (?:kind|type|exactly)|which (?:one|thing)|gegossen|schüttet|geschüttet|flüssigkeit|stoff)\b|سكب|صبّ|المادة|السائل"""
+)
 
-internal fun talkUsesPausedImageOnly(question: String): Boolean =
-    (question.isBlank() || !talkNarrativeIntent.containsMatchIn(question)) &&
-        (question.isBlank() || parseTalkRecallRequest(question, Double.MAX_VALUE).mode !in setOf(
-            TalkRecallMode.PREVIOUS, TalkRecallMode.TIMESTAMP, TalkRecallMode.RECAP,
-        ))
+internal fun talkSceneAction(question: String): Boolean = sceneAction.containsMatchIn(question) &&
+    !Regex("""(?i)^\s*(?:please\s+)?(?:open|play|pause|resume|skip|seek|switch|give me|show me|turn|set|change|close|stop|add to)\b""").containsMatchIn(question)
+
+/** Before live ASR there is no question to classify. Keep both the lead-in and
+ * the last few seconds. Never pass a future frame or a duplicate of the still. */
+internal fun talkSceneSequence(scene: TalkSceneContext, question: String, still: TalkSceneFrame?): List<TalkSceneFrame> {
+    val mode = parseTalkRecallRequest(question, scene.anchorSeconds).mode
+    if (mode == TalkRecallMode.TIMESTAMP) return emptyList()
+    val eligible = sceneFrameSelection(scene.frames, scene.anchorSeconds)
+        .filterNot { still != null && kotlin.math.abs(still.seconds - it.seconds) < .1 }
+    val offsets = if (question.isBlank() || talkNeedsCurrentSceneObservation(question))
+        listOf(32.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.0) else listOf(16.0, 6.0, 2.0, 0.0)
+    return offsets.mapNotNull { offset ->
+        eligible.minByOrNull { kotlin.math.abs(scene.anchorSeconds - offset - it.seconds) }
+    }.distinctBy { it.seconds }.sortedBy { it.seconds }
+}
 
 /** Narrative recall already has timed text and relevant footage. It must not wait for
  * a second observer of the unrelated paused still before answering an earlier event. */
@@ -105,7 +120,7 @@ internal fun talkNeedsCurrentSceneObservation(question: String): Boolean {
         Regex("(?i)\\b(agreed?|secret|disagreement|lying|lied|belief|believe|intention|promis(?:e|ed|es)|warned|warning|plan)\\b").containsMatchIn(question)) return false
     val physical=Regex("(?i)\\b(fall|fell|push|pushed|hit|crash|shoot|shot|collapse|collapsed|drop|dropped|fight|fighting|attack|attacked|grab|grabbed|slip|slipped|chase|chased|chasing|escape|escaped|escaping|flee|fled|fleeing|comfort|comforting|running|jump|jumped)\\b|سقط|دفع|ضرب|انهار|gestürzt|gefallen|geschossen").containsMatchIn(question)
     val currentAction=Regex("(?i)what(?:'s| is| was) (?:happening|going on)|what happened|what (?:are|were|is|was) .{0,35}doing|(?:explain|describe) (?:this|the current) scene|was passiert|ماذا يحدث").containsMatchIn(question)
-    return physical||currentAction
+    return physical || currentAction || talkSceneAction(question)
 }
 
 /** PlayedDialoguePcm contains 20ms frames of 16kHz mono PCM, never microphone audio. */

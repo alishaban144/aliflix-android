@@ -10,6 +10,7 @@ import org.json.JSONObject
 internal class TalkStoryContext(private val scope:CoroutineScope,
     private val post:suspend(JSONObject)->JSONObject) {
     private val jobs=linkedMapOf<String,Deferred<JSONObject?>>()
+    private var newestRequest: String? = null
     private val ready=linkedMapOf<String,JSONObject>()
     private val analysedFrames=linkedMapOf<String,String>()
     private val preparedQuestions=linkedMapOf<String,String>()
@@ -18,27 +19,34 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
     internal var elapsedMs=0L;private set
     private fun memoryKey(scene:TalkSceneContext)="${scene.identity}:${scene.revision}:${(scene.anchorSeconds*10).toLong()}:${scene.metadata.optString("subtitleEdition")}:${scene.metadata.optJSONArray("dialogue")?.toString()?.hashCode()}"
     private fun frameKey(scene:TalkSceneContext)=scene.frames.joinToString{(it.seconds*10).toLong().toString()}
-    fun clear(){jobs.values.forEach{it.cancel()};jobs.clear();ready.clear();analysedFrames.clear();preparedQuestions.clear();retryAfter.clear()}
-    fun attach(scene:TalkSceneContext){
-        ready[memoryKey(scene)]?.let{scene.metadata.put(if(it.optString("status")=="research_ready")"storyResearch" else "storyUnderstanding",it)}
-        scene.metadata.put("storyState",if(ready[memoryKey(scene)]?.optString("status") in setOf("grounded","research_ready"))ready[memoryKey(scene)]!!.optString("status") else if(jobs.any{(key,job)->key.startsWith(memoryKey(scene)+":")&&job.isActive})"preparing" else "limited")
+    fun clear(){newestRequest=null;jobs.values.forEach{it.cancel()};jobs.clear();ready.clear();analysedFrames.clear();preparedQuestions.clear();retryAfter.clear()}
+    fun attach(scene:TalkSceneContext, question:String = ""){
+        val key = memoryKey(scene)
+        val stored = ready[key]?.takeIf { preparedQuestions[key].isNullOrBlank() || preparedQuestions[key] == question }
+        scene.metadata.remove("storyResearch")
+        scene.metadata.remove("storyUnderstanding")
+        stored?.let { scene.metadata.put(if(it.optString("status")=="research_ready") "storyResearch" else "storyUnderstanding", it) }
+        scene.metadata.put("storyState", stored?.optString("status") ?:
+            if (jobs.any { (id, job) -> id.startsWith("$key:") && job.isActive }) "preparing" else "limited")
     }
     fun recallQuery(scene:TalkSceneContext,question:String):String = expandedTalkStoryQuery(question,
         scene.metadata.optJSONArray("dialogue")?.toString().orEmpty(),ready[memoryKey(scene)])
     fun prepare(scene:TalkSceneContext,host:TalkPlayerHost,question:String="",refresh:Boolean=false):Deferred<JSONObject?> {
         if(!refresh)ready[memoryKey(scene)]?.takeIf{reusableTalkStoryMemory(it.optString("status"),it.optBoolean("deferred"),question.isNotBlank())&&
-            (it.optString("mode")!="direct_player_evidence"||question.isBlank()||preparedQuestions[memoryKey(scene)]==question)&&
+            (question.isBlank() || preparedQuestions[memoryKey(scene)]==question)&&
             (!talkCurrentIdentityQuestion(question)||analysedFrames[memoryKey(scene)]==frameKey(scene))}?.let{return CompletableDeferred(it)}
-        if(SystemClock.elapsedRealtime()<(retryAfter[memoryKey(scene)]?:0L))return CompletableDeferred(ready[memoryKey(scene)])
+        if(SystemClock.elapsedRealtime()<(retryAfter[memoryKey(scene)]?:0L))return CompletableDeferred(null)
         val recall=host.talkStoryEvidence()?:return CompletableDeferred(null)
         val prefix=recall.optJSONObject("storyThroughAnchor")?:return CompletableDeferred(null)
         val rows=prefix.optJSONArray("dialogue")?:JSONArray()
-        val key=memoryKey(scene)+":"+rows.toString().hashCode()+":"+question
+        val key=memoryKey(scene)+":"+rows.toString().hashCode()+":"+refresh+":"+question
+        if (question.isNotBlank()) newestRequest = key
+        else if (jobs.any { (id, job) -> id == newestRequest && job.isActive }) return CompletableDeferred(null)
         jobs[key]?.takeIf{it.isActive}?.let{return it}
         jobs.remove(key)
         val anchor=scene.anchorSeconds
-        val chosen=listOfNotNull(scene.frames.firstOrNull(),scene.frames.getOrNull(scene.frames.size/3),
-            scene.frames.getOrNull(scene.frames.size*2/3),scene.frames.lastOrNull()).distinctBy{it.seconds}.filter{it.seconds<=anchor}
+        val chosen = if (!refresh) emptyList() else talkSceneSequence(scene,question,null)
+            .filter { it.jpeg.size <= 160_500 }.takeLast(4)
         val packet=JSONObject().put("id",scene.metadata.optInt("id")).put("kind",scene.metadata.optString("type"))
             .put("title",scene.metadata.optString("title").take(180)).put("sourceKey",scene.key.take(600))
             .put("anchorSeconds",anchor).put("mode",if(refresh)"analysis"else "sources").put("question",question.take(1600))
@@ -52,17 +60,22 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
         return scope.async {
             val result=try{post(JSONObject().put("story",packet))}
             catch(cancelled:CancellationException){throw cancelled}
-            catch(error:Exception){issue=error.message.orEmpty().take(180);retryAfter[memoryKey(scene)]=SystemClock.elapsedRealtime()+45000;null}
+            catch(error:Exception){issue=error.message.orEmpty().take(180);null}
+            // Opening research can finish after a more specific request or a seek.
+            if (question.isNotBlank() && newestRequest != key ||
+                question.isBlank() && newestRequest?.startsWith(memoryKey(scene)+":") == true ||
+                TalkPlayerConnection.current()?.talkScene()?.let{memoryKey(it)} != memoryKey(scene)) return@async null
             elapsedMs=SystemClock.elapsedRealtime()-began
             if(result?.optString("status") in setOf("grounded","research_ready"))issue=""
-            if(TalkPlayerConnection.current()?.talkScene()?.let{memoryKey(it)}==memoryKey(scene)&&result!=null){
+            if (result?.optString("status") !in setOf("grounded", "research_ready")) {
+                retryAfter[memoryKey(scene)] = SystemClock.elapsedRealtime() + if (question.isBlank()) 2_000 else 10_000
+                while(retryAfter.size>8)retryAfter.remove(retryAfter.keys.first())
+            } else if (result != null) {
                 ready[memoryKey(scene)]=result
                 preparedQuestions[memoryKey(scene)]=question
                 analysedFrames[memoryKey(scene)]=frameKey(scene)
                 while(ready.size>4){val oldest=ready.keys.first();ready.remove(oldest);analysedFrames.remove(oldest);preparedQuestions.remove(oldest)}
-                if(result.optString("status") !in setOf("grounded","research_ready"))retryAfter[memoryKey(scene)]=SystemClock.elapsedRealtime()+45000
-                while(retryAfter.size>8)retryAfter.remove(retryAfter.keys.first())
-                attach(scene)
+                retryAfter.remove(memoryKey(scene))
             }
             result
         }.also{deferred->jobs[key]=deferred;while(jobs.size>4){jobs.remove(jobs.keys.first())?.cancel()}}
@@ -70,7 +83,8 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
     suspend fun await(scene:TalkSceneContext,host:TalkPlayerHost,question:String="",refresh:Boolean=false):JSONObject? {
         val work=prepare(scene,host,question,refresh)
         val result=withTimeoutOrNull(if(refresh||question.isNotBlank())20000 else 9500){work.await()}
-        attach(scene);return result?:ready[memoryKey(scene)]
+        if (TalkPlayerConnection.current()?.talkScene()?.let{memoryKey(it)} != memoryKey(scene)) return null
+        return result ?: ready[memoryKey(scene)]?.takeIf { preparedQuestions[memoryKey(scene)] == question }
     }
 }
 

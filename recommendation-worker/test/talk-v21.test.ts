@@ -55,6 +55,21 @@ describe('talk v21 discovery, screen awareness, and zero-fluff upgrades', () => 
  });
 });
 
+it('waits for question-specific evidence only on supported player voice connections', () => {
+ const player = {id: 42, type:'tv', season:2, episode:5};
+ const setup = (version: number, textMode: boolean, activePlayer?: typeof player) =>
+    liveSetup(TalkContextSchema.parse({companionVersion:version, textMode, activePlayer, recentProgress:[]}));
+ const read = (live:ReturnType<typeof liveSetup>) => live.tools[0].functionDeclarations.find(tool=>tool.name==='scene_evidence');
+ const voice = setup(23,false,player);
+ expect(read(voice)).toMatchObject({behavior:'BLOCKING',parameters:{required:['question']}});
+ expect(read(setup(22,false,player))).toBeUndefined();
+ expect(read(setup(23,true,player))).toBeUndefined();
+ expect(read(setup(23,false))).toBeUndefined();
+ expect(voice.systemInstruction.parts[0].text).toContain('BEFORE speaking');
+ expect(voice.systemInstruction.parts[0].text).toContain('Questions may use read-only');
+ expect(voice.systemInstruction.parts[0].text).not.toContain('never questions or hypotheticals');
+});
+
 describe('talk v22 fast written chat', () => {
  it('declares deliver_chat_reply and fast written instructions only for v22 textMode while keeping AUDIO modality', () => {
   const chatV22 = TalkContextSchema.parse({ companionVersion: 22, textMode: true, recentProgress: [] });

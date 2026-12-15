@@ -141,8 +141,8 @@ export async function expandGeneratedContinuation(
   }
 }
 
-async function enforceRateLimit(request: Request, env: RecommendationEnv): Promise<void> {
-  const key = request.headers.get('cf-connecting-ip') || 'unknown';
+async function enforceRateLimit(request: Request, env: RecommendationEnv, scope = 'general'): Promise<void> {
+  const key = scope + ':' + (request.headers.get('cf-connecting-ip') || 'unknown');
   const limit = await env.RECOMMENDATION_RATE_LIMITER.limit({ key });
   if (!limit.success) throw new ServiceError('RATE_LIMITED', 'Too many requests', 429, true);
 }
@@ -332,7 +332,7 @@ export default {
         const excluded = (url.searchParams.get('exclude') || '').split(',').map(value => Number(value)).filter(value => Number.isInteger(value) && value > 0).slice(0, 500);
         if (excluded.length) cacheUrl.searchParams.set('exclude', excluded.join(','));
         return await cachedCatalogue(cacheUrl, isDiscover ? DISCOVER_CACHE : SEARCH_CACHE, ctx, async () => {
-          await enforceRateLimit(request, env);
+          await enforceRateLimit(request, env, isDiscover ? 'general' : 'interactive-search');
           if (!isDiscover) return catalogueSearch(env, query, filter, page);
           return /^(genre|keyword):/.test(category)
             ? browse(env, category, page, excluded)
@@ -394,7 +394,7 @@ export default {
               throw new ServiceError('TMDB_UNAVAILABLE', 'Home catalogue is temporarily unavailable', 503, true);
             }
           }
-          await enforceRateLimit(request, env);
+          await enforceRateLimit(request, env, isTitleSearch || isCompanySearch ? 'title-search' : 'general');
           if (titleMatch) return titleDetails(env, titleMatch[1] as 'movie' | 'tv', Number(titleMatch[2]));
           if (personMatch) return personCredits(env, Number(personMatch[1]));
           if (isTitleSearch) return titleSearch(env, query);

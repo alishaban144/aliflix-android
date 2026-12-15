@@ -64,6 +64,19 @@ describe('deterministic mobile Discover', () => {
     expect(validDiscoveryItem({ ...item, genre_ids: [18] }, 'movie', 'fast-paced', today)).toBe(false);
     expect(validDiscoveryItem({ ...item, genre_ids: [80, 10751] }, 'tv', 'dark', today)).toBe(false);
   });
+  it('keeps titles and people when the combined endpoint fails and never mistakes an outage for no matches', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/multi') || path.endsWith('/tv')) return new Response('', {status:503});
+      if (path.includes('/genre/')) return response({ genres: [] });
+      return response(page(path.endsWith('/person') ? [{id:12,name:'Person'}] : [item]));
+    }));
+    const recovered = await catalogueSearch({...env}, 'Example', 'all', 1);
+    expect(recovered.results[0].mediaType).toBe('movie');
+    expect(recovered.people[0].tmdbId).toBe(12);
+    vi.stubGlobal('fetch',vi.fn(async () => new Response('', {status:503})));
+    await expect(catalogueSearch({...env}, 'Example', 'all', 1)).rejects.toMatchObject({code:'TMDB_UNAVAILABLE'});
+  });
   it('uses multi-search for people and typed search endpoints for filters with no model credentials', async () => {
     const paths: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

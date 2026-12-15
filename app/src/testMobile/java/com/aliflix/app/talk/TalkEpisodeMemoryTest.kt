@@ -8,6 +8,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TalkEpisodeMemoryTest {
+    @Test fun beforeSpeechRecognitionDistinctiveWordsFindEarlierSetupBeyondRecentPage() {
+        val cues = (0..1000 step 3).map { time -> cue(time.toDouble(), time + 1.0, when(time) {
+            12 -> "There's a second key in the locket."
+            945 -> "Who gave you this locket?"
+            966 -> "The locket belongs to Nora."
+            else -> "Weather station log number $time. Conditions unchanged, report again later."
+        }) }
+        val packet = buildTalkRecallPacket("current scene", parseTalkRecallRequest("current scene",950.0),
+            950.0, cues, "timed_captions", "cut", emptyList(), emptyList())
+        val earlier = packet.getJSONArray("matchingExchanges")
+        assertEquals(1, earlier.length())
+        assertTrue(earlier.toString().contains("second key"))
+        assertFalse(packet.toString().contains("Nora"))
+    }
+
+    @Test fun rankedExchangeIncludesCorrectionDespiteSmallPageAndExcludesLaterReveal() {
+        val query = "Why is the oil important?"
+        val packet = buildTalkRecallPacket(query, parseTalkRecallRequest(query, 955.0), 955.0,
+            listOf(cue(1.0, 3.0, "Opening scene"), cue(800.0, 801.0, "It's oil."),
+                cue(802.0, 804.0, "No, that is tracing dye."), cue(902.0, 903.0, "spoiler"),
+                cue(956.0, 959.0, "The oil belongs to Mari.")),
+            "timed_captions", "cut", emptyList(), emptyList(), characterBudget = 2)
+        val exchanges = compactTalkStoryForLive(packet).getJSONArray("matchingExchanges")
+        assertEquals(1, exchanges.length())
+        assertTrue(exchanges.toString().contains("tracing dye"))
+        assertFalse(exchanges.toString().contains("Mari"))
+    }
+
     @Test fun vagueSceneQuestionRetrievesAnEarlierCauseUsingEstablishedStoryEntities() {
         val research=org.json.JSONObject().put("mentionedCharacters",org.json.JSONArray().put("Jane Blankenship").put("Future Identity"))
             .put("establishedSearchTerms",org.json.JSONArray().put("Wardex").put("Daniel"))

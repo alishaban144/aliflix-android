@@ -4,12 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TalkSceneContextTest {
-    @Test fun currentDetailsUseThePauseWhileStoryAndIdentityKeepEvidence() {
-        assertTrue(talkUsesPausedImageOnly("What is the red object next to the mug?"))
-        assertTrue(talkUsesPausedImageOnly("Describe the car and the sign to its left"))
-        assertFalse(talkUsesPausedImageOnly("Who plays the woman in the blue shirt?"))
-        assertFalse(talkUsesPausedImageOnly("Why did she leave, and is the door open?"))
-        assertFalse(talkUsesPausedImageOnly("What happened at 4:30?"))
+    @Test fun firstSyllableAndPropQuestionsKeepTheSequenceWithoutDuplicatingTheStill() {
+        val frames = (60..102).map { TalkSceneFrame(it.toDouble(), byteArrayOf(1)) }
+        val scene = TalkSceneContext("film", 1, 100.0, org.json.JSONObject(), frames)
+        for (q in listOf("", "What material did the soldier pour into the hatch?", "What was that?",
+            "Describe the car and the sign to its left", "What did he just give her?")) {
+            val seconds = talkSceneSequence(scene, q, frames[40]).map { it.seconds }
+            assertTrue(q, seconds.size >= 3 && seconds.first() <= 84 && seconds.last() == 99.0)
+            assertEquals(seconds.distinct().sorted(), seconds)
+        }
+        assertTrue(talkSceneSequence(scene, "What happened at 4:30?", null).isEmpty())
+    }
+    @Test fun physicalActionsRetrieveEarlierSetupEvenWithoutSceneKeywords() {
+        for (q in listOf("What material did the soldier pour into the hatch?", "Which liquid was poured?",
+            "What did she hand him?", "Was hat er da reingeschüttet? Was ist das für ein Stoff?", "ما المادة التي سكبها؟")) {
+            assertTrue(q, talkSceneQuestion(q))
+            assertTrue(q, talkNeedsCurrentSceneObservation(q))
+            assertEquals(q, TalkRecallMode.SEARCH, parseTalkRecallRequest(q, 900.0).mode)
+        }
+        assertFalse(talkNeedsCurrentSceneObservation("Switch subtitles to English"))
     }
     @Test fun visualReferentsRequireImageEvidenceEvenInUnusualQuestionForms() {
         for(question in listOf("Is she wearing red?", "Could the woman in red actually see the door?", "Is that cup empty?", "Which person on the left is holding the bag?")) {

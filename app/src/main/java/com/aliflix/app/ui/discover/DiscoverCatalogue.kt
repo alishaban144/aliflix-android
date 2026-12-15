@@ -17,6 +17,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +43,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal val discoveryCategories = linkedMapOf(
     "trending" to "Trending", "new" to "New", "top-rated" to "Top Rated",
@@ -57,6 +61,8 @@ internal class CatalogueSession {
     var sections by mutableStateOf<List<Pair<String, String>>>(emptyList())
     var nextPage = 1
     var updatedAt = 0L
+    var pendingRecovery = false
+    var retryDelayMs = 0L
 }
 
 /** ViewModel-owned results survive tab/destination changes; bounded cache and one request per session. */
@@ -64,6 +70,7 @@ internal class DiscoverCatalogueStore(
     private val client: RecommendationAiClient,
     private val titleSearch: com.aliflix.app.data.TypoTolerantTitleSearch? = null,
     private val homeContent: () -> HomeContent? = { null },
+    private val pageRequest: suspend (String?, String, String, Int, Set<Int>) -> org.json.JSONObject = client::cataloguePage,
 ) {
     val appliedFilterState=mutableStateOf<com.aliflix.app.recommendation.CatalogDiscoverySpec?>(null)
     val filters=DiscoverFilterStore(client)
@@ -87,18 +94,22 @@ internal class DiscoverCatalogueStore(
     ) {
         val session = session(category, query, filter)
         if (session.loading || (more && !session.hasMore)) return
-        if (!more && !force && System.currentTimeMillis() - session.updatedAt < 900_000) return
+        val freshness = if (session.items.isEmpty() && session.people.isEmpty()) 15_000L else 900_000L
+        if (!more && !force && !session.pendingRecovery && System.currentTimeMillis() - session.updatedAt in 0 until freshness) return
         session.loading = true
         session.error = null
         try {
             val json = requests.withPermit {
-                client.cataloguePage(category, query, filter, if (more) session.nextPage else 1, excludedTmdbIds)
+                pageRequest(category, query, filter, if (more) session.nextPage else 1, excludedTmdbIds)
             }
             val definitions = json.optJSONArray("sections")
             session.sections = (0 until (definitions?.length() ?: 0)).map { definitions!!.getJSONObject(it).let { it.getString("id") to it.getString("name") } }
-            val results = json.optJSONArray("results")
-            val items = (0 until (results?.length() ?: 0)).map { index ->
-                val item = V3CatalogMedia.fromJson(results!!.getJSONObject(index))
+            val results = json.getJSONArray("results")
+            val page = json.getInt("page")
+            val items = (0 until results.length()).mapNotNull { index ->
+                val item = runCatching { V3CatalogMedia.fromJson(results.getJSONObject(index)) }.getOrNull()
+                    ?.takeIf { it.tmdbId > 0 && it.title.isNotBlank() && it.mediaType in setOf("movie", "tv") }
+                    ?: return@mapNotNull null
                 Media(
                     id = item.tmdbId, type = MediaType.from(item.mediaType), title = item.title,
                     overview = item.overview.orEmpty(), posterPath = item.posterPath,
@@ -108,15 +119,16 @@ internal class DiscoverCatalogueStore(
                 )
             }
             val rawPeople = json.optJSONArray("people")
-            val people = (0 until (rawPeople?.length() ?: 0)).map { index ->
-                rawPeople!!.getJSONObject(index).let {
+            val people = (0 until (rawPeople?.length() ?: 0)).mapNotNull { index ->
+                rawPeople!!.optJSONObject(index)?.takeIf { it.optInt("tmdbId") > 0 && it.optString("name").isNotBlank() }?.let {
                     MediaCreator(
                         it.getInt("tmdbId"), it.getString("name"),
                         it.optString("profilePath").takeIf { value -> value.startsWith("/") },
                     )
                 }
             }
-            val recovered = if (category == null &&
+            check(results.length() == 0 || items.isNotEmpty())
+            val recovered = if (category == null && (items.isNotEmpty() || people.isEmpty()) &&
                 filter != "People" && !more && titleSearch != null) titleSearch.search(query, items,
                     cacheScope = if (filter in setOf("Movies", "Series")) filter else "") else null
             val visible = recovered?.items?.filter { item ->
@@ -125,20 +137,27 @@ internal class DiscoverCatalogueStore(
                     "Series" -> item.type == MediaType.TV
                     else -> true
                 }
-            } ?: items
+            } ?: items.filter { filter != "People" && it.id !in excludedTmdbIds }
             session.items = if (more)
                 (session.items + visible).distinctBy(Media::key) else visible
             if (!more) session.correctedTitle = recovered?.correctedTitle?.takeIf { visible.isNotEmpty() }
             session.people = if (more)
                 (session.people + people).distinctBy(MediaCreator::tmdbId) else people
-            if (true) {
-                session.nextPage = json.getInt("page") + 1
-                session.hasMore = json.optBoolean("hasMore") && session.correctedTitle == null
-            }
+            session.nextPage = page + 1
+            session.hasMore = json.optBoolean("hasMore") && session.correctedTitle == null
             session.updatedAt = System.currentTimeMillis()
+            session.pendingRecovery = false
+            session.retryDelayMs = 0
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            val reason = failure as? com.aliflix.app.recommendation.RecommendationAiClientException
+            session.pendingRecovery = category == null && !more && reason?.retryable != false
+            session.retryDelayMs = when (reason?.code) {
+                "RATE_LIMITED" -> 60_000
+                "TMDB_RATE_LIMITED" -> 30_000
+                else -> (session.retryDelayMs * 2).coerceIn(1_000L, 60_000L)
+            }
             if (session.items.isEmpty() && session.people.isEmpty() && !more) {
                 val rails = homeContent()?.rails.orEmpty()
                 val source = when (category) {
@@ -157,10 +176,34 @@ internal class DiscoverCatalogueStore(
                         }
                     }.distinctBy(Media::key).toList()
                 if (session.items.isNotEmpty()) session.hasMore = false
+                if (category == null && filter != "People" && titleSearch != null) {
+                    val recovered = try {
+                        withTimeoutOrNull(3_500) {
+                            titleSearch.search(query, cacheScope = if (filter in setOf("Movies","Series")) filter else "")
+                        }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null }
+                    val matches = recovered?.items.orEmpty().filter { it.id !in excludedTmdbIds }
+                    if (matches.isNotEmpty()) {
+                        session.items = matches
+                        session.correctedTitle = recovered?.correctedTitle
+                        session.hasMore = false
+                    }
+                }
             }
             if (session.items.isEmpty() && session.people.isEmpty()) session.error = "Catalogue unavailable"
         } finally {
             session.loading = false
+        }
+    }
+
+    suspend fun loadVisibleSearch(category: String?, query: String, filter: String) {
+        val active = session(category, query, filter)
+        load(category, query, filter)
+        while (active.pendingRecovery) {
+            delay(active.retryDelayMs)
+            if (active.pendingRecovery && active === session(category, query, filter)) load(category, query, filter)
+            else break
         }
     }
 }
@@ -180,9 +223,12 @@ internal fun DiscoverCatalogueContent(
     val category = if (query.isBlank()) "trending" else null
     val session = store.session(category, query, filter)
     val scope = rememberCoroutineScope()
-    LaunchedEffect(query, filter) {
-        if (query.isNotBlank()) delay(280)
-        store.load(category, query, filter)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(store, lifecycle, query, filter) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (query.isNotBlank()) delay(280)
+            store.loadVisibleSearch(category, query, filter)
+        }
     }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(112.dp),

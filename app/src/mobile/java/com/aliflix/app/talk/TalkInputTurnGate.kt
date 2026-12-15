@@ -1,5 +1,9 @@
 package com.aliflix.app.talk
 
+// Keep a natural breath inside a question. ASR may lag the audio, so the
+// minimum pause does not depend on receiving a transcript in time.
+internal const val PLAYER_END_SILENCE_MS = 1_152
+
 /** The sole microphone turn owner. Only confirmed near-end speech opens an
  * activity; transcripts and model/tool events never create microphone turns.
  * Each decision receives the exact 32 ms frame that Silero evaluated. */
@@ -156,12 +160,13 @@ internal class TalkInputTurnGate {
         }
 
         if (quietMs >= endSilenceMs || activeMs >= maxTurnMs) {
+            val retainLastFrame = near && !echo
             active = false
             quietMs = 0
             activeMs = 0
             resumeVoicedFrames = 0
             turnSpeechRms = 0.0
-            return Decision(end = true, frames = listOf(pcm))
+            return Decision(end = true, frames = if (retainLastFrame) listOf(pcm) else emptyList())
         }
         return Decision(frames = listOf(pcm), holdTail = quietMs >= 192)
     }

@@ -159,7 +159,7 @@ internal fun parseTalkRecallRequest(question: String, anchorSeconds: Double): Ta
         .filter { it.length >= 3 && it !in recallStopWords }
         .distinct()
         .take(8)
-    return if ((searchWords.containsMatchIn(clean) || Regex("(?i)\\b(why|how|reason|cause|earlier|beginning)\\b").containsMatchIn(clean)) && terms.isNotEmpty()) {
+    return if ((searchWords.containsMatchIn(clean) || talkSceneAction(clean) || Regex("(?i)\\b(why|how|reason|cause|earlier|beginning)\\b").containsMatchIn(clean)) && terms.isNotEmpty()) {
         TalkRecallRequest(TalkRecallMode.SEARCH, terms = terms)
     } else TalkRecallRequest(TalkRecallMode.CONTEXT)
 }
@@ -243,6 +243,32 @@ private fun recapTimeline(scenes: List<TalkCueScene>): List<TalkCueScene> {
 private fun excerpt(text: String, limit: Int = 700): String =
     if (text.length <= limit) text else text.take(limit / 2).trimEnd() + " … " + text.takeLast(limit / 2).trimStart()
 
+/** Match words, not substrings (e.g. "oil" inside "spoiler"). Preserve the
+ * surrounding exchange so a correction or a denial travels with the clue.
+ * The input is already clipped by buildTalkCueScenes to this pause. */
+private fun matchingExchanges(cues: List<SubtitleCue>, terms: List<String>, infer: Boolean = false): List<SubtitleCue> {
+    if (terms.isEmpty() || cues.isEmpty()) return emptyList()
+    val words = Regex("[\\p{L}\\p{N}]+")
+    val matches = cues.map { cue ->
+        words.findAll(cue.text.lowercase(Locale.ROOT)).map { it.value }.filter { it in terms }.toSet()
+    }
+    val frequencies = matches.flatten().groupingBy { it }.eachCount()
+    val ranked = matches.indices.filter { index ->
+        matches[index].any { !infer || frequencies.getValue(it) <= maxOf(3, cues.size / 30) }
+    }.sortedWith(
+        compareByDescending<Int> { index ->
+            matches[index].sumOf { term -> kotlin.math.ln(1.0 + cues.size.toDouble() / frequencies.getValue(term)) }
+        }.thenByDescending { cues[it].startSeconds }
+    )
+    val hits = mutableListOf<SubtitleCue>()
+    for (index in ranked) {
+        val cue = cues[index]
+        if (hits.none { kotlin.math.abs(it.startSeconds - cue.startSeconds) < 12.0 }) hits.add(cue)
+        if (hits.size == 5) break
+    }
+    return hits
+}
+
 internal fun buildTalkRecallPacket(
     query: String,
     request: TalkRecallRequest,
@@ -267,11 +293,17 @@ internal fun buildTalkRecallPacket(
         scenes.sumOf { it.text.length } > 12_000 &&
         !Regex("(?i)\\b(opening|beginning|start of|first scene)\\b").containsMatchIn(query)
     val availableCues=scenes.flatMap { it.cues }
-    val weightedTerms=request.terms.map { term -> term to (1.0+kotlin.math.ln((availableCues.size+1.0)/(availableCues.count { it.text.contains(term,true) }+1.0))) }
-    val hits=if(focusedQuestion)availableCues.map { cue -> cue to weightedTerms.sumOf { (term,weight) -> if(cue.text.contains(term,true))weight else 0.0 } }
-        .filter { it.second>0 }.sortedByDescending { it.second }.take(8).map { it.first } else emptyList()
+    // At speech onset ASR has not arrived yet. Independently link distinctive
+    // words from the current exchange to earlier setups outside the live page.
+    val opening = focusedQuestion && query == "current scene"
+    val hits = if (opening) {
+        val terms = availableCues.asReversed().asSequence().takeWhile { it.startSeconds >= anchorSeconds - 35 }
+            .flatMap { it.text.lowercase(Locale.ROOT).split(Regex("[^\\p{L}]+")) }
+            .filter { it.length >= 4 && it !in recallStopWords }.distinct().take(32).toList()
+        matchingExchanges(availableCues.filter { it.endSeconds < anchorSeconds - 300 }, terms, infer = true)
+    } else matchingExchanges(availableCues, request.terms)
     val storyScenes = if (focusedQuestion) buildTalkCueScenes(cues.filter { cue ->
-        cue.endSeconds >= anchorSeconds - 300 || hits.any { hit ->
+        cue.endSeconds >= anchorSeconds - 300 || !opening && hits.any { hit ->
             cue.startSeconds <= hit.endSeconds + 25 && cue.endSeconds >= hit.startSeconds - 25
         }
     }, anchorSeconds)
@@ -301,7 +333,18 @@ internal fun buildTalkRecallPacket(
     val selectedUnwatched = selected.filter { sceneWatchedFraction(it.scene, watchedRanges) < .35 }
     if (selectedUnwatched.isNotEmpty()) gaps += "Some requested scenes were skipped in this session. Evidence retrieved now can describe them; never claim the viewer watched them. Attached earlier video frames support visual facts and the transcript supports dialogue."
 
+    // Prioritise the exchange itself even when the chronological page runs out.
+    // Never present a retrieved word as proof of the speaker's identity.
+    val exchanges = if (request.mode == TalkRecallMode.SEARCH || opening) JSONArray().apply {
+        for (hit in hits.take(3)) {
+            val nearby = availableCues.filter { it.startSeconds in hit.startSeconds - 12.0..hit.endSeconds + 15.0 }
+            put(JSONObject().put("matchAt", hit.startSeconds)
+                .put("exchange", JSONArray(nearby.sortedBy { kotlin.math.abs(it.startSeconds - hit.startSeconds) }
+                    .take(9).sortedBy { it.startSeconds }.map { JSONArray().put(it.startSeconds).put(it.text.take(180)) })))
+        }
+    } else null
     val packet = JSONObject()
+        .put("matchingExchanges", exchanges)
         .put("status", "recalled")
         .put("mode", request.mode.name.lowercase(Locale.ROOT))
         .put("query", query.take(1600))

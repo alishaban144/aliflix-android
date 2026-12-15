@@ -9,6 +9,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TypoTolerantTitleSearchTest {
+    @Test fun missingLetterInLongTokenKeepsEnoughPrefixToFindItOnPageOne() = runTest {
+        val intended = movie(157336, "Interstellar")
+        val search = TypoTolerantTitleSearch { if (it == "interst") listOf(intended) else emptyList() }
+        assertEquals(listOf(intended), search.search("Interstllar").items)
+    }
+
+    @Test fun anEmptyLookupOrAnOlderCorrectionNeverMasksFreshCatalogueResults() = runTest {
+        val exact = movie(5, "Up")
+        var calls = 0
+        val search = TypoTolerantTitleSearch { if (++calls == 1) emptyList() else listOf(exact) }
+        assertTrue(search.search("Up").items.isEmpty())
+        assertEquals(listOf(exact), search.search("Up").items)
+        val fresh = listOf(exact, movie(9, "Up Again"))
+        assertEquals(fresh, search.search("Up", fresh).items)
+    }
     private fun movie(id: Int, title: String) = Media(id, MediaType.MOVIE, title)
 
     @Test fun missingTitleIsRetrievedByFallbackAndCachedAcrossEntryPoints() = runTest {

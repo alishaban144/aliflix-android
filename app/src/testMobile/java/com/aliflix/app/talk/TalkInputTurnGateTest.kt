@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TalkInputTurnGateTest {
+ @Test fun playerKeepsBothClausesAcrossAOneSecondBreathAndTheFinalVoicedFrameAtTheLimit() {
+  val gate = TalkInputTurnGate()
+  repeat(4) { gate.accept(frame(8), .99f, false, endSilenceMs=PLAYER_END_SILENCE_MS) }
+  repeat(32) { assertFalse(gate.accept(frame(), 0f, false, endSilenceMs=PLAYER_END_SILENCE_MS).end) }
+  assertFalse(gate.accept(frame(8), .99f, false, endSilenceMs=PLAYER_END_SILENCE_MS).start)
+  val last = frame(9)
+  val decision = gate.accept(last,.99f,false,maxTurnMs=1100)
+  assertTrue(decision.end)
+  assertSame(last,decision.frames.single())
+ }
  private fun frame(value:Int=0)=ByteArray(1024){value.toByte()}
  @Test fun silenceAndEchoNeverOpenAnActivityEvenDuringLongOutput(){
   val gate=TalkInputTurnGate()

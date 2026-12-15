@@ -31,7 +31,8 @@ class TypoTolerantTitleSearch(
             else -> true
         }
         return lock.withLock {
-            cache[key]?.takeIf { System.currentTimeMillis() - it.at < 900_000 }?.let { return@withLock it.result }
+            cache[key]?.takeIf { System.currentTimeMillis() - it.at < 900_000 &&
+                (initialResults.isNullOrEmpty() || initialResults == it.result.items) }?.let { return@withLock it.result }
             val original = (initialResults ?: retrieveCached(query.trim())).filter(::inScope).distinctBy(Media::key)
             if (original.any { normalize(it.title) == normalizedQuery || titleKey(it.title) == titleKey(query) ||
                 titleKey(it.title).contains(titleKey(query)) } || normalizedQuery.length < 4 || normalizedQuery.length > 160) {
@@ -64,12 +65,14 @@ class TypoTolerantTitleSearch(
         val key = normalize(query)
         rawCache[key]?.takeIf { System.currentTimeMillis() - it.at < 900_000 }?.let { return it.result.items }
         val items = retrieve(query)
+        if (items.isEmpty()) return items
         if (rawCache.size >= 80) rawCache.remove(rawCache.keys.first())
         rawCache[key] = Cached(System.currentTimeMillis(), TitleSearchResult(items))
         return items
     }
 
     private fun remember(key: String, result: TitleSearchResult): TitleSearchResult {
+        if (result.items.isEmpty()) return result
         if (cache.size >= 80) cache.remove(cache.keys.first())
         cache[key] = Cached(System.currentTimeMillis(), result)
         return result
@@ -107,7 +110,10 @@ class TypoTolerantTitleSearch(
             // substitutions/transpositions earlier in a multi-word title.
             if (words.last().length >= 5) queries += (words.dropLast(1) + words.last().dropLast(2)).joinToString(" ")
             if (words.size > 1) queries += words.dropLast(1).joinToString(" ")
-            queries += words.first().take(maxOf(3, words.first().length / 2))
+            // A very short prefix of a long single title can bury the intended
+            // result below the first page. Keep two thirds before trying its suffix.
+            val prefixLength = if (words.size == 1 && first.length >= 9) first.length * 2 / 3 else first.length / 2
+            queries += first.take(maxOf(3, prefixLength))
             if (words.size > 1) queries += words.drop(1).joinToString(" ")
             if (words.size == 1) queries += words.first().takeLast(maxOf(3, (words.first().length + 1) / 2))
             return queries.filter { it.length >= 3 && it != titleKey(query) }.distinct().take(3)

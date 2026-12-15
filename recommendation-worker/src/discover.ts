@@ -102,12 +102,38 @@ export async function discoverCategory(env: RecommendationEnv, category: Discove
   return { category, mediaType: filter, page, hasMore: page < Math.min(500, Math.max(...available.map(b => b.totalPages))), results };
 }
 
+type SearchRow = TmdbListItem & { media_type?: MediaType | 'person'; profile_path?: string; adult?: boolean };
+
+// Recover from an endpoint failure only after normal credential failover. Do
+// not fan out on rate limits, authentication errors or legitimate zero hits.
+async function searchPage(tmdb: TmdbClient, query: string, filter: 'all' | MediaType, page: number) {
+  try {
+    return await (filter === 'all' ? tmdb.searchMulti(query, page) : tmdb.searchTitle(filter, query, page));
+  } catch (error) {
+    if (!(error instanceof ServiceError) || !error.retryable || error.code !== 'TMDB_UNAVAILABLE') throw error;
+    if (filter !== 'all') {
+      const multi = await tmdb.searchMulti(query, page);
+      return { ...multi, results: multi.results.filter(row => row.media_type === filter) };
+    }
+    const kinds = ['movie', 'tv', 'person'] as const;
+    const pages = await Promise.allSettled(kinds.map(async kind => {
+      const data = kind === 'person' ? await tmdb.searchPerson(query, page) : await tmdb.searchTitle(kind, query, page);
+      return { total: data.total_pages, rows: data.results.map(row => ({ ...row, media_type: kind }) as SearchRow) };
+    }));
+    const available = pages.flatMap(batch => batch.status === 'fulfilled' ? [batch.value] : []);
+    const results = available.flatMap(batch => batch.rows);
+    if (!results.length && available.length < kinds.length) throw error;
+    results.sort((a, b) => titleSimilarity(query, b.title || b.name || '') - titleSimilarity(query, a.title || a.name || ''));
+    return { results, total_pages: Math.max(...available.map(batch => batch.total)) };
+  }
+}
+
 export async function catalogueSearch(env: RecommendationEnv, query: string, filter: 'all' | MediaType, page: number) {
   query = query.trim().slice(0, 160);
   if (!query) return { results: [], people: [], page, hasMore: false };
   const tmdb = new TmdbClient(env, 14);
-  const response = filter === 'all' ? await tmdb.searchMulti(query, page) : await tmdb.searchTitle(filter, query, page);
-  const rows = response.results as Array<TmdbListItem & { media_type?: MediaType | 'person'; profile_path?: string; adult?: boolean }>;
+  const response = await searchPage(tmdb, query, filter, page);
+  const rows = response.results as SearchRow[];
   if (page === 1 && !rows.some(r => titleSimilarity(query, r.title || r.name || '') >= .92 || (r.title || r.name || '').toLocaleLowerCase().startsWith(query.toLocaleLowerCase()))) {
     const words = query.split(/\s+/).filter(w => w.length > 2);
     const corrections = await correctedTitles(env, query);

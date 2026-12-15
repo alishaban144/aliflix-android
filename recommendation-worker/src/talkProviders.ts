@@ -146,6 +146,14 @@ export function liveSetup(context: TalkContext) {
    parameters:{type:'OBJECT',properties:{
     text:{type:'STRING',description:'Complete written response in the user language. Italicize film/series titles like *Title*. Zero fluff.'},
    },required:['text']}
+  }]:[]),...(version>=23&&context.activePlayer&&!context.textMode?[{
+   name:'scene_evidence',behavior:'BLOCKING',
+   description:'Read the exact paused movie or episode after hearing the viewer. Call once before answering a spoken scene question. Retrieves the current sequence, earlier dialogue and story context through this pause without moving playback. Never announce it.',
+   parameters:{type:'OBJECT',properties:{
+    question:{type:'STRING',description:'Entire current question with every part, negation, name and time. Keep the original language.'},
+    clues:{type:'STRING',description:'A few search terms from the scene or prior exchange. No guesses, future information or invented answers.'},
+    investigate:{type:'BOOLEAN',description:'True to check an unresolved identity, material, action or contradiction against independent film research and the played evidence.'},
+   },required:['question']},
   }]:[]),...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{
    name:'scene_attention',behavior:'NON_BLOCKING',
    description:'Direct the orb beside actual visible referents in the labeled paused frame. Plan whenever your answer discusses a visible person or object, including motive and dialogue questions such as why he is asking her. For that question, if both people are visible and identifiable in the frame, give each a separate face box in the order each is discussed. Use the current frameId and only the current image for positions. Omit off-screen, ambiguous or unrelated referents. Call once immediately before the answer. Give a tight box and a short verbatim phrase you will say. Add short names, roles or pronouns as aliases only when unambiguous in this reply. Include a return to a person only if the answer actually returns to them. Do not speak about the tool or motion. Continue smoothly without waiting for a result.',

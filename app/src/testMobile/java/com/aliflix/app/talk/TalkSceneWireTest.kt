@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TalkSceneWireTest {
+    @Test fun delayedStoryDataNeverCrossesASeekEpisodeOrSubtitleChange() {
+        val source = JSONObject().put("requestId","source").put("contentKey","tv:7:1:2")
+            .put("positionSeconds",101.0).put("episode",2).put("subtitleEdition","original")
+        assertTrue(sameTalkPause(source, JSONObject(source.toString())))
+        for ((key,value) in listOf("positionSeconds" to 100.99, "positionSeconds" to 115.0,
+            "requestId" to "fallback", "subtitleEdition" to "dub", "episode" to 3)) {
+            assertFalse(key, sameTalkPause(source, JSONObject(source.toString()).put(key,value)))
+        }
+    }
+
+    @Test fun pronounFollowUpsKeepCluesWithoutCarryingAnOldTimestampOrSpoiler() {
+        val lookup = talkSceneLookup("Why that one?", "valve", "What did she pour at 8:30 into the hatch?")
+        assertTrue(lookup.contains("hatch") && lookup.contains("valve"))
+        assertEquals(TalkRecallMode.SEARCH, parseTalkRecallRequest(lookup, 900.0).mode)
+        assertEquals("What happened at 1:15?", talkSceneLookup("What happened at 1:15?", "jam", "old"))
+        val frames = listOf(10.0,12.0,13.0,14.0,15.0).map { TalkSceneFrame(it,byteArrayOf(1)) }
+        val scene = TalkSceneContext("episode",1,14.0,JSONObject(),frames)
+        assertEquals(listOf(10.0,13.0),talkSupplementalFrames(scene,frames,setOf(12.05,14.0)).map{it.seconds})
+    }
     @Test fun worriedCharacterQuestionKeepsBeliefStatusNextToTheActualQuestion() {
         assertTrue(talkSceneQuestionFocus("Why is she nervous about her bag?").contains("BELIEVES"))
         assertTrue(talkSceneQuestionFocus("Who is visiting her?").isEmpty())

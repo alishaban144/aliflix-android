@@ -30,6 +30,33 @@ it('tries every distinct configured key after throttling and auth failure within
  expect(upstream).toHaveBeenCalledTimes(4);
  expect(keys.at(-1)).toBe('third');
 });
+it('keeps cooldowns across new clients and automatically re-enters a recovered key', async () => {
+ const bindings = {...env, CURSOR_SIGNING_SECRET:'test', TMDB_API_KEY:'one', TMDB_API_KEY_2:'two'};
+ vi.spyOn(Math,'random').mockReturnValue(0);
+ const clock = vi.spyOn(Date,'now').mockReturnValue(1_000_000);
+ const keys:string[]=[];
+ vi.spyOn(globalThis,'fetch').mockImplementation(async target=>{
+   keys.push(new URL(String(target)).searchParams.get('api_key')!);
+   if(keys.length===1)return new Response('',{status:429,headers:{'retry-after':new Date(1_060_000).toUTCString()}});
+   return Response.json({results:[]});
+ });
+ await new TmdbClient(bindings).searchMulti('a');
+ await new TmdbClient(bindings).searchMulti('b');
+ clock.mockReturnValue(1_061_000);
+ await new TmdbClient(bindings).searchMulti('c');
+ expect(keys).toEqual(['one','two','two','one']);
+});
+it('rotates on a disguised auth error, malformed search data and timeouts in the same request', async () => {
+ const bindings = {...env, CURSOR_SIGNING_SECRET:'test', TMDB_API_KEYS:'one two three four'};
+ vi.spyOn(Math,'random').mockReturnValue(0);
+ const fetch = vi.spyOn(globalThis,'fetch')
+   .mockResolvedValueOnce(Response.json({success:false,status_code:7}))
+   .mockResolvedValueOnce(Response.json({}))
+   .mockRejectedValueOnce(new Error('connection reset'))
+   .mockResolvedValueOnce(Response.json({results:[{id:14}]}));
+ await expect(new TmdbClient(bindings).searchMulti('a')).resolves.toMatchObject({results:[{id:14}]});
+ expect(fetch.mock.calls.map(([target])=>new URL(String(target)).searchParams.get('api_key'))).toEqual(['one','two','three','four']);
+});
 it('counts an API key and a TMDB read token from its same app once', () => {
  const apiKey = '1'.repeat(32);
  const token = (aud: string) => 'header.' + btoa(JSON.stringify({ aud })).replace(/=+$/, '') + '.signature';

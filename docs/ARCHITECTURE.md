@@ -20,6 +20,16 @@ Most Android Kotlin lives under `app/src/{main,mobile}/java/com/aliflix/app/`. B
 2. Native playback enters [NativePlayerActivity](../app/src/mobile/java/com/aliflix/app/player/NativePlayerActivity.kt). [NativeStreamResolver](../app/src/mobile/java/com/aliflix/app/player/NativeStreamResolver.kt) resolves provider streams. [NativePlaybackService](../app/src/mobile/java/com/aliflix/app/player/NativePlaybackService.kt) owns the Media3 session.
 3. [WebPlayerController](../app/src/main/java/com/aliflix/app/player/WebPlayerController.kt) runs headless provider resolution and drives the visible fallback in [WebPlayerScreen](../app/src/main/java/com/aliflix/app/player/WebPlayerScreen.kt). [MoviepireWebScripts](../app/src/main/java/com/aliflix/app/player/MoviepireWebScripts.kt) holds that provider's WebView scripts. Both route families share selection, progress, and subtitle primitives. Use the existing compatibility and fallback tests before changing provider dispatch.
 
+## In-player speech
+
+`PlayerSceneMemory` owns the current cut, pause and earlier pictures. At speech onset `TalkEpisodeMemory` looks for distinctive words from the most recent exchange in the earlier dialogue. This first pass works before transcription and can find a setup outside the recent five minutes. It also supplies a fallback if the model skips a lookup. See [MovieChat](https://openaccess.thecvf.com/content/CVPR2024/papers/Song_MovieChat_From_Dense_Token_to_Sparse_Memory_for_Long_Video_CVPR_2024_paper.pdf) for background on combining recent video with longer memory.
+
+On player voice sessions using companion version 23, `TalkVoiceSession` handles a [blocking Live tool call](https://ai.google.dev/gemini-api/docs/live-tools) named `scene_evidence`. It searches again using the spoken question, pulls surrounding exchanges and can request independent analysis from `TalkStoryContext`. Match times and the paused picture locate evidence. Neither establishes the speaker or an object's identity on its own. A seek, edition change or new turn invalidates the response. Playback commands have a separate authorization path.
+
+## Catalogue search
+
+`DiscoverCatalogueStore` owns the visible query and retries transient failures while the screen is active. The Worker's `TmdbClient` shares credential health across clients in the same isolate, rotates immediately on rejection and respects [TMDB throttling](https://developer.themoviedb.org/docs/rate-limiting). A transport failure has a short cooldown. A rejected credential has a longer one. The phone never receives the TMDB credentials.
+
 ## Code and contracts across boundaries
 
 - When changing Worker payloads, check the Android caller in `main/recommendation/`, `main/data/`, or `mobile/talk/` and the Worker schema and test for that endpoint.

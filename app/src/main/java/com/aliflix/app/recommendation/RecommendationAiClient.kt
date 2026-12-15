@@ -153,7 +153,7 @@ class RecommendationAiClient(
         val exclusions = excludedTmdbIds.filter { it > 0 }.take(500).joinToString(",")
         val exclusionQuery = if (exclusions.isBlank()) "" else "&exclude=$exclusions"
         val url = "$baseUrl/v3/$endpoint&type=$type&page=$page$exclusionQuery"
-        val cache = metadataCacheDir?.takeIf {
+        val cache = resolvedMetadataCacheDir?.takeIf {
             page == 1 && exclusions.isEmpty() && category in setOf("trending", "new", "top-rated", "mind-bending", "feel-good", "dark", "fast-paced")
         }?.let { java.io.File(it, "discover-$category-$type.json") }
         if (cache == null) return@withContext JSONObject(getJson(url))
@@ -214,6 +214,7 @@ class RecommendationAiClient(
     }
 
     private suspend fun getJson(url: String): String {
+        val interactiveSearch = url.contains("/v3/search/")
         var lastError: Throwable? = null
         repeat(2) { attempt ->
             try {
@@ -222,10 +223,20 @@ class RecommendationAiClient(
                     .get()
                     .header("Accept", "application/json")
                     .build()
-                return executeRequest(sharedGetHttpClient, request, "TMDB request failed")
+                if (!interactiveSearch) return executeRequest(sharedGetHttpClient, request, "TMDB request failed")
+                // A pooled HTTP/2 connection can survive a Wi-Fi/cellular handoff
+                // while no longer making progress. Retry on an independent pool.
+                val client = if (attempt == 0) sharedGetHttpClient else sharedGetHttpClient.newBuilder()
+                    .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+                val body = withTimeoutOrNull(if (attempt == 0) 6_000L else 9_000L) {
+                    executeRequest(client, request, "Search failed")
+                } ?: throw RecommendationAiClientException(message = "Search timed out")
+                if (runCatching { JSONObject(body).has("results") }.getOrDefault(false).not() &&
+                    !url.contains("/search/companies")) throw RecommendationAiClientException(message = "Incomplete search response")
+                return body
             } catch (error: RecommendationAiClientException) {
                 lastError = error
-                if (!error.retryable || attempt == 1) throw error
+                if (!error.retryable || attempt == 1 || error.code in setOf("RATE_LIMITED", "TMDB_RATE_LIMITED")) throw error
                 delay(240L)
             }
         }

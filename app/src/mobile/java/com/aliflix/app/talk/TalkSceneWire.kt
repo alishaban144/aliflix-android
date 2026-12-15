@@ -3,6 +3,35 @@ package com.aliflix.app.talk
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun TalkSceneContext.pauseKey() = "$identity:$revision:" + (anchorSeconds * 1000).toLong()
+
+internal fun sameTalkPause(before: JSONObject, now: JSONObject): Boolean {
+    val start = before.optDouble("positionSeconds", before.optDouble("position"))
+    val end = now.optDouble("positionSeconds", now.optDouble("position"))
+    return listOf("requestId", "contentKey", "id", "type", "season", "episode", "subtitleEdition")
+        .all { before.optString(it) == now.optString(it) } && start.isFinite() && end.isFinite() &&
+        end - start in 0.0..0.1
+}
+
+/** Search adjacent exchanges for the referent behind "why that one?" without
+ * importing a previous timestamp, playback instruction or answer as evidence. */
+internal fun talkSceneLookup(question: String, clues: String, previous: String?): String {
+    if (parseTalkRecallRequest(question, Double.MAX_VALUE).mode in
+        setOf(TalkRecallMode.TIMESTAMP, TalkRecallMode.RECAP, TalkRecallMode.PREVIOUS)) return question
+    val followUp = question.trim().split(Regex("\\s+")).size <= 8 ||
+        Regex("(?i)\\b(he|she|they|him|her|it|that|those|these|so|then)\\b").containsMatchIn(question)
+    val extra = listOf(previous.takeIf { followUp }.orEmpty(), clues).joinToString(" ")
+        .split(Regex("[^\\p{L}]+")).filter { it.length >= 4 &&
+            it.lowercase() !in setOf("earlier","previous","before","recap","beginning","seconds","minutes") }
+        .distinct().take(12).joinToString(" ")
+    return if (extra.isBlank()) question else "$question $extra".take(1500)
+}
+
+internal fun talkSupplementalFrames(scene: TalkSceneContext, earlier: List<TalkSceneFrame>, sent: Set<Double>) =
+    (earlier + scene.frames).filter { frame -> frame.jpeg.isNotEmpty() &&
+        frame.seconds in 0.0..scene.anchorSeconds && sent.none { kotlin.math.abs(it - frame.seconds) < .1 } }
+        .distinctBy { (it.seconds * 10).toLong() }.take(4).sortedBy { it.seconds }
+
 /** Place the task's epistemic distinction next to the question, after evidence. */
 internal fun talkSceneQuestionFocus(question:String):String =
     (if(Regex("(?i)\\b(?:nervous|worried|afraid|scared|guilty|anxious|panicked|worry|fear)\\b").containsMatchIn(question))

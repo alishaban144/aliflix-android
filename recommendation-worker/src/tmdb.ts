@@ -80,6 +80,11 @@ export type TmdbTrendingItem = TmdbListItem & { media_type?: MediaType | 'person
 
 interface TmdbCredential { kind: 'key' | 'token'; value: string }
 
+// Warm isolates serve many independent requests. Share only credential health
+// within a binding set, never responses, user queries or request-owned promises.
+interface TmdbHealth { blockedUntil: number; reason: 'auth' | 'rate' | 'transient' }
+const healthByBindings = new WeakMap<object, Map<string, TmdbHealth>>();
+
 function readTokenAudience(token: string): string | undefined {
   try {
     const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
@@ -99,8 +104,8 @@ export function tmdbCredentials(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'T
   const distinct = new Map(keys.map(value => [identity(value), { kind: 'key' as const, value }]));
   const credentials: TmdbCredential[] = [...distinct.values()];
   const tokens = Object.entries(env)
-    .filter(([name, value]) => /^TMDB_READ_ACCESS_TOKEN(?:_[A-Z0-9]+)?$/.test(name) && typeof value === 'string')
-    .map(([, value]) => (value as string).trim()).filter(Boolean);
+    .filter(([name, value]) => /^TMDB_READ_ACCESS_TOKEN(?:S|\d+|_[A-Z0-9]+(?:_[A-Z0-9]+)*)?$/.test(name) && typeof value === 'string')
+    .flatMap(([, value]) => (value as string).split(/[\s,]+/).filter(Boolean));
   const audiences = new Set(distinct.keys());
   for (const value of new Set(tokens)) {
     const audience = readTokenAudience(value);
@@ -114,17 +119,23 @@ export function tmdbCredentials(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'T
 export class TmdbClient {
   private used = 0;
   private readonly credentials: TmdbCredential[];
-  private readonly blockedUntil = new Map<TmdbCredential, number>();
+  private readonly health: Map<string, TmdbHealth>;
   // Filters use the conservative default. Generated Describe/Similar requests
   // explicitly raise this to 40 while capping their AI calls so even the
   // provider-retry path stays below Cloudflare Free's 50-subrequest ceiling.
   constructor(env: RecommendationEnv, private readonly budget = 38, private readonly deadline?: AbortSignal) {
     const credentials = tmdbCredentials(env);
+    this.health = healthByBindings.get(env) ?? new Map<string, TmdbHealth>();
+    healthByBindings.set(env, this.health);
     const start = Math.floor(Math.random() * credentials.length);
     this.credentials = [...credentials.slice(start), ...credentials.slice(0, start)];
   }
   get callsUsed(): number { return this.used; }
   get callsRemaining(): number { return this.budget - this.used; }
+  private defer(credential: TmdbCredential, reason: TmdbHealth['reason'], until: number) {
+    const prior = this.health.get(credential.value);
+    if (!prior || prior.blockedUntil < until) this.health.set(credential.value, { reason, blockedUntil: until });
+  }
   collection(id:number):Promise<{parts:TmdbListItem[]}> {return this.request(`/collection/${id}`,{language:'en-US'},3600);}
 
   async seasons(id: number) {
@@ -155,7 +166,10 @@ export class TmdbClient {
     for (let attempt = 0; attempt < Math.max(3, this.credentials.length); attempt++) {
       this.deadline?.throwIfAborted();
       if (this.callsRemaining <= 0 && (attempt === 0 || this.used >= this.budget + this.credentials.length - 1)) break;
-      const usable = this.credentials.filter(candidate => (this.blockedUntil.get(candidate) ?? 0) <= Date.now());
+      const now = Date.now();
+      const usable = this.credentials.filter(candidate => (this.health.get(candidate.value)?.blockedUntil ?? 0) <= now);
+      // Transport failures are a preference, never a reason to block every route.
+      if (!usable.length) usable.push(...this.credentials.filter(c => this.health.get(c.value)?.reason === 'transient'));
       const credential = usable.find(candidate => !attempted.has(candidate)) ?? usable[0];
       if (!credential) break;
       attempted.add(credential);
@@ -163,39 +177,52 @@ export class TmdbClient {
       const headers: Record<string, string> = { accept: 'application/json' };
       authenticate(credential, target, headers);
       this.used++;
-      const timeout = AbortSignal.timeout(2_800);
+      const timeout = AbortSignal.timeout(path.startsWith('/search/') && usable.length > 1 && attempt === 0 ? 1_600 : 2_800);
       const signal = this.deadline ? AbortSignal.any([this.deadline, timeout]) : timeout;
       try {
         const response = await fetch(target, { headers, signal,
           ...(cacheTtl ? { cf: { cacheTtlByStatus: { '200-299': cacheTtl, '300-599': -1 }, cacheEverything: true } } : {}) });
-        if (response.ok) return await response.json() as T;
+        if (response.ok) {
+          const body = await response.json() as { results?: unknown; success?: boolean; status_code?: number };
+          if (body?.success === false && [3, 7, 10, 14, 35].includes(body.status_code ?? 0)) {
+            this.defer(credential, 'auth', Date.now() + 300_000);
+            lastFailure = new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected a configured credential', 503, false);
+            continue;
+          }
+          if (body?.success === false || !body || (path.startsWith('/search/') && !Array.isArray(body.results))) {
+            throw new Error('Invalid TMDB response');
+          }
+          return body as T;
+        }
         await response.body?.cancel().catch(() => undefined);
         if (response.status === 401 || response.status === 403) {
-          this.blockedUntil.set(credential, Infinity);
+          this.defer(credential, 'auth', Date.now() + 300_000);
           lastFailure = new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected a configured credential', 503, false);
           continue;
         }
         if (response.status === 404) throw new ServiceError('TMDB_NOT_FOUND', 'TMDB resource was not found', 404, false);
-        if (response.status !== 429 && response.status < 500) {
+        if (response.status !== 429 && response.status !== 408 && response.status < 500) {
           throw new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status})`, 502, false);
         }
         if (response.status === 429) {
           const header = response.headers.get('retry-after');
           const now = Date.now();
           const retryAt = header && /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header ?? '');
-          this.blockedUntil.set(credential, Math.max(now + 1_000, retryAt || now + 30_000));
+          this.defer(credential, 'rate', Math.max(now + 1_000, retryAt || now + 30_000));
           lastFailure = new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
           continue;
         }
+        this.defer(credential, 'transient', Date.now() + 5_000);
         lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status}) for ${path}`, 503, true);
       } catch (error) {
         this.deadline?.throwIfAborted();
         if (error instanceof ServiceError) throw error;
+        this.defer(credential, 'transient', Date.now() + 5_000);
         lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request timed out or failed for ${path}`, 503, true);
       }
     }
     if (lastFailure) throw lastFailure;
-    if ([...this.blockedUntil.values()].some(until => until > Date.now() && Number.isFinite(until)))
+    if ([...this.health.values()].some(entry => entry.reason === 'rate' && entry.blockedUntil > Date.now()))
       throw new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
     throw new ServiceError('TMDB_UNAVAILABLE', 'TMDB credentials or request budget unavailable', 503, true);
   }
@@ -208,7 +235,7 @@ export class TmdbClient {
   }
   searchTitle(type: MediaType, query: string, page = 1): Promise<TmdbPage> { return this.request(`/search/${type}`, { query, page, include_adult: false }, 3600); }
   searchKeyword(query: string): Promise<TmdbPage<TmdbKeyword>> { return this.request('/search/keyword', { query, page: 1 }, 3600); }
-  searchPerson(query: string): Promise<TmdbPage<TmdbPerson>> { return this.request('/search/person', { query, page: 1, include_adult: false }, 3600); }
+  searchPerson(query: string, page = 1): Promise<TmdbPage<TmdbPerson>> { return this.request('/search/person', { query, page, include_adult: false }, 3600); }
   searchCompany(query: string): Promise<TmdbPage<TmdbCompany>> { return this.request('/search/company', { query, page: 1 }, 3600); }
   discover(type: MediaType, params: Record<string, string | number | boolean | undefined>): Promise<TmdbPage> {
     return this.request(`/discover/${type}`, { include_adult: false, ...params }, 1800);

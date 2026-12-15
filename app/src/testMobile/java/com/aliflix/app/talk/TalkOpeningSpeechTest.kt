@@ -21,10 +21,20 @@ class TalkOpeningSpeechTest {
         buffer.offer(start, 1)
         buffer.clear()
         assertTrue(buffer.drain().isEmpty())
-        buffer.offer(start.copy(frames=listOf(ByteArray(480_001))), 2)
+        buffer.offer(start.copy(frames=listOf(ByteArray(TALK_ACTIVITY_BYTES+1))), 2)
         buffer.offer(start, 2)
         assertTrue(buffer.drain().isEmpty())
         buffer.offer(start, 3)
         assertEquals(listOf(start to 3L), buffer.drain())
+    }
+
+    @Test fun aLongOpeningQuestionFitsTheSameLimitAsConnectedSpeech() {
+        val buffer = TalkOpeningSpeech()
+        buffer.offer(TalkInputTurnGate.Decision(start=true,frames=listOf(ByteArray(25_600))),3)
+        repeat(688) { buffer.offer(TalkInputTurnGate.Decision(frames=listOf(ByteArray(1024))),3) }
+        buffer.offer(TalkInputTurnGate.Decision(end=true),3)
+        val delivered = buffer.drain()
+        assertEquals(690, delivered.size)
+        assertTrue(delivered.first().first.start && delivered.last().first.end)
     }
 }

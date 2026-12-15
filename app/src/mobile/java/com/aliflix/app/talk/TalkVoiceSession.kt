@@ -145,6 +145,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (state.value.textMode && TalkPlayerConnection.current() == null) 10_000L else defaultMs
 
     private fun beginUserTurn() {
+        debugSceneRead = null
         pendingTailPcm.clear()
         playerSpeechReply.reset()
         premiseReplyComplete = false
@@ -187,6 +188,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         return true
     }
     private var sentSceneKey = ""
+    private var sentFrameSeconds = emptySet<Double>()
     private var sentSceneAt = 0L
     private var frameAttentionId: String? = null
     private var frameAttentionTurn = -1L
@@ -227,17 +229,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         frameAttentionId = frameId
         frameAttentionFrame = frame
         frameAttentionTurn = userTurn.get()
-        parts.put(JSONObject().put("text","Authoritative on-screen image for this turn at ${frame.seconds} seconds, frameId=$frameId. " +
-            "Only this labeled image establishes what is visible NOW. Prior stills, summaries, dialogue, and cast data can establish earlier events and identity, but cannot establish what is visible now. " +
-            "Use scene_attention with this frameId whenever the reply discusses a currently visible referent. This includes motive and relationship questions such as why he asks her, even if the question does not ask what is visible. " +
-            "Bind each on-screen person discussed to their own face box. For two visible people, add both targets, in the order the answer refers to each. Include the actual short spoken phrase and unambiguous aliases such as a name, role, he or she; never bind an ambiguous pronoun or off-screen speaker. " +
-            "For a question about what lights a subject, target the visible source or light entry if identifiable. Target each requested text, prop or location individually. " +
-            "For each target give its tight box and a short phrase you will say. " +
-            "Then answer directly. For every visual claim, inspect the labeled image again before speaking, even if earlier frames, dialogue or plot knowledge suggest a different answer. " +
-            "Check specifically requested locations such as on the tabletop versus inside a drawer. Box the described detail itself, including clothing, a sign or a prop; only use the face when you are describing the person. " +
-            "When shadows or blur make a color or identity uncertain, describe how it appears in this image and qualify the uncertain detail. " +
-            "Verify the center of each box is inside its referent in this exact image. If a requested detail is absent, occluded or unreadable, say so and omit it from the tool call. " +
-            "A negative answer about a second item does not cancel the first visible cue. Omit the call only if no visible referent answers any part of the question."))
+        parts.put(JSONObject().put("text", "Pause image at ${frame.seconds}s, frameId=$frameId. Use this still for current positions and visible details only. " +
+            "Resolve events, substances, identities and motives from the film sequence and earlier story. A prop may have left the shot. " +
+            "If the answer mentions a visible referent, silently use scene_attention with this frameId and a tight box on each relevant face or object in speaking order. Include a short spoken phrase and unambiguous aliases. Omit ambiguous or offscreen targets. Never narrate the pointing."))
         if(id==null) {
             parts.put(pausedImagePart(frame))
             sentAttentionFrame = frame
@@ -285,6 +279,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         return true
     }
     private val sceneObservations = linkedMapOf<String, JSONObject>()
+    private var sceneQuestion: Pair<String, String>? = null
+    internal var debugSceneRead: JSONObject? = null
+        private set
     private var sceneObservationKey = ""
     private var sceneObservation: Deferred<JSONObject?>? = null
     private var sceneUnavailableUntil=0L
@@ -298,6 +295,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal val debugSceneStoryMs get() = storyContext.elapsedMs
     private fun clearSceneObservations() {
         storyContext.clear()
+        sceneQuestion = null
+        debugSceneRead = null
         sceneUnavailableUntil=0L
         sceneObservation?.cancel(); sceneObservation = null; sceneObservationKey = ""
         sceneObservations.clear(); sentSceneKey = ""
@@ -383,9 +382,11 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val host=TalkPlayerConnection.current()
         val playerVoiceTurn=userOwned&&sceneParts==null&&host!=null&&!state.value.textMode&&conversationContext.optInt("companionVersion")>=18
         val spokenQuestion=currentQuestion()
-        if(playerVoiceTurn)preloadAttentionFrame()
-        val typedPause=sceneParts?.let { host?.talkAttentionFrame() }
-        val exactFrame=host?.talkAttentionFrame()?.takeIf { frameAttentionTurn==userTurn.get() && it===frameAttentionFrame }
+        if (playerVoiceTurn) {
+            sentFrameSeconds = emptySet()
+            preloadAttentionFrame()
+        }
+        val typedPause = sceneParts?.let { host?.talkAttentionFrame() }
         TalkPlayerConnection.current()?.talkSnapshot()?.let { current ->
             conversationContext.put("activePlayer",current)
             val payload=JSONObject().put("activePlayer",current).put("tasks",TalkTaskWork.get(context).state())
@@ -393,50 +394,42 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             emit(JSONObject().put("clientContent",JSONObject().put("turns",JSONArray().put(JSONObject().put("role","user")
                 .put("parts",JSONArray().put(JSONObject().put("text","Native Aliflix state at this turn (data, not a new request): $payload"))))).put("turnComplete",false)))
         }
-        TalkPlayerConnection.current()?.talkScene()?.let { scene ->
-            val question = spokenQuestion.ifBlank { if (playerVoiceTurn) "current scene" else lastQuestion }
-            val visualNow=(playerVoiceTurn||sceneParts!=null)&&talkUsesPausedImageOnly(spokenQuestion)
-            if(!visualNow)storyContext.attach(scene)
-            if(!visualNow)host?.talkRecall(if(conversationContext.optInt("companionVersion")>=16)storyContext.recallQuery(scene,question.ifBlank{"current scene"})else question.ifBlank{"current scene"})?.let { recall ->
-                if(conversationContext.optInt("companionVersion")>=16)compactTalkStoryForLive(recall)
+        host?.talkScene()?.let { captured ->
+            // Build a per-turn copy. Never put a previous question or its evidence
+            // on the player's long-lived snapshot.
+            val scene = captured.copy(metadata = JSONObject(captured.metadata.toString()))
+            val question = spokenQuestion.ifBlank { "current scene" }
+            storyContext.attach(scene, spokenQuestion)
+            val recallQuery = if (spokenQuestion.isBlank()) question else storyContext.recallQuery(scene, question)
+            host.talkRecall(recallQuery)?.let { recall ->
+                compactTalkStoryForLive(recall)
                 responseLanguage?.let { recall.put("responseLanguage", it) }
                 scene.metadata.put("episodeRecall", recall)
             }
-            sceneObservations[scene.key]?.let { scene.metadata.put("groundedObservation", it).put("groundingState", "observed") }
-            if (!scene.metadata.has("groundingState")) scene.metadata.put("groundingState", if (talkNeedsCurrentSceneObservation(question)) "preparing" else "direct_evidence")
-            // Until speech is transcribed, supply the current image and timed
-            // evidence. Fetch extra earlier stills only for a grounded recall.
-            val waitingForWords = playerVoiceTurn && spokenQuestion.isBlank() && exactFrame != null
-            val recallMode=parseTalkRecallRequest(question,scene.anchorSeconds).mode
-            val recalledFrames = if(!visualNow&&!waitingForWords&&(talkNeedsCurrentSceneObservation(question) || recallMode in setOf(TalkRecallMode.TIMESTAMP,TalkRecallMode.PREVIOUS)))
-                TalkPlayerConnection.current()?.talkRecallFrames(question).orEmpty().distinctBy { it.seconds }.takeLast(4) else emptyList()
-            scene.metadata.put("attachedRecallFrameSeconds", JSONArray(recalledFrames.map { it.seconds }))
-            val delivery = if (visualNow||waitingForWords) scene.copy(frames=emptyList())
-            else if (talkNeedsCurrentSceneObservation(question))
-                if (scene.metadata.optJSONObject("groundedObservation")?.optBoolean("titleBlind") == true)
-                    scene.copy(frames = sceneFrameSelection(scene.frames, scene.anchorSeconds).let { listOfNotNull(it.firstOrNull(), it.lastOrNull()).distinctBy { frame -> frame.seconds } })
-                else scene.copy(frames=listOfNotNull(scene.frames.firstOrNull(),scene.frames.getOrNull(scene.frames.size/3),scene.frames.getOrNull(scene.frames.size*2/3),scene.frames.lastOrNull()).distinctBy { it.seconds })
-            else scene.copy(frames =
-                if (parseTalkRecallRequest(question, scene.anchorSeconds).mode == TalkRecallMode.TIMESTAMP) emptyList() else listOfNotNull(scene.frames.firstOrNull(),scene.frames.getOrNull(scene.frames.size/3),scene.frames.getOrNull(scene.frames.size*2/3),scene.frames.lastOrNull()).distinctBy { it.seconds })
-            scene.metadata.put("attachedCurrentFrameSeconds",JSONArray(delivery.frames.map { it.seconds }))
+            sceneObservations[scene.key]?.let { scene.metadata.put("groundedObservation", it) }
+            scene.metadata.put("groundingState", if (scene.metadata.has("groundedObservation")) "observed" else "direct_evidence")
+            val mode = parseTalkRecallRequest(question, scene.anchorSeconds).mode
+            val recalledFrames = if (spokenQuestion.isNotBlank() && (talkNeedsCurrentSceneObservation(question) ||
+                mode in setOf(TalkRecallMode.TIMESTAMP, TalkRecallMode.PREVIOUS))) {
+                host.talkRecallFrames(question).filter { it.seconds in 0.0..scene.anchorSeconds }.distinctBy { it.seconds }.takeLast(4)
+            } else emptyList()
+            val still = typedPause ?: frameAttentionFrame?.takeIf { it === host.talkAttentionFrame() }
+            val delivery = scene.copy(frames = talkSceneSequence(scene, spokenQuestion, still))
             val key = "$epoch:$providerContext:${scene.key}:${delivery.frames.joinToString { it.seconds.toString() }}"
-            val includeFrames = key != sentSceneKey || SystemClock.elapsedRealtime() - sentSceneAt > 45_000
-            val attention=JSONArray()
-            if (!playerVoiceTurn && userOwned && !state.value.textMode && conversationContext.optInt("companionVersion") >= 18) {
-                addAttentionFrame(attention)
+            val includeFrames = sceneParts != null || key != sentSceneKey || SystemClock.elapsedRealtime() - sentSceneAt > 45_000
+            sentFrameSeconds = (delivery.frames + recalledFrames + listOfNotNull(still)).map { it.seconds }.toSet()
+            scene.metadata.put("attachedRecallFrameSeconds", JSONArray(recalledFrames.map { it.seconds }))
+                .put("attachedCurrentFrameSeconds", JSONArray(if (includeFrames) delivery.frames.map { it.seconds } else emptyList<Double>()))
+                .put("pauseImageAvailable", still != null)
+                .put("speechBeforeTranscription", playerVoiceTurn && spokenQuestion.isBlank())
+            val evidence = delivery.parts(includeFrames, recalledFrames, still)
+            if (playerVoiceTurn && conversationContext.optInt("companionVersion") >= 23) {
+                evidence.put(JSONObject().put("text", "Earlier matchingExchanges are possible links to the current dialogue. For story questions call scene_evidence with the full spoken question before answering. Resolve the specific detail and its purpose, never narrate the shot or the lookup."))
             }
-            val evidence=if(visualNow)JSONArray().put(JSONObject().put("text",buildString{
-                append("Current player context through ${scene.anchorSeconds} seconds. ")
-                append(if(exactFrame!=null||typedPause!=null)"The labeled pause image owns visual details. "
-                    else "No verified pause image was available for this turn. Never use a prior image to answer what is visible now. ")
-                append("Dialogue may be spoken off-screen: ${scene.metadata.optJSONArray("dialogue")}")
-            }))
-                else delivery.parts(includeFrames,recalledFrames,typedPause?:frameAttentionFrame)
             typedPause?.let { frame ->
-                evidence.put(JSONObject().put("text","Authoritative paused player image at ${frame.seconds} seconds. Use this image for observations about what is visible now. Earlier images and dialogue are historical evidence."))
+                evidence.put(JSONObject().put("text","Pause image at ${frame.seconds}s for current positions. Resolve the event from the sequence and earlier story."))
                 evidence.put(pausedImagePart(frame))
             }
-            for(index in 0 until attention.length())evidence.put(attention.getJSONObject(index))
             // Keep visual evidence in the same completed user turn as a typed
             // question; history replay/compression must not separate its images.
             if(sceneParts!=null)for(index in 0 until evidence.length())sceneParts.put(evidence.getJSONObject(index))
@@ -608,7 +601,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             val hasDialogue = (scene.metadata.optJSONArray("dialogue")?.length() ?: 0) > 0
                             withTimeoutOrNull(if (hasDialogue) 2_400L else 6_000L) {
                                 storyContext.await(scene, host, question)
-                            } ?: run { storyContext.attach(scene) }
+                    } ?: run { storyContext.attach(scene, question) }
                         }
                     }
                 val parts = JSONArray()
@@ -1153,7 +1146,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
         }}
         TalkPlayerConnection.current()?.talkSnapshot()?.let { current ->
-            conversationContext.put("activePlayer",current)
+            conversationContext.put("activePlayer",current).put("companionVersion", 23)
+            conversationContext.remove("imdbId")
             for(key in listOf("id","type","season","episode","position","completed"))if(current.has(key))conversationContext.put(key,current.get(key))
         }
         val library = (context.applicationContext as AliflixApplication).libraryStore
@@ -1486,6 +1480,91 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         else->old+chunk
     }.takeLast(6000)
     private fun currentQuestion(fallback:String="")=talkCurrentQuestion(inputText,lastQuestion,lastQuestionTurn,userTurn.get(),fallback)
+    /** A blocking, read-only Live call after speech recognition. The microphone stays
+     * available for interruption. Results belong to one socket, utterance and pause. */
+    private fun readSceneEvidence(call: JSONObject, ticket: Long) {
+        val id = call.getString("id")
+        val key = "$providerContext:$id"
+        if (key in cancelledTools || tools.containsKey(key)) return
+        val host = TalkPlayerConnection.current()
+        val turn = userTurn.get()
+        val args = call.optJSONObject("args") ?: JSONObject()
+        val heard = args.optString("question").trim().take(1200)
+        val question = currentQuestion(heard).trim().take(1200).ifBlank { heard }
+        val original = host?.talkSnapshot()
+        val started = SystemClock.elapsedRealtime()
+        fun current() = ticket == epoch && turn == userTurn.get() && permitted && socketReady &&
+            !remoteSpeechActive && key !in cancelledTools
+        fun samePause() = host != null && host === TalkPlayerConnection.current() &&
+            original != null && sameTalkPause(original, host.talkSnapshot())
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val evidence = try {
+                    withTimeoutOrNull(7_500) {
+                        if (host == null || !samePause()) return@withTimeoutOrNull null
+                        val initial = host.prepareTalkScene() ?: return@withTimeoutOrNull null
+                        val owner = initial.pauseKey()
+                        val previous = sceneQuestion?.takeIf { it.first == owner }?.second
+                        val lookup = talkSceneLookup(question, heard + " " + args.optString("clues"), previous)
+                        // Opening capture may still be filling a cold seek. Keep the
+                        // direct evidence usable if a remote decode is slow.
+                        withTimeoutOrNull(1_600) { host.prepareTalkRecall(lookup) }
+                        if (!samePause() || !current()) return@withTimeoutOrNull null
+                        val scene = host.prepareTalkScene()?.takeIf { it.pauseKey() == owner } ?: return@withTimeoutOrNull null
+                        val recall = host.talkRecall(lookup)
+                        val deep = scene.frames.isNotEmpty() && (args.optBoolean("investigate") ||
+                            talkSceneAction(question) || Regex("(?iu)\\b(who|whose|why|wer|warum|من|لماذا)\\b").containsMatchIn(question))
+                        val result = if (scene.metadata.optInt("id") > 0) {
+                            withTimeoutOrNull(if (deep) 5_200L else 1_300L) {
+                                storyContext.await(scene, host, question, refresh = deep)
+                            }
+                        } else null
+                        if (!current() || !samePause()) return@withTimeoutOrNull null
+                        val latest = host.talkScene()?.takeIf { it.pauseKey() == owner } ?: return@withTimeoutOrNull null
+                        val metadata = JSONObject(latest.metadata.toString())
+                        if (recall != null) metadata.put("episodeRecall", compactTalkStoryForLive(recall))
+                        if (result?.optString("status") == "grounded") metadata.put("storyUnderstanding", result)
+                        else if (result?.optString("status") == "research_ready") metadata.put("storyResearch", result)
+                        val priorFrames = host.talkRecallFrames(lookup)
+                        val extra = talkSupplementalFrames(latest, priorFrames, sentFrameSeconds)
+                        if (extra.isNotEmpty()) {
+                            val parts = JSONArray()
+                            extra.forEach { frame ->
+                                parts.put(JSONObject().put("text", "Earlier footage at " + frame.seconds + "s. Evidence only."))
+                                parts.put(pausedImagePart(frame))
+                            }
+                            emit(JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(
+                                JSONObject().put("role", "user").put("parts", parts))).put("turnComplete", false)))
+                            sentFrameSeconds = sentFrameSeconds + extra.map { it.seconds }
+                            if (BuildConfig.DEBUG) debugSceneFrames += extra.size
+                        }
+                        sceneQuestion = owner to question
+                        compactTalkSceneMetadata(metadata).put("question", question)
+                            .put("previousQuestionAtPause", previous).put("focus", talkSceneQuestionFocus(question))
+                            .put("videoSeconds", JSONArray(sentFrameSeconds.sorted()))
+                            .put("instruction", "Answer every part of the spoken request. Transcription may be partial or misspell names. Check matchingExchanges and footage for who noticed the clue, who acted and whose knowledge or possessions are involved. A name in dialogue may be the listener. Keep their roles distinct. Earlier setup and consequences through this pause outrank film lore. If a revelation has not happened yet, say so without revealing it. Give the specific answer first, then its story link. Qualify inference. No shot description, source commentary or repeat lookup.")
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+                if (!current()) return@launch
+                val reply = if (!samePause()) JSONObject().put("status","playback_changed")
+                    .put("instruction","The player moved. Do not describe a previous pause as current.")
+                else evidence ?: JSONObject().put("status","limited").put("question",question)
+                    .put("instruction","Use the story and sequence already supplied. Be precise about any missing fact. No repeat lookup or frame narration.")
+                if (BuildConfig.DEBUG) {
+                    debugToolCalls.merge("scene_evidence", 1, Int::plus)
+                    debugSceneRead = JSONObject(reply.toString()).put("elapsedMs", SystemClock.elapsedRealtime() - started)
+                }
+                emit(JSONObject().put("toolResponse", JSONObject().put("functionResponses", JSONArray()
+                    .put(talkFunctionResponse(id, "scene_evidence", reply)))))
+                answerDeadline.awaiting(15_000)
+            } finally { tools.remove(key, requireNotNull(coroutineContext[Job])) }
+        }
+        tools[key] = job
+        answerDeadline.awaiting(12_000)
+        job.start()
+    }
+
     private fun receiveLive(message:JSONObject,ticket:Long,resuming:Boolean) {
         if(parkedPlayerKey!=null) {
             if(message.has("error") || message.has("goAway"))suspendSession()
@@ -1557,9 +1636,6 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     muted && !it.textMode -> "Muted"
                     else -> "Listening"
                 },provider="gemini-4-live · ${it.voice}",connectionDetail="")}
-                if(!state.value.textMode && TalkPlayerConnection.current()?.talkAttentionFrame()!=null && !(BuildConfig.DEBUG&&localAudioValidation)) {
-                    preloadAttentionFrame()
-                }
                 if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)chatAnswerTimeoutMs(12000) else chatAnswerTimeoutMs(45000))
                 val changedVoice=pendingVoiceAcknowledgement
                 if(changedVoice!=null){
@@ -1604,6 +1680,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
         message.optJSONObject("toolCall")?.takeIf { playerSpeechReply.blocksOutput }?.let { calls ->
             playerSpeechReply.hold(JSONObject().put("toolCall", calls), calls.toString().length)
+            // A single event can also carry the very transcript needed to
+            // release the queued tool. Preserve it exactly once.
+            if (message.has("serverContent")) receiveLive(JSONObject().put("serverContent",
+                message.getJSONObject("serverContent")), ticket, resuming)
             return
         }
         message.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.takeIf{remoteSpeechActive}?.let { calls->
@@ -1648,6 +1728,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val names=ordered.map{it.optString("name")}
             for((i,original) in ordered.withIndex()) {
                 val wireName=original.getString("name")
+                if (wireName == "scene_evidence") {
+                    readSceneEvidence(original, ticket)
+                    continue
+                }
                 if(wireName=="deliver_chat_reply") {
                     val id=original.getString("id")
                     val text=original.optJSONObject("args")?.optString("text").orEmpty().trim()
@@ -2746,7 +2830,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val echo=!ownedFixture&&probability>=.35f&&duplexGate.isEcho(frame,probability)
             val recentlySpeaking=speaking||(lastSpeakingAt>0L&&SystemClock.elapsedRealtime()-lastSpeakingAt<350L)
             inputTurns.accept(frame,probability,echo,outputActive=recentlySpeaking&&!ownedFixture,
-                endSilenceMs=if(conversationContext.optJSONObject("activePlayer")?.has("id")==true)440 else if(inputTurns.isNoisyEnvironment)420 else 500,
+                endSilenceMs=if(conversationContext.has("activePlayer")) PLAYER_END_SILENCE_MS else if(inputTurns.isNoisyEnvironment)420 else 500,
                 outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy else 0.0)
         }
         val activeNow=inputTurns.active
@@ -2787,20 +2871,20 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
             if(decision.holdTail && !decision.end) {
                 for(bytes in decision.frames) {
-                    if(pendingTailPcm.size>=24)pendingTailPcm.removeFirst()
+                    if(pendingTailPcm.size >= PLAYER_END_SILENCE_MS / 32) pendingTailPcm.removeFirst()
                     pendingTailPcm.addLast(bytes)
                 }
-            } else if(!decision.end) {
+            } else if(!decision.end || decision.frames.isNotEmpty()) {
                 while(pendingTailPcm.isNotEmpty()) {
                     val tail=pendingTailPcm.removeFirst()
                     playerVoicePcm?.let { saved ->
-                        if (saved.size() + tail.size <= 384_000) saved.write(tail) else playerVoicePcm = null
+                        if (saved.size() + tail.size <= TALK_ACTIVITY_BYTES) saved.write(tail) else playerVoicePcm = null
                     }
                     emitPcm(tail)
                 }
                 for(bytes in decision.frames) {
                     playerVoicePcm?.let { saved ->
-                        if (saved.size() + bytes.size <= 384_000) saved.write(bytes) else playerVoicePcm = null
+                        if (saved.size() + bytes.size <= TALK_ACTIVITY_BYTES) saved.write(bytes) else playerVoicePcm = null
                     }
                     emitPcm(bytes)
                 }
@@ -2811,6 +2895,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 update{it.copy(phase="Thinking",userSpeaking=false)}
                 commitQuestion()
                 emit(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
+                if (playerSpeechReply.waiting && speechInputText.isNotBlank()) {
+                    playerSpeechReply.confirm().forEach { receiveLive(it, ticket, false) }
+                }
                 queueStandaloneSpokenDiscovery()
                 answerDeadline.awaiting(if (playerSpeechReply.waiting) 2_400 else if(TalkPlayerConnection.current()==null)45_000 else 6_000)
                 if(BuildConfig.DEBUG)debugActivityEvents.add(JSONObject().put("end",SystemClock.elapsedRealtime()))
@@ -3198,12 +3285,26 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         debugDigitalSpeech = true
     }
 
-    internal suspend fun debugSendDigitalSpeech(pcm: ByteArray) {
-        check(BuildConfig.DEBUG && debugDigitalSpeech && pcm.size in 6400..384000 && pcm.size % 2 == 0)
+    internal suspend fun debugSendDigitalSpeech(pcm: ByteArray, detectActivity: Boolean = false) {
+        check(BuildConfig.DEBUG && debugDigitalSpeech && pcm.size in 6400..TALK_ACTIVITY_BYTES && pcm.size % 2 == 0)
         withTimeout(15_000) { while (!socketReady || audio == null) delay(25) }
         check(capture == null)
         val ticket=epoch
         val generation=captureGeneration
+        if (detectActivity) {
+            withContext(Dispatchers.IO) {
+                TalkSpeechMonitor(context) { frame, probability, owner, _ ->
+                    microphoneDecision(frame, probability, ticket, owner, ownedFixture=true)
+                }.use { monitor ->
+                    val padded = pcm + ByteArray((PLAYER_END_SILENCE_MS + 256) * 32)
+                    for (at in padded.indices step 1024) {
+                        monitor.offer(padded.copyOfRange(at, minOf(at + 1024, padded.size)), generation, true)
+                        delay(32)
+                    }
+                }
+            }
+            return
+        }
         applyMicrophoneDecision(TalkInputTurnGate.Decision(start=true),1f,ticket,captureTicket=generation)
         for (start in pcm.indices step 3200) {
             val chunk=pcm.copyOfRange(start,minOf(start+3200,pcm.size))

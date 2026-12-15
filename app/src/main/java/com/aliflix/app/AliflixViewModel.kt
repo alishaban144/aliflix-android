@@ -206,7 +206,6 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
             computationDispatcher = recommendationDispatchers.computation,
         )
     }
-    private var searchJob: Job? = null
     private var detailJob: Job? = null
     private var episodeJob: Job? = null
     private var genreJob: Job? = null
@@ -1016,126 +1015,20 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // The visible Discover store owns retrieval, pagination and cancellation.
+    // Running a second title search here consumed quota and could replace the
+    // displayed catalogue with an older result from the typo cache.
     fun updateSearch(query: String) {
-        searchJob?.cancel()
-        val current = _search.value
-        val mode = current.mode
-        if (mode == SearchMode.AI) {
-            _search.value = current.copy(
-                query = query,
-                phase = if (query.isBlank()) SearchPhase.IDLE else SearchPhase.TYPING,
-                loading = false,
-                error = null,
-            )
-            return
-        }
-        if (query.isBlank()) {
-            _search.value = current.copy(
-                query = "",
-                phase = SearchPhase.IDLE,
-                loading = false,
-                error = null,
-            )
-            return
-        }
-        _search.value = current.copy(
+        _search.value = _search.value.copy(
             query = query,
-            phase = SearchPhase.TYPING,
+            phase = if (query.isBlank()) SearchPhase.IDLE else SearchPhase.TYPING,
             loading = false,
             error = null,
         )
-        searchJob = viewModelScope.launch(com.aliflix.app.data.ForegroundRequestPriorityElement) {
-            try {
-                delay(220)
-                if (_search.value.query != query || _search.value.mode != mode) {
-                    return@launch
-                }
-                val loading = _search.value.copy(
-                    phase = SearchPhase.LOADING,
-                    loading = true,
-                )
-                _search.value = loading
-                val results = runCatching { searchTitles(query) }
-                    .getOrElse { client.search(query) }
-                if (_search.value.query == query && _search.value.mode == mode) {
-                    val complete = _search.value.copy(
-                        query = query,
-                        mode = mode,
-                        phase = if (results.isEmpty()) SearchPhase.EMPTY else SearchPhase.RESULTS,
-                        loading = false,
-                        results = results,
-                        error = null,
-                    )
-                    _search.value = complete
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (_search.value.query == query && _search.value.mode == mode) {
-                    val failed = _search.value.copy(
-                        phase = SearchPhase.ERROR,
-                        loading = false,
-                        error = error.message ?: "Search failed.",
-                    )
-                    _search.value = failed
-                }
-            }
-        }
     }
 
     fun submitCatalogueSearch(query: String) {
-        val trimmed = query.trim()
-        searchJob?.cancel()
-        val current = _search.value
-        val mode = current.mode
-
-        if (mode == SearchMode.AI) return
-
-        if (trimmed.isBlank()) {
-            _search.value = current.copy(
-                query = "",
-                phase = SearchPhase.IDLE,
-                loading = false,
-                error = null,
-            )
-            return
-        }
-
-        _search.value = current.copy(
-            query = trimmed,
-            phase = SearchPhase.LOADING,
-            loading = true,
-            error = null,
-        )
-
-        searchJob = viewModelScope.launch(com.aliflix.app.data.ForegroundRequestPriorityElement) {
-            try {
-                val results = runCatching { searchTitles(trimmed) }
-                    .getOrElse { client.search(trimmed) }
-                if (_search.value.query == trimmed && _search.value.mode == mode) {
-                    val complete = _search.value.copy(
-                        query = trimmed,
-                        mode = mode,
-                        phase = if (results.isEmpty()) SearchPhase.EMPTY else SearchPhase.RESULTS,
-                        loading = false,
-                        results = results,
-                        error = null,
-                    )
-                    _search.value = complete
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (_search.value.query == trimmed && _search.value.mode == mode) {
-                    val failed = _search.value.copy(
-                        phase = SearchPhase.ERROR,
-                        loading = false,
-                        error = error.message ?: "Search failed.",
-                    )
-                    _search.value = failed
-                }
-            }
-        }
+        if (_search.value.mode == SearchMode.TITLE) updateSearch(query.trim())
     }
 
     private val titleSearch by lazy {
@@ -1163,7 +1056,6 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
     fun selectSearchMode(mode: SearchMode) {
         if (mode == SearchMode.AI && !recommendationStore.enabled.value) return
         if (_search.value.mode == mode) return
-        searchJob?.cancel()
         val query = _search.value.query
         _search.value = _search.value.copy(
             mode = mode,
