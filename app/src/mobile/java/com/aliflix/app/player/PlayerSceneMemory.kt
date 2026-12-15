@@ -156,7 +156,20 @@ internal class PlayerSceneMemory(private val video: () -> SurfaceView?, private 
             eligible.firstOrNull()?.let(selected::add)
             eligible.lastOrNull()?.let(selected::add)
         }
-        return selected.distinctBy { it.seconds }.takeLast(6)
+        val exchanges = packet.optJSONArray("matchingExchanges")
+        if (exchanges != null) {
+            for (index in 0 until exchanges.length()) {
+                val at = exchanges.optJSONObject(index)?.optDouble("matchAt", Double.NaN) ?: Double.NaN
+                if (at.isFinite() && at <= anchor) {
+                    visualBeats.filter { it.seconds <= anchor && kotlin.math.abs(it.seconds - at) <= 8.0 }
+                        .minByOrNull { kotlin.math.abs(it.seconds - at) }?.let(selected::add)
+                }
+            }
+        }
+        val recordingCues = packet.optJSONArray("earlierRecordingCues") ?: JSONArray()
+        val cuePositions = (0 until recordingCues.length()).mapNotNull { recordingCues.optJSONArray(it)?.optDouble(0) }
+        val mediaFrames = com.aliflix.app.talk.talkRecordingFrames(visualBeats.toList(), cuePositions, anchor)
+        return (mediaFrames + selected.takeLast(6)).distinctBy { it.seconds }.take(6)
     }
 
     fun current(): TalkSceneContext? {
@@ -201,7 +214,11 @@ internal class PlayerSceneMemory(private val video: () -> SurfaceView?, private 
                     releaseNs > System.nanoTime())) return null
             copying = true
             try {
-                val frame = withTimeoutOrNull(900) { copyVideo(if (paused) 960 else 640) }
+                val insert = if (paused) false else NativePlaybackService.sceneCaptionEvidence(position + 16.0)
+                    .any { cue -> position in (cue.startSeconds-16.0)..cue.endSeconds + 1.5 &&
+                        com.aliflix.app.talk.talkRecordingSoundCue(cue) &&
+                        visualBeats.none { abs(it.seconds - position) < 1.8 } }
+                val frame = withTimeoutOrNull(900) { copyVideo(if (paused || insert) 960 else 640) }
                 val after = snapshot()
                 observe(after)
                 if (frame != null && owner == identity && generation == revision && abs(after.optDouble("positionSeconds") - position) < 1.2) {
@@ -214,7 +231,9 @@ internal class PlayerSceneMemory(private val video: () -> SurfaceView?, private 
                         pausedFrameReleaseNs = releaseNs
                     }
                     while (frames.size > 20 || frames.firstOrNull()?.seconds?.let { it < position - 48 } == true) frames.removeFirst()
-                    if (lastBeatPosition.isNaN() || abs(position - lastBeatPosition) >= 20.0) {
+                    // A short insert may pass between the normal 20-second
+                    // journal samples. Retain one frame around its sound cue.
+                    if (insert || lastBeatPosition.isNaN() || abs(position - lastBeatPosition) >= 20.0) {
                         visualBeats.addLast(TalkSceneFrame(position, frame))
                         lastBeatPosition = position
                         while (visualBeats.size > 240) visualBeats.removeFirst()

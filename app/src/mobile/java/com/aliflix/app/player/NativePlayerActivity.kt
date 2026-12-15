@@ -101,7 +101,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         val decodeStarted=android.os.SystemClock.elapsedRealtime()
         // Opening Talk already decodes this same pause. Consume its progressive
         // frames rather than queueing a second full decode behind its slowest shot.
-        if(needsCurrentVideo&&talkVideo.extractingAt(requestId,packet.optDouble("anchorSeconds"))) {
+        val recordedEvidence = com.aliflix.app.talk.talkRecordedEvidenceQuestion(query)
+        if(!recordedEvidence && needsCurrentVideo&&talkVideo.extractingAt(requestId,packet.optDouble("anchorSeconds"))) {
             val anchor=packet.optDouble("anchorSeconds")
             withTimeoutOrNull(decodeBudget) {
                 while(talkVideo.extractingAt(requestId,anchor)&&com.aliflix.app.talk.sceneNeedsVideoBackfill(sceneMemory.temporalFrames(),anchor))delay(25)
@@ -109,15 +110,36 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             if(!com.aliflix.app.talk.sceneNeedsVideoBackfill(sceneMemory.temporalFrames(),anchor))return sceneMemory.recall(query,fullStory)
             if(android.os.SystemClock.elapsedRealtime()-decodeStarted>=decodeBudget)return sceneMemory.recall(query,fullStory)
         }
-        if (query != "current scene" && (packet.optString("mode") in setOf("previous", "timestamp") || needsCurrentVideo || packet.optString("mode")=="search" && !com.aliflix.app.talk.talkCurrentIdentityQuestion(query) && com.aliflix.app.talk.talkNeedsCurrentSceneObservation(query) && Regex("(?i)earlier|previous|before|beginning|first|zuvor|vorher|سابق|قبل").containsMatchIn(query))) {
+        val exchanges = packet.optJSONArray("matchingExchanges")
+        val recordingCues = packet.optJSONArray("earlierRecordingCues") ?: JSONArray()
+        val earlyMatches = buildList {
+            for (i in 0 until recordingCues.length()) {
+                recordingCues.optJSONArray(i)?.optDouble(0)?.takeIf(Double::isFinite)?.let(::add)
+            }
+            if (exchanges != null) {
+                val anchor = packet.optDouble("anchorSeconds")
+                for (i in 0 until minOf(exchanges.length(), if (recordedEvidence) 3 else 2)) {
+                    val at = exchanges.optJSONObject(i)?.optDouble("matchAt", Double.NaN) ?: Double.NaN
+                    if (at.isFinite() && at in 0.0..(anchor - 48.0).coerceAtLeast(0.0)) add(at)
+                }
+            }
+        }
+        val actionOrRecallMatch = packet.optString("mode") == "search" &&
+            !com.aliflix.app.talk.talkCurrentIdentityQuestion(query) &&
+            com.aliflix.app.talk.talkNeedsCurrentSceneObservation(query) &&
+            (earlyMatches.isNotEmpty() || Regex("(?i)earlier|previous|before|beginning|first|zuvor|vorher|سابق|قبل").containsMatchIn(query))
+        val evidenceFrames = if (recordedEvidence) com.aliflix.app.talk.earlierTalkEvidenceFramePositions(
+            earlyMatches, packet.optDouble("anchorSeconds")) else emptyList()
+        if (query != "current scene" && (packet.optString("mode") in setOf("previous", "timestamp") || needsCurrentVideo || actionOrRecallMatch || evidenceFrames.isNotEmpty())) {
             val anchor = packet.optDouble("anchorSeconds")
             val windows = packet.optJSONArray("scenes") ?: JSONArray()
             val target = packet.optDouble("targetSeconds", Double.NaN)
             // A question can be both a name search and a current physical action.
             // Decode its temporal window first; older search hits must not consume
             // the eight-frame budget and leave only a paused still.
-            val positions = if(needsCurrentVideo)
-                listOf(2.0,8.0,24.0).map{(anchor-it).coerceAtLeast(0.0)}
+            val positions = if (evidenceFrames.isNotEmpty()) evidenceFrames
+            else if(needsCurrentVideo)
+                (listOf(1.5, 4.0, 8.0, 16.0, 32.0).map{(anchor-it).coerceAtLeast(0.0)} + earlyMatches).distinct()
             else if (packet.optString("mode") == "timestamp" && target.isFinite())
                 listOf(target - 8.0, target - 3.0, target, target + 3.0).filter { it in 0.0..anchor }
             else if (packet.optString("mode") == "previous") buildList {
@@ -127,6 +149,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     add((start + end) / 2)
                 }
             } else if(packet.optString("mode")=="search") buildList {
+                addAll(earlyMatches)
                 for(index in 0 until minOf(windows.length(),2)) {
                     val window=windows.getJSONObject(index)
                     val start=window.getDouble("startSeconds");val end=window.getDouble("endSeconds")
@@ -186,7 +209,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         controller?.pause()
         if (opening) talkVoice.startPlayerOpening()
         updateTalkCaptionBounds()
-        if (talkVoice.state.value.textMode || ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+        if (talkVoice.state.value.textMode || talkVoice.debugDigitalSpeechActive || ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED)
             connectPlayerTalk()
         else talkPermission.launch(android.Manifest.permission.RECORD_AUDIO)
         if (opening) preparePlayerTalkFrame()

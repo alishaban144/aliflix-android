@@ -254,6 +254,7 @@ internal fun DiscoverScreen(
         }
     }
     var preservedCatalogBottomPadding by remember { mutableStateOf(catalogBottomPadding) }
+    var searchSubmitNonce by remember { mutableStateOf(0) }
 
     LaunchedEffect(catalogBottomPadding) {
         if (catalogBottomPadding > 0.dp) {
@@ -439,6 +440,7 @@ internal fun DiscoverScreen(
                                         fieldValue = fieldValue.copy(text = trimmed)
                                         onQueryChange(trimmed)
                                         onSubmitSearch(trimmed)
+                                        searchSubmitNonce++
                                     }) {
                                         Icon(Icons.Filled.Search, "Search catalogue", tint = AliflixContentSecondary)
                                     }
@@ -467,6 +469,7 @@ internal fun DiscoverScreen(
                                         fieldValue = fieldValue.copy(text = trimmed)
                                         onQueryChange(trimmed)
                                         onSubmitSearch(trimmed)
+                                        searchSubmitNonce++
                                     },
                                 ),
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -485,6 +488,7 @@ internal fun DiscoverScreen(
                                 val query = fieldValue.text.trim()
                                 fieldValue = fieldValue.copy(text = query)
                                 onSubmitSearch(query)
+                                searchSubmitNonce++
 
                             }, modifier = Modifier.padding(start = 8.dp).size(48.dp).aliflixSurface(if (fieldValue.text.isNotBlank()) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content, AliflixCorners.Small).testTag("discover-search-button")) {
                                 Icon(if (fieldValue.text.isNotBlank()) Icons.AutoMirrored.Rounded.ArrowForward else Icons.Filled.Search, "Search", tint = AliflixAccentSecondary)
@@ -513,7 +517,7 @@ internal fun DiscoverScreen(
                         onOpen = { if (fieldValue.text.isNotBlank()) { shelves.record("search", it); recentSearches = shelves.read("search") }; onOpen(it) },
                         onPerson = onPerson, onCategory = onCategory,
                         modifier = Modifier.fillMaxSize(), header = catalogueHeader,
-                        showMoodPills = aiEnabled,
+                        showMoodPills = aiEnabled, submitNonce = searchSubmitNonce,
                     ) else catalogueHeader()
 
                 }

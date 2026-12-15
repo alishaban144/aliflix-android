@@ -2,6 +2,23 @@ import {afterEach,expect,it,vi} from 'vitest';
 import {geminiLiveStructured} from '../src/geminiLiveStructured';
 import type {RecommendationEnv} from '../src/types';
 afterEach(()=>vi.restoreAllMocks());
+it('allows incidental audio before the tool but independently limits oversized structured output',async()=>{
+ for(const oversized of [false,true]){
+  const pair=new WebSocketPair();pair[1].accept();
+  pair[1].addEventListener('message',event=>{
+   const value=JSON.parse(String(event.data));
+   if(value.setup)pair[1].send(JSON.stringify({setupComplete:{}}));
+   if(value.clientContent){
+    for(let i=0;i<5;i++)pair[1].send(JSON.stringify({serverContent:{modelTurn:{parts:[{inlineData:{mimeType:'audio/pcm',data:'A'.repeat(60000)}}]}}}));
+    pair[1].send(JSON.stringify({toolCall:{functionCalls:[{name:'compile_scene_memory',args:{facts:[oversized?'x'.repeat(270000):'ok']}}]}}));
+   }
+  });
+  vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(null,{status:101,webSocket:pair[0]}));
+  const result=geminiLiveStructured({GEMINI_API_KEY:'owned'} as RecommendationEnv,'Evidence only.',[],{type:'object'});
+  if(oversized)await expect(result).rejects.toThrow('RESPONSE_LIMIT');
+  else expect(await result).toEqual({facts:['ok']});
+ }
+});
 it('returns one structured Live tool result, accounts for input and closes the socket',async()=>{
  const pair=new WebSocketPair();pair[1].accept();let closed=false,setup:any,turns=0;
  pair[1].addEventListener('close',()=>{closed=true;});

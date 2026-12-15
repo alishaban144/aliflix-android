@@ -66,4 +66,32 @@ class CatalogueRecoveryTest {
         assertEquals(7,session.items.single().id)
         assertEquals(2,calls)
     }
+
+    @Test fun tmdbAuthOrHomeDiscoverFailureRecoversAutomaticallyAndOnManualResubmit() = runTest {
+        var discoverCalls = 0
+        val store = DiscoverCatalogueStore(client, pageRequest = { category,_,_,_,_ ->
+            discoverCalls++
+            if (discoverCalls == 1) throw RecommendationAiClientException("TMDB_AUTH_FAILED", retryable = false, message = "rejected")
+            JSONObject().put("page", 1).put("hasMore", false)
+                .put("results", JSONArray().put(JSONObject().put("tmdbId", 11).put("title", "Inception").put("mediaType", "movie")))
+        })
+        val homeSession = store.session("trending", "", "All")
+        store.loadVisibleSearch("trending", "", "All")
+        assertEquals(2, discoverCalls)
+        assertNull(homeSession.error)
+        assertEquals(11, homeSession.items.single().id)
+
+        var searchCalls = 0
+        val forcedStore = DiscoverCatalogueStore(client, pageRequest = { _,_,_,_,_ ->
+            searchCalls++
+            if (searchCalls == 1) throw RecommendationAiClientException("WORKER_ERROR", retryable = false, message = "down")
+            page()
+        })
+        forcedStore.load(null, "Arrival", "All")
+        val failed = forcedStore.session(null, "Arrival", "All")
+        assertEquals("Catalogue unavailable", failed.error)
+        forcedStore.load(null, "Arrival", "All", force = true)
+        assertNull(failed.error)
+        assertEquals(7, failed.items.single().id)
+    }
 }

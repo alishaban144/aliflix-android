@@ -81,9 +81,41 @@ export type TmdbTrendingItem = TmdbListItem & { media_type?: MediaType | 'person
 interface TmdbCredential { kind: 'key' | 'token'; value: string }
 
 // Warm isolates serve many independent requests. Share only credential health
-// within a binding set, never responses, user queries or request-owned promises.
+// within a binding set and best-effort edge POP cache, never responses or user queries.
 interface TmdbHealth { blockedUntil: number; reason: 'auth' | 'rate' | 'transient' }
 const healthByBindings = new WeakMap<object, Map<string, TmdbHealth>>();
+const credentialDigestCache = new Map<string, string>();
+
+async function tmdbHealthRequest(credential: TmdbCredential): Promise<Request> {
+  let hex = credentialDigestCache.get(credential.value);
+  if (!hex) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(credential.value));
+    hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    if (credentialDigestCache.size >= 32) credentialDigestCache.clear();
+    credentialDigestCache.set(credential.value, hex);
+  }
+  return new Request(`https://aliflix-provider-health.invalid/tmdb/${hex}`);
+}
+
+async function readEdgeHealth(credential: TmdbCredential, now: number): Promise<TmdbHealth | undefined> {
+  try {
+    const req = await tmdbHealthRequest(credential);
+    const cached = await caches.default.match(req);
+    const entry = cached && await cached.json<TmdbHealth>();
+    return entry && entry.blockedUntil > now ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeEdgeHealth(credential: TmdbCredential, reason: TmdbHealth['reason'], blockedUntil: number, now: number): Promise<void> {
+  if (reason !== 'auth' && reason !== 'rate') return;
+  try {
+    const req = await tmdbHealthRequest(credential);
+    const ttl = Math.max(1, Math.ceil((blockedUntil - now) / 1000));
+    await caches.default.put(req, Response.json({ reason, blockedUntil }, { headers: { 'cache-control': `max-age=${ttl}` } }));
+  } catch {}
+}
 
 function readTokenAudience(token: string): string | undefined {
   try {
@@ -120,6 +152,7 @@ export class TmdbClient {
   private used = 0;
   private readonly credentials: TmdbCredential[];
   private readonly health: Map<string, TmdbHealth>;
+  private edgeLoaded?: Promise<void>;
   // Filters use the conservative default. Generated Describe/Similar requests
   // explicitly raise this to 40 while capping their AI calls so even the
   // provider-retry path stays below Cloudflare Free's 50-subrequest ceiling.
@@ -132,9 +165,22 @@ export class TmdbClient {
   }
   get callsUsed(): number { return this.used; }
   get callsRemaining(): number { return this.budget - this.used; }
-  private defer(credential: TmdbCredential, reason: TmdbHealth['reason'], until: number) {
+  private defer(credential: TmdbCredential, reason: TmdbHealth['reason'], until: number, now = Date.now()) {
     const prior = this.health.get(credential.value);
     if (!prior || prior.blockedUntil < until) this.health.set(credential.value, { reason, blockedUntil: until });
+    return writeEdgeHealth(credential, reason, until, now);
+  }
+  // A client belongs to one Worker request. Load edge hints once even when
+  // movie, TV, people and genre calls start together. Never share I/O promises
+  // between requests. Newer local failures take precedence over old edge data.
+  private async loadEdgeHealth() {
+    const now = Date.now();
+    await Promise.all(this.credentials.map(async credential => {
+      if ((this.health.get(credential.value)?.blockedUntil ?? 0) > now) return;
+      const edge = await readEdgeHealth(credential, now);
+      if (edge && (this.health.get(credential.value)?.blockedUntil ?? 0) < edge.blockedUntil)
+        this.health.set(credential.value, edge);
+    }));
   }
   collection(id:number):Promise<{parts:TmdbListItem[]}> {return this.request(`/collection/${id}`,{language:'en-US'},3600);}
 
@@ -163,10 +209,13 @@ export class TmdbClient {
     url.searchParams.sort();
     const attempted = new Set<TmdbCredential>();
     let lastFailure: ServiceError | undefined;
+    this.deadline?.throwIfAborted();
+    if (this.credentials.length > 1) await (this.edgeLoaded ??= this.loadEdgeHealth());
     for (let attempt = 0; attempt < Math.max(3, this.credentials.length); attempt++) {
       this.deadline?.throwIfAborted();
       if (this.callsRemaining <= 0 && (attempt === 0 || this.used >= this.budget + this.credentials.length - 1)) break;
       const now = Date.now();
+      // No await between checking the shared budget and reserving this call.
       const usable = this.credentials.filter(candidate => (this.health.get(candidate.value)?.blockedUntil ?? 0) <= now);
       // Transport failures are a preference, never a reason to block every route.
       if (!usable.length) usable.push(...this.credentials.filter(c => this.health.get(c.value)?.reason === 'transient'));
@@ -185,7 +234,7 @@ export class TmdbClient {
         if (response.ok) {
           const body = await response.json() as { results?: unknown; success?: boolean; status_code?: number };
           if (body?.success === false && [3, 7, 10, 14, 35].includes(body.status_code ?? 0)) {
-            this.defer(credential, 'auth', Date.now() + 300_000);
+            await this.defer(credential, 'auth', Date.now() + 300_000);
             lastFailure = new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected a configured credential', 503, false);
             continue;
           }
@@ -196,7 +245,7 @@ export class TmdbClient {
         }
         await response.body?.cancel().catch(() => undefined);
         if (response.status === 401 || response.status === 403) {
-          this.defer(credential, 'auth', Date.now() + 300_000);
+          await this.defer(credential, 'auth', Date.now() + 300_000);
           lastFailure = new ServiceError('TMDB_AUTH_FAILED', 'TMDB rejected a configured credential', 503, false);
           continue;
         }
@@ -206,18 +255,18 @@ export class TmdbClient {
         }
         if (response.status === 429) {
           const header = response.headers.get('retry-after');
-          const now = Date.now();
-          const retryAt = header && /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header ?? '');
-          this.defer(credential, 'rate', Math.max(now + 1_000, retryAt || now + 30_000));
+          const retryNow = Date.now();
+          const retryAt = header && /^\d+$/.test(header) ? retryNow + Number(header) * 1000 : Date.parse(header ?? '');
+          await this.defer(credential, 'rate', Math.max(retryNow + 1_000, retryAt || retryNow + 10_000), retryNow);
           lastFailure = new ServiceError('TMDB_RATE_LIMITED', 'TMDB asked this request to back off', 503, true);
           continue;
         }
-        this.defer(credential, 'transient', Date.now() + 5_000);
+        await this.defer(credential, 'transient', Date.now() + 5_000);
         lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request failed (${response.status}) for ${path}`, 503, true);
       } catch (error) {
         this.deadline?.throwIfAborted();
         if (error instanceof ServiceError) throw error;
-        this.defer(credential, 'transient', Date.now() + 5_000);
+        await this.defer(credential, 'transient', Date.now() + 5_000);
         lastFailure = new ServiceError('TMDB_UNAVAILABLE', `TMDB request timed out or failed for ${path}`, 503, true);
       }
     }
@@ -327,7 +376,10 @@ export class TmdbClient {
 }
 
 export function applyTmdbAuthentication(env: Pick<RecommendationEnv, 'TMDB_API_KEY' | 'TMDB_READ_ACCESS_TOKEN'>, url: URL, headers: HeadersInit): void {
-  const credential = tmdbCredentials(env)[0];
+  const health = healthByBindings.get(env);
+  const now = Date.now();
+  const credentials = tmdbCredentials(env);
+  const credential = credentials.find(c => (health?.get(c.value)?.blockedUntil ?? 0) <= now) ?? credentials[0];
   if (credential) authenticate(credential, url, headers as Record<string, string>);
 }
 

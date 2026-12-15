@@ -151,7 +151,7 @@ export function liveSetup(context: TalkContext) {
    description:'Read the exact paused movie or episode after hearing the viewer. Call once before answering a spoken scene question. Retrieves the current sequence, earlier dialogue and story context through this pause without moving playback. Never announce it.',
    parameters:{type:'OBJECT',properties:{
     question:{type:'STRING',description:'Entire current question with every part, negation, name and time. Keep the original language.'},
-    clues:{type:'STRING',description:'A few search terms from the scene or prior exchange. No guesses, future information or invented answers.'},
+    clues:{type:'STRING',description:'Concrete search terms from the scene, visible props/actions, or prior exchange (include terms in the caption language when captions differ from the question). No guesses, future information or invented answers.'},
     investigate:{type:'BOOLEAN',description:'True to check an unresolved identity, material, action or contradiction against independent film research and the played evidence.'},
    },required:['question']},
   }]:[]),...((context.companionVersion||0)>=18&&context.activePlayer&&!context.textMode?[{

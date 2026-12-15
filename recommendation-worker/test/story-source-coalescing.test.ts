@@ -76,3 +76,49 @@ it('shares an opening source lookup with the actual question without sharing pri
   expect(identity).toHaveBeenCalledTimes(1);
  });
 });
+
+it('matches morphological stems in storySupportingDialogue without false substring hits and exposes spoiler-bounded corroboratedBackground', () => {
+ const dialogue: [number, number, string][] = [
+  [30, 32, 'Nora poured green tracing liquid into the hatch after discovering oil on the stairs.'],
+  [120, 122, 'Nothing relevant here, just weather logs.'],
+  [500, 502, 'Someone mentioned a spoiler warning in passing.'],
+  [900, 902, 'Nora watches the hatch door.'],
+ ];
+ const q = StoryRequestSchema.parse({
+  id: 99, kind: 'movie', title: 'The Hatch', sourceKey: 'cut', anchorSeconds: 910, durationSeconds: 3600,
+  question: 'What did she pour into the hatch?', dialogue, transcriptComplete: true, frames: [],
+ });
+ const rows = storySupportingDialogue(q, []);
+ expect(rows.some(r => r.text.includes('poured green tracing'))).toBe(true);
+ const oilPad: [number, number, string][] = Array.from({ length: 220 }, (_, i) => [i * 3, i * 3 + 2, `Entry${i} alpha${i} beta${i} gamma${i}.`]);
+ oilPad[0][2] = 'A spoiler review appeared.';
+ oilPad[110][2] = 'Oil slick on the floor.';
+ const oilOnly = storySupportingDialogue({ ...q, question: 'Why is oil here?', anchorSeconds: 700, dialogue: oilPad }, []);
+ expect(oilOnly.some(r => r.text.includes('Oil slick'))).toBe(true);
+ expect(oilOnly.some(r => r.text.includes('spoiler'))).toBe(false);
+
+ const packet = preparePlayerStoryEvidence(q, {
+  id: 99, kind: 'movie', title: 'The Hatch',
+  characters: [{ name: 'Nora', performer: 'Actor A' }, { name: 'Future Villain', performer: 'Actor B' }],
+  evidence: [{
+   id: 'wiki-1', title: 'The Hatch', url: 'https://en.wikipedia.org/wiki/Example', license: 'CC BY-SA',
+   text: [
+    'Nora discovers oil leaks near the hatch and poured green tracing liquid to inspect the drainage pipes.',
+    'Later, RiverStar reveals Future Villain sabotaged the valve.',
+    'In the ending epilogue, Future Villain escapes.',
+   ].join(' '),
+  }],
+  creditsUrl: '',
+ });
+ expect(packet.mentionedCharacters.map(c => c.name)).toEqual(['Nora']);
+ expect(packet.corroboratedBackground?.join(' ')).toContain('drainage pipes');
+ expect(JSON.stringify(packet)).not.toContain('RiverStar');
+ expect(JSON.stringify(packet)).not.toContain('Villain');
+ const roles = preparePlayerStoryEvidence({...q, question:'What did Nora notice about the hatch?'}, {
+  id:99,kind:'movie',title:'The Hatch',creditsUrl:'',
+  characters:[{name:'Nora',performer:'A'}],
+  evidence:[{id:'later',title:'Synopsis',url:'https://example.com',license:'test',
+   text:'Nora promises to return to the weather station to investigate an unrelated theft.'}],
+ });
+ expect(roles.corroboratedBackground).toBeUndefined();
+});

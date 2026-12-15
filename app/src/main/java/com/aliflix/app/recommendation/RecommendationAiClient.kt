@@ -29,6 +29,7 @@ private val sharedGetHttpClient: OkHttpClient by lazy {
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 }
@@ -214,7 +215,7 @@ class RecommendationAiClient(
     }
 
     private suspend fun getJson(url: String): String {
-        val interactiveSearch = url.contains("/v3/search/")
+        val interactiveSearch = url.contains("/v3/search/") || url.contains("/v3/discover")
         var lastError: Throwable? = null
         repeat(2) { attempt ->
             try {
@@ -225,17 +226,18 @@ class RecommendationAiClient(
                     .build()
                 if (!interactiveSearch) return executeRequest(sharedGetHttpClient, request, "TMDB request failed")
                 // A pooled HTTP/2 connection can survive a Wi-Fi/cellular handoff
-                // while no longer making progress. Retry on an independent pool.
+                // while no longer making progress. Evict stale sockets and retry on a fresh pool.
                 val client = if (attempt == 0) sharedGetHttpClient else sharedGetHttpClient.newBuilder()
                     .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
                 val body = withTimeoutOrNull(if (attempt == 0) 6_000L else 9_000L) {
                     executeRequest(client, request, "Search failed")
-                } ?: throw RecommendationAiClientException(message = "Search timed out")
+                } ?: throw RecommendationAiClientException(code = "NETWORK_ERROR", retryable = true, message = "Search timed out")
                 if (runCatching { JSONObject(body).has("results") }.getOrDefault(false).not() &&
                     !url.contains("/search/companies")) throw RecommendationAiClientException(message = "Incomplete search response")
                 return body
             } catch (error: RecommendationAiClientException) {
                 lastError = error
+                if (error.code == "NETWORK_ERROR") runCatching { sharedGetHttpClient.connectionPool.evictAll() }
                 if (!error.retryable || attempt == 1 || error.code in setOf("RATE_LIMITED", "TMDB_RATE_LIMITED")) throw error
                 delay(240L)
             }

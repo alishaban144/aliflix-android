@@ -243,14 +243,31 @@ private fun recapTimeline(scenes: List<TalkCueScene>): List<TalkCueScene> {
 private fun excerpt(text: String, limit: Int = 700): String =
     if (text.length <= limit) text else text.take(limit / 2).trimEnd() + " … " + text.takeLast(limit / 2).trimStart()
 
-/** Match words, not substrings (e.g. "oil" inside "spoiler"). Preserve the
- * surrounding exchange so a correction or a denial travels with the clue.
- * The input is already clipped by buildTalkCueScenes to this pause. */
+/** Whole-word morphological variants for EN/DE/AR clues; never raw substring matches. */
+private fun talkRecallVariants(word: String): Set<String> {
+    val variants = linkedSetOf(word)
+    if (word.startsWith("ال") && word.length >= 5) variants += word.drop(2)
+    if (word.length >= 5 && word.endsWith("ied")) variants += word.dropLast(3) + "y"
+    if (word.length >= 5 && word.endsWith("ies")) variants += word.dropLast(3) + "y"
+    for (suffix in listOf("ing", "ed", "es", "s", "en", "er", "te")) {
+        if (word.length >= suffix.length + 3 && word.endsWith(suffix)) {
+            val stem = word.dropLast(suffix.length)
+            if (stem.length >= 3) variants += stem
+            if ((suffix == "ing" || suffix == "ed") && stem.length >= 4) variants += stem + "e"
+        }
+    }
+    return variants
+}
+
+/** Match words and inflections, not substrings (e.g. "oil" inside "spoiler"). Preserve
+ * the surrounding exchange so a correction or denial travels with the clue. */
 private fun matchingExchanges(cues: List<SubtitleCue>, terms: List<String>, infer: Boolean = false): List<SubtitleCue> {
     if (terms.isEmpty() || cues.isEmpty()) return emptyList()
     val words = Regex("[\\p{L}\\p{N}]+")
+    val termSet = terms.flatMap(::talkRecallVariants).toHashSet()
     val matches = cues.map { cue ->
-        words.findAll(cue.text.lowercase(Locale.ROOT)).map { it.value }.filter { it in terms }.toSet()
+        words.findAll(cue.text.lowercase(Locale.ROOT)).map { it.value }
+            .filter { word -> talkRecallVariants(word).any(termSet::contains) }.toSet()
     }
     val frequencies = matches.flatten().groupingBy { it }.eachCount()
     val ranked = matches.indices.filter { index ->
@@ -269,16 +286,65 @@ private fun matchingExchanges(cues: List<SubtitleCue>, terms: List<String>, infe
     return hits
 }
 
-private val roleQuestion = Regex("""(?iu)\b(who|whose|whom|which (?:one|person)|his|hers|theirs|blam\w*|responsible|wer|wem|wessen|من|لمن)\b""")
+private val roleQuestion = Regex("""(?iu)\b(who|whose|whom|which (?:one|person)|his|hers|theirs|blam\w*|responsible|architect|built|designed|wer|wem|wessen|من|لمن)\b""")
 private val responsibilityQuestion = Regex("""(?iu)\b(blam\w*|fault|responsible|accus\w*|culprit|schuld\w*|verantwortlich|المسؤول|اللوم)\b""")
 private val accountability = Regex("""(?iu)\b(blam\w*|fault|responsible|accus\w*|culprit|mess(?:ed)? up|screw(?:ed)? up|ruin(?:ed)?|mistake|schuld\w*|verantwortlich|المسؤول|اللوم)\b""")
 private val correction = Regex("""(?iu)\b(?:mine|yours|theirs|instead|actually|(?:not|isn't|wasn't|isn’t|wasn’t) (?:my|your|his|her|our|their|the)|you(?:'re| are|’re) the|gehört|sondern|ليس)\b""")
 private val speakerLabel = Regex("""^\s*(?:[-–]\s*)?(?:\[[\p{Lu} ]{2,40}\]|[\p{Lu}][\p{L} .'-]{1,28}:)""")
 
+private val directAddress = Regex("""(?:^|[,!]\s*|\b[Yy]ou\b.{0,48}\s+)((?:Mr|Mrs|Ms|Dr|Miss|Professor|Captain|Sir)\.?\s+\p{Lu}[\p{L}'-]+)\s*[.!?,…]*$""")
+private val personalClaim = Regex("""(?iu)\b(?:I|I've|I'm|my|mine|me)\b""")
+private val makerQuestion = Regex("""(?iu)\b(?:built|builder|architect|design\w*|created|maker|constructed)\b""")
+
+private val environmentalReference = Regex("""(?iu)\b(?:green|lush|landscape|skies|trees|outdoors|scenery|outside)\b""")
+private val environmentalSound = Regex("""(?iu)\[[^\]]{0,80}\b(?:birds?|chirp\w*|squawk\w*|insects?|crickets?|waves?)\b[^\]]{0,60}\]""")
+private val recordedSound = Regex("""(?iu)\[[^\]]{0,80}\b(?:recording|video|over (?:the )?speakers?|from (?:the )?television|on (?:the )?radio|tape)\b[^\]]{0,60}\]""")
+
+internal fun talkRecordingSoundCue(cue: SubtitleCue): Boolean =
+    recordedSound.containsMatchIn(cue.text) || environmentalSound.containsMatchIn(cue.text)
+
+/** Some important inserts contain a sound-description cue but no speech.
+ * The cue is a position to inspect and does not establish what's on screen. */
+internal fun talkEarlierRecordingCues(query: String, cues: List<SubtitleCue>, anchor: Double): List<SubtitleCue> {
+    if (!talkRecordedEvidenceQuestion(query)) return emptyList()
+    val ambient = environmentalReference.containsMatchIn(query) ||
+        cues.asReversed().asSequence().takeWhile { it.startSeconds >= anchor - 50.0 }
+            .any { environmentalReference.containsMatchIn(it.text) }
+    val eligible = cues.filter { it.endSeconds < anchor - 45.0 &&
+        (recordedSound.containsMatchIn(it.text) || ambient && environmentalSound.containsMatchIn(it.text)) }
+    return eligible.asReversed().distinctBy { (it.startSeconds / 20).toInt() }.take(3)
+}
+
 /** Reconstruct short exchanges in order, even when the middle line alone
  * matches. A nearby name or reaction shot isn't an attribution. */
 private fun roleEvidence(query: String, cues: List<SubtitleCue>, hits: List<SubtitleCue>, anchor: Double): JSONObject? {
-    if (!roleQuestion.containsMatchIn(query) || cues.isEmpty()) return null
+    if (cues.isEmpty()) return null
+    val addresses = (maxOf(0, cues.size - 38) until cues.size).mapNotNull { i ->
+        val cue = cues[i]
+        if (cue.startSeconds < anchor - 90) return@mapNotNull null
+        val listener = directAddress.find(cue.text)?.groupValues?.get(1) ?: return@mapNotNull null
+        val claims = cues.subList(maxOf(0,i-9), minOf(i+3,cues.size)).filter {
+            kotlin.math.abs(it.startSeconds - cue.startSeconds) <= 30 && personalClaim.containsMatchIn(it.text)
+        }
+        if (claims.isEmpty()) return@mapNotNull null
+        val earlierAddress = cues.subList(maxOf(0,i-36),i).asReversed().asSequence()
+            .takeWhile { cue.startSeconds - it.startSeconds <= 105 }
+            .mapNotNull { directAddress.find(it.text)?.groupValues?.get(1) }.firstOrNull { it != listener }
+        val name = earlierAddress?.substringAfterLast(' ')
+        // A reciprocal form of address plus a matching name in the question
+        // can resolve a first-person reply despite one missing ASR letter.
+        // A name alone (or the character roster) is never enough.
+        val named = name != null && query.split(Regex("[^\\p{L}]+")).any { token ->
+            token.equals(name,true) || token.length >= 4 && name.length == token.length + 1 &&
+                name.indices.any { name.removeRange(it,it+1).equals(token,true) }
+        }
+        val linked = if (named && claims.size >= 2 && claims.none { it.text.startsWith("-") }) name else null
+        JSONObject().put("addressedTo",listener).put("at",cue.startSeconds).put("line",cue.text)
+            .put("possibleReplyFrom",earlierAddress)
+            .put("inferredSpeaker",linked)
+            .put("nearbyFirstPerson",JSONArray(claims.map { it.text }))
+    }.takeLast(3)
+    if (!roleQuestion.containsMatchIn(query) && addresses.isEmpty()) return null
     val relevant = cues.indices.filter { i ->
         val cue = cues[i]
         cue.endSeconds >= anchor - 90 || hits.any { kotlin.math.abs(it.startSeconds - cue.startSeconds) <= 35 }
@@ -291,6 +357,9 @@ private fun roleEvidence(query: String, cues: List<SubtitleCue>, hits: List<Subt
         i in cues.indices && pivots.any { kotlin.math.abs(cues[it].startSeconds - cues[i].startSeconds) <= 12 }
     }.takeLast(16)
     return JSONObject().put("chronology", JSONArray(rows.map { JSONArray().put(cues[it].startSeconds).put(cues[it].text.take(240)) }))
+        .put("directAddresses", if (addresses.isEmpty()) null else JSONArray(addresses))
+        .put("makerExchangeFound", if (makerQuestion.containsMatchIn(query))
+            relevant.any { makerQuestion.containsMatchIn(cues[it].text) } else null)
         .put("responsibilityExchangeFound", if (blame) challenges.isNotEmpty() else null)
         .put("rule", "Read the exchanges in time order. A later correction supersedes the earlier claim. Distinguish the experiencer, owner, maker and target. An address or reaction does not identify the speaker. Only name someone for a role supported by a specific exchange or action. If still unclear, say which role is unresolved.")
 }
@@ -322,12 +391,20 @@ internal fun buildTalkRecallPacket(
     // At speech onset ASR has not arrived yet. Independently link distinctive
     // words from the current exchange to earlier setups outside the live page.
     val opening = focusedQuestion && query == "current scene"
-    val hits = if (opening) {
+    val questionHits = if (opening) {
         val terms = availableCues.asReversed().asSequence().takeWhile { it.startSeconds >= anchorSeconds - 35 }
             .flatMap { it.text.lowercase(Locale.ROOT).split(Regex("[^\\p{L}]+")) }
             .filter { it.length >= 4 && it !in recallStopWords }.distinct().take(32).toList()
         matchingExchanges(availableCues.filter { it.endSeconds < anchorSeconds - 300 }, terms, infer = true)
     } else matchingExchanges(availableCues, request.terms)
+    val hits = if (!opening && questionHits.isEmpty() && anchorSeconds > 180 && availableCues.isNotEmpty()) {
+        // Cross-lingual or vague questions may lack literal subtitle keywords;
+        // link current-exchange words to earlier setup cues strictly before pause.
+        val currentTerms = availableCues.asReversed().asSequence().takeWhile { it.startSeconds >= anchorSeconds - 40 }
+            .flatMap { it.text.lowercase(Locale.ROOT).split(Regex("[^\\p{L}]+")) }
+            .filter { it.length >= 4 && it !in recallStopWords }.distinct().take(32).toList()
+        matchingExchanges(availableCues.filter { it.endSeconds < anchorSeconds - 120 }, currentTerms, infer = true)
+    } else questionHits
     val storyScenes = if (focusedQuestion) buildTalkCueScenes(cues.filter { cue ->
         cue.endSeconds >= anchorSeconds - 300 || !opening && hits.any { hit ->
             cue.startSeconds <= hit.endSeconds + 25 && cue.endSeconds >= hit.startSeconds - 25
@@ -369,8 +446,12 @@ internal fun buildTalkRecallPacket(
                     .take(9).sortedBy { it.startSeconds }.map { JSONArray().put(it.startSeconds).put(it.text.take(180)) })))
         }
     } else null
+    val recordingCues = talkEarlierRecordingCues(query, availableCues, anchorSeconds)
     val packet = JSONObject()
         .put("matchingExchanges", exchanges)
+        .put("earlierRecordingCues", if (recordingCues.isEmpty()) null else JSONArray(recordingCues.map { cue ->
+            JSONArray().put(cue.startSeconds).put(cue.text.take(160))
+        }))
         .put("roleEvidence", if (request.mode in setOf(TalkRecallMode.CONTEXT, TalkRecallMode.SEARCH))
             roleEvidence(query, availableCues, hits, anchorSeconds) else null)
         .put("status", "recalled")

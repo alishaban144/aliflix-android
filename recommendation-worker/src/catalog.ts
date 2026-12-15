@@ -281,13 +281,16 @@ export async function titleSearch(env: RecommendationEnv, rawQuery: string): Pro
   const query = rawQuery.trim();
   const normalizedQuery = normalizedSearchText(query);
   if (normalizedQuery.length < 2) throw new ServiceError('INVALID_QUERY', 'Enter at least two characters', 400, false);
-  const tmdb = new TmdbClient(env, 4);
-  const [movies, tv, movieGenres, tvGenres] = await Promise.all([
-    tmdb.searchTitle('movie', query),
-    tmdb.searchTitle('tv', query),
-    tmdb.genres('movie'),
-    tmdb.genres('tv'),
+  const tmdb = new TmdbClient(env, 12);
+  const [movieBatch, tvBatch, movieGenres, tvGenres] = await Promise.all([
+    Promise.allSettled([tmdb.searchTitle('movie', query)]).then(([r]) => r),
+    Promise.allSettled([tmdb.searchTitle('tv', query)]).then(([r]) => r),
+    tmdb.genres('movie').catch(() => ({ genres: [] })),
+    tmdb.genres('tv').catch(() => ({ genres: [] })),
   ]);
+  if (movieBatch.status === 'rejected' && tvBatch.status === 'rejected') throw movieBatch.reason;
+  const movies = movieBatch.status === 'fulfilled' ? movieBatch.value : { results: [] };
+  const tv = tvBatch.status === 'fulfilled' ? tvBatch.value : { results: [] };
   const movieGenreMap = genreMap(movieGenres.genres);
   const tvGenreMap = genreMap(tvGenres.genres);
   const ranked = [
@@ -312,7 +315,7 @@ export async function companySearch(env: RecommendationEnv, rawQuery: string): P
   const query = rawQuery.trim();
   const normalizedQuery = normalizedSearchText(query);
   if (normalizedQuery.length < 2) throw new ServiceError('INVALID_QUERY', 'Enter at least two characters', 400, false);
-  const response = await new TmdbClient(env, 2).searchCompany(query);
+  const response = await new TmdbClient(env, 6).searchCompany(query);
   const results = (response.results || [])
     .filter(company => company.id > 0 && present(company.name))
     .filter((company, index, values) => values.findIndex(other => other.id === company.id) === index)

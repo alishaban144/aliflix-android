@@ -1,8 +1,18 @@
 import {editorialSeedCandidates,catalogueSuggestions} from '../src/askResearch';
+import {titleSearch} from '../src/catalog';
 import {afterEach,expect,it,vi} from 'vitest';
 import {env} from 'cloudflare:test';
 import {TmdbClient,tmdbCredentials} from '../src/tmdb';
 afterEach(()=>vi.restoreAllMocks());
+it('reserves the request budget atomically after parallel edge health reads',async()=>{
+ const fetcher=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json({results:[]}));
+ const bindings={...env,TMDB_API_KEY:'budget-one',TMDB_API_KEY_2:'budget-two',CURSOR_SIGNING_SECRET:'test'};
+ const client=new TmdbClient(bindings,1);
+ const results=await Promise.allSettled([client.searchMulti('a'),client.searchMulti('b'),client.searchMulti('c')]);
+ expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
+ expect(client.callsUsed).toBe(1);
+ expect(fetcher).toHaveBeenCalledTimes(1);
+});
 it('does not retry or start another TMDB call after a rate limit', async () => {
  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', {
    status: 429, headers: { 'retry-after': '60' },
@@ -95,4 +105,33 @@ it('catalogue suggestions exclude unreleased, adult, low-confidence and duplicat
  const valid={id:1,name:'Verified series',first_air_date:'2025-01-02',poster_path:'/poster.jpg',vote_count:100,vote_average:8,genre_ids:[18]};
  const results=catalogueSuggestions([valid,valid,{...valid,id:2,first_air_date:'2027-01-01'},{...valid,id:3,adult:true},{...valid,id:4,vote_count:0},{...valid,id:5,first_air_date:'2010-01-01'}],'tv',new Map([[18,'Drama']]),'2026-10-20');
  expect(results).toHaveLength(1);expect(results[0]).toMatchObject({tmdbId:1,genres:['Drama'],finalScore:0,matchReasons:[],retrievalSources:['https://www.themoviedb.org/tv/1']});
+});
+
+it('shares TMDB cooldowns across separate env objects on the same edge POP immediately', async () => {
+ vi.spyOn(Math, 'random').mockReturnValue(0);
+ const keys: string[] = [];
+ vi.spyOn(globalThis, 'fetch').mockImplementation(async target => {
+  keys.push(new URL(String(target)).searchParams.get('api_key')!);
+  if (keys.length === 1) return new Response('{}', { status: 429, headers: { 'retry-after': '60' } });
+  return Response.json({ results: [] });
+ });
+ const firstEnv = { ...env, CURSOR_SIGNING_SECRET: 'test', TMDB_API_KEY: 'edge-pop-1', TMDB_API_KEY_2: 'edge-pop-2' };
+ const secondEnv = { ...env, CURSOR_SIGNING_SECRET: 'test', TMDB_API_KEY: 'edge-pop-1', TMDB_API_KEY_2: 'edge-pop-2' };
+ await new TmdbClient(firstEnv).searchMulti('first');
+ await new TmdbClient(secondEnv).searchMulti('second');
+ expect(keys).toEqual(['edge-pop-1', 'edge-pop-2', 'edge-pop-2']);
+});
+
+it('titleSearch rotates keys across parallel calls and survives partial TV/genre failure', async () => {
+ vi.spyOn(Math, 'random').mockReturnValue(0);
+ vi.spyOn(globalThis, 'fetch').mockImplementation(async target => {
+  const url = new URL(String(target));
+  if (url.searchParams.get('api_key') === 'bad-key') return new Response('{}', { status: 401 });
+  if (url.pathname.includes('/genre/')) return new Response('{}', { status: 503 });
+  if (url.pathname === '/3/search/tv') return new Response('{}', { status: 503 });
+  return Response.json({ results: [{ id: 157336, title: 'Interstellar', release_date: '2014-11-05', popularity: 90, vote_count: 35000 }] });
+ });
+ const searchEnv = { ...env, CURSOR_SIGNING_SECRET: 'test', TMDB_API_KEY: 'bad-key', TMDB_API_KEY_2: 'good-key' };
+ const out = await titleSearch(searchEnv, 'Interstellar');
+ expect(out.results.map(r => r.tmdbId)).toEqual([157336]);
 });

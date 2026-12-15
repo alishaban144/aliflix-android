@@ -20,15 +20,19 @@ Most Android Kotlin lives under `app/src/{main,mobile}/java/com/aliflix/app/`. B
 2. Native playback enters [NativePlayerActivity](../app/src/mobile/java/com/aliflix/app/player/NativePlayerActivity.kt). [NativeStreamResolver](../app/src/mobile/java/com/aliflix/app/player/NativeStreamResolver.kt) resolves provider streams. [NativePlaybackService](../app/src/mobile/java/com/aliflix/app/player/NativePlaybackService.kt) owns the Media3 session.
 3. [WebPlayerController](../app/src/main/java/com/aliflix/app/player/WebPlayerController.kt) runs headless provider resolution and drives the visible fallback in [WebPlayerScreen](../app/src/main/java/com/aliflix/app/player/WebPlayerScreen.kt). [MoviepireWebScripts](../app/src/main/java/com/aliflix/app/player/MoviepireWebScripts.kt) holds that provider's WebView scripts. Both route families share selection, progress, and subtitle primitives. Use the existing compatibility and fallback tests before changing provider dispatch.
 
-## In-player speech
+## In-player Talk 2.0
 
 `PlayerSceneMemory` owns the current cut, pause and earlier pictures. At speech onset `TalkEpisodeMemory` looks for distinctive words from the most recent exchange in the earlier dialogue. This first pass works before transcription and can find a setup outside the recent five minutes. It also supplies a fallback if the model skips a lookup. See [MovieChat](https://openaccess.thecvf.com/content/CVPR2024/papers/Song_MovieChat_From_Dense_Token_to_Sparse_Memory_for_Long_Video_CVPR_2024_paper.pdf) for background on combining recent video with longer memory.
 
-On player voice sessions using companion version 23, `TalkVoiceSession` handles a [blocking Live tool call](https://ai.google.dev/gemini-api/docs/live-tools) named `scene_evidence`. It searches again using the spoken question, pulls surrounding exchanges and can request independent analysis from `TalkStoryContext`. Match times and the paused picture locate evidence. Neither establishes the speaker or an object's identity on its own. A seek, edition change or new turn invalidates the response. Playback commands have a separate authorization path.
+`TalkVoiceSession` handles the blocking `scene_evidence` call from Live. Question-specific recall, source retrieval and deeper analysis overlap. Local evidence gets a short grace period for analysis. Missing evidence and unresolved roles can wait longer within the turn deadline. `TalkStoryContext` clamps packets to the pause, with up to four frames, 5,000 dialogue cues, 320 characters per cue and 120,000 characters in total. A late retrieval result cannot overwrite grounded analysis. [Gemini Live tool calling](https://ai.google.dev/gemini-api/docs/live-tools)
+
+The answer resolves speaker, listener, owner, maker, target and blame separately using exchanges in order, including denials and corrections. Recall carries the previous question at the same pause, even when that turn needed no tool. The visual journal keeps frames around short sound cues, and the compiler can use them to explain an earlier recording or screen insert. `scene_attention` points only on the active frame and turn. Playback commands have separate authorization.
 
 ## Catalogue search
 
-`DiscoverCatalogueStore` owns the visible query and retries transient failures while the screen is active. The Worker's `TmdbClient` shares credential health across clients in the same isolate, rotates immediately on rejection and respects [TMDB throttling](https://developer.themoviedb.org/docs/rate-limiting). A transport failure has a short cooldown. A rejected credential has a longer one. The phone never receives the TMDB credentials.
+`TmdbClient` rotates to a healthy credential on rejection within the same request. Clients share cooldowns in memory and through best-effort edge POP health entries in `caches.default` keyed by credential digest. Authentication failures cool down for five minutes. Throttling follows Retry-After or ten seconds. Credentials stay on the Worker. [TMDB rate limits](https://developer.themoviedb.org/docs/rate-limiting)
+
+Parallel searches keep successful titles and people when another request fails. Android retries a stalled connection on a fresh pool. `DiscoverCatalogueStore` keeps results visible and retries transient failures while the search or category is active, including on resume. Submitting the same search forces a refresh.
 
 ## Code and contracts across boundaries
 

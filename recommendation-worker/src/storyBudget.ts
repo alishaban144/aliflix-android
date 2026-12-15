@@ -2,13 +2,30 @@ import type {StoryRequest,StorySources} from './talkStory';
 const words=(text:string)=>text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu)||[];
 const stop=new Set('the this that they them woman man person scene what where when why how does did has have was were with from into just earlier previous before after about there their would could should and but not for are had his her him she our you your who which only also then than out can may its all any some most more been being will other while each both tells says asks film films movie movies series episode season american starring directed based released very real end year years days believe'.split(' '));
 
+/** Lightweight whole-word morphological stem variants for EN/DE/AR clues.
+ * Never performs arbitrary substring matching so short words stay exact. */
+export function stemWordVariants(word:string):string[]{
+ const variants=new Set<string>([word]);
+ if(/^ال[\u0621-\u064a]{3,}$/u.test(word))variants.add(word.slice(2));
+ if(word.length>=5&&word.endsWith('ied'))variants.add(word.slice(0,-3)+'y');
+ if(word.length>=5&&word.endsWith('ies'))variants.add(word.slice(0,-3)+'y');
+ for(const suffix of ['ing','ed','es','s','en','er','te'] as const){
+  if(word.length>=suffix.length+3&&word.endsWith(suffix)){
+   const stem=word.slice(0,-suffix.length);
+   if(stem.length>=3)variants.add(stem);
+   if((suffix==='ing'||suffix==='ed')&&stem.length>=4)variants.add(stem+'e');
+  }
+ }
+ return [...variants];
+}
+
 /** Retrieve whole exchanges, not the first isolated mention of a clue. Ranking
  * uses only the selected-cut prefix; untimed public prose supplies hints only. */
 export function storySupportingDialogue(q:StoryRequest,hints:string[],limit=8000){
- const query=new Set(words(q.question).filter(word=>!stop.has(word)));
- const current=new Set(words(q.dialogue.slice(-12).map(row=>row[2]).join(' ')).filter(word=>!stop.has(word)));
- const expanded=new Set(hints);
- const tokens=q.dialogue.map(row=>new Set(words(row[2])));
+ const query=new Set(words(q.question).filter(word=>!stop.has(word)).flatMap(stemWordVariants));
+ const current=new Set(words(q.dialogue.slice(-12).map(row=>row[2]).join(' ')).filter(word=>!stop.has(word)).flatMap(stemWordVariants));
+ const expanded=new Set(hints.flatMap(stemWordVariants));
+ const tokens=q.dialogue.map(row=>new Set(words(row[2]).flatMap(stemWordVariants)));
  const frequency=new Map<string,number>();
  for(const row of tokens)for(const word of row)frequency.set(word,(frequency.get(word)||0)+1);
  const weights=new Map<string,number>();

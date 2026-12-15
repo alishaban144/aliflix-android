@@ -152,11 +152,12 @@ internal class DiscoverCatalogueStore(
             throw cancelled
         } catch (failure: Exception) {
             val reason = failure as? com.aliflix.app.recommendation.RecommendationAiClientException
-            session.pendingRecovery = category == null && !more && reason?.retryable != false
+            session.pendingRecovery = !more && (reason?.retryable != false ||
+                reason.code in setOf("TMDB_AUTH_FAILED", "TMDB_UNAVAILABLE", "TMDB_RATE_LIMITED", "NETWORK_ERROR", "WORKER_ERROR"))
             session.retryDelayMs = when (reason?.code) {
-                "RATE_LIMITED" -> 60_000
-                "TMDB_RATE_LIMITED" -> 30_000
-                else -> (session.retryDelayMs * 2).coerceIn(1_000L, 60_000L)
+                "RATE_LIMITED" -> 15_000L
+                "TMDB_RATE_LIMITED" -> 5_000L
+                else -> if (session.retryDelayMs <= 0L) 1_500L else (session.retryDelayMs * 2).coerceIn(1_500L, 30_000L)
             }
             if (session.items.isEmpty() && session.people.isEmpty() && !more) {
                 val rails = homeContent()?.rails.orEmpty()
@@ -197,9 +198,9 @@ internal class DiscoverCatalogueStore(
         }
     }
 
-    suspend fun loadVisibleSearch(category: String?, query: String, filter: String) {
+    suspend fun loadVisibleSearch(category: String?, query: String, filter: String, force: Boolean = false) {
         val active = session(category, query, filter)
-        load(category, query, filter)
+        load(category, query, filter, force = force)
         while (active.pendingRecovery) {
             delay(active.retryDelayMs)
             if (active.pendingRecovery && active === session(category, query, filter)) load(category, query, filter)
@@ -219,15 +220,21 @@ internal fun DiscoverCatalogueContent(
     modifier: Modifier = Modifier,
     header: @Composable () -> Unit = {},
     showMoodPills: Boolean = true,
+    submitNonce: Int = 0,
 ) {
     val category = if (query.isBlank()) "trending" else null
     val session = store.session(category, query, filter)
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(store, lifecycle, query, filter) {
+    var consumedSubmit by remember(store) { mutableIntStateOf(0) }
+    LaunchedEffect(store, lifecycle, query, filter, submitNonce) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (query.isNotBlank()) delay(280)
-            store.loadVisibleSearch(category, query, filter)
+            // A submit forces one refresh. Later keystrokes still need their
+            // debounce and a lifecycle restart should reuse a healthy page.
+            val submitted = submitNonce != consumedSubmit
+            consumedSubmit = submitNonce
+            if (query.isNotBlank() && !submitted) delay(280)
+            store.loadVisibleSearch(category, query, filter, force = submitted)
         }
     }
     LazyVerticalGrid(
@@ -392,12 +399,21 @@ internal fun CatalogueGrid(
     val grid = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     var waiting by remember(session) { mutableStateOf(session.updatedAt == 0L) }
-    LaunchedEffect(category, query, filter) {
-        try {
-            if (category == null) delay(280)
-            store.load(category, query, filter)
-        } finally {
-            waiting = false
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(store, lifecycle, category, query, filter) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                if (category == null) delay(280)
+                store.load(category, query, filter)
+            } finally {
+                waiting = false
+            }
+            while (session.pendingRecovery) {
+                delay(session.retryDelayMs)
+                if (session.pendingRecovery && session === store.session(category, query, filter)) {
+                    store.load(category, query, filter)
+                } else break
+            }
         }
     }
     Column(modifier) {

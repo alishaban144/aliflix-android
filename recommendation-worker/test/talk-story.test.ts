@@ -49,6 +49,22 @@ describe('named source-bound player story',()=>{
   expect(result.characters).toHaveLength(1);expect(result.facts).toHaveLength(1);expect(result.explanation).toBe('');
   expect(()=>validateStoryUnderstanding(value,request(),sources)).toThrow();
  });
+ it('anchors an early provider clock to the actual cited insert without admitting future or invented references',()=>{
+  const value=answer();
+  value.characters[0].cueIds=[2];
+  value.characters[0].firstEstablishedSeconds=19.55;
+  value.facts[0].cueIds=[];
+  value.facts[0].revealSeconds=19.58;
+  const repaired=validateStoryUnderstanding(value,request(),sources,true);
+  expect(repaired.characters[0].firstEstablishedSeconds).toBe(1195);
+  expect(repaired.facts[0].revealSeconds).toBe(1198);
+  expect(()=>validateStoryUnderstanding(value,request(),sources)).toThrow();
+  value.facts[0].revealSeconds=1201;
+  expect(validateStoryUnderstanding(value,request(),sources,true).facts).toHaveLength(0);
+  value.facts[0].revealSeconds=19.58;
+  value.facts[0].frameIds=[99];
+  expect(validateStoryUnderstanding(value,request(),sources,true).facts).toHaveLength(0);
+ });
  it('rejects an invented name rather than making a confident character guess',()=>{const value=answer();value.characters[0].name='Invented Name';expect(()=>validateStoryUnderstanding(value,request(),sources)).toThrow();});
  it('rejects a cast-only binding without actual scene and earlier dialogue support',()=>{
   const value=answer();value.characters[0].frameIds=[];expect(()=>validateStoryUnderstanding(value,request(),sources)).toThrow();
@@ -88,7 +104,9 @@ describe('named source-bound player story',()=>{
   expect(result.status).toBe('grounded');expect((result as {provider?:string}).provider).toBe('gemini-4-live');
   expect(capturedSetup.model).toBe('models/gemini-4-live');
   expect(capturedSetup.generationConfig.responseModalities).toEqual(['AUDIO']);
-  expect(capturedSetup.generationConfig.thinkingConfig).toEqual({thinkingLevel:'low'});
+  expect(capturedSetup.generationConfig.thinkingConfig).toEqual({thinkingLevel:'minimal'});
+  expect(capturedSetup.tools[0].functionDeclarations[0]).toMatchObject({name:'compile_scene_memory',behavior:'BLOCKING'});
+  expect(capturedSetup.systemInstruction.parts[0].text).toContain('Do not speak');
   const data=JSON.parse(capturedClient.turns[0].parts[0].text);
   expect(data.independentResearch[0].id).toBe('wiki-rev-1');expect(capturedClient.turns[0].parts[2].inlineData.mimeType).toBe('image/jpeg');
   expect(JSON.stringify(result)).not.toContain('quarantined background');expect(capturedSetup.systemInstruction.parts[0].text).toContain('past event revealed later');
@@ -130,5 +148,7 @@ describe('named source-bound player story',()=>{
   expect(action(16)).toContain('scene_story');expect(action(15)).not.toContain('scene_story');
   expect(setup(16).systemInstruction.parts[0].text).toContain('NAMED STORY UNDERSTANDING');
   expect(STORY_ANALYSIS_INSTRUCTIONS).toContain('what the pursuer wants');
+  expect(STORY_ANALYSIS_INSTRUCTIONS).toContain('Resolve each requested role independently');
+  expect(STORY_ANALYSIS_INSTRUCTIONS).toContain('not yet been established by this pause');
  });
 });

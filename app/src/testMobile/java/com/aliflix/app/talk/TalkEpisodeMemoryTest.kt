@@ -8,6 +8,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TalkEpisodeMemoryTest {
+    @Test fun reciprocalAddressAndSpokenNameDistinguishThePersonsMakingAndHearingAClaim() {
+        val cues = listOf(cue(1.0,2.0,"What about it, Ms Linet?"),
+            cue(10.0,12.0,"I remember my old watch."),cue(13.0,14.0,"You tried, Dr West."),
+            cue(15.0,16.0,"I know that scratch."))
+        fun reply(query: String): JSONObject {
+            val packet = buildTalkRecallPacket(query,parseTalkRecallRequest(query, 19.0),19.0,
+                cues,"timed_captions","cut",emptyList(), emptyList())
+            return focusedTalkSceneReply(JSONObject().put("episodeRecall",compactTalkStoryForLive(packet)))
+        }
+        val speaker = reply("How does Lint recognize it?").getJSONObject("speakerPerspective")
+        assertEquals("Linet",speaker.getString("speaker"))
+        assertEquals("Dr West",speaker.getString("listener"))
+        assertFalse(reply("Why does West ask?").has("speakerPerspective"))
+    }
+    @Test fun directAddressDistinguishesTheListenerFromFirstPersonDiscovery() {
+        val question = "Who built that boat and who recognized the damage?"
+        val cues = listOf(cue(10.0,12.0,"I know my boat."),
+            cue(13.0,14.0,"You almost fooled me, Mr West."), cue(15.0,16.0,"I see the fresh paint."),
+            cue(42.0,44.0,"Nora built it."))
+        val roles = buildTalkRecallPacket(question,parseTalkRecallRequest(question, 35.0),35.0,
+            cues,"timed_captions","cut",emptyList(), emptyList()).getJSONObject("roleEvidence")
+        val address = roles.getJSONArray("directAddresses").getJSONObject(0)
+        assertEquals("Mr West",address.getString("addressedTo"))
+        assertTrue(address.getJSONArray("nearbyFirstPerson").toString().contains("my boat"))
+        assertFalse(roles.getBoolean("makerExchangeFound"))
+        assertFalse(roles.toString().contains("Nora"))
+    }
     @Test fun rolesPreserveDenialsAndCannotAssignResponsibilityFromALaterArgument() {
         val cues = listOf(cue(10.0,12.0,"LIA: This is my boat."),
             cue(13.0,14.0,"Not your boat. It's mine."), cue(15.0,16.0,"I only borrowed it."),
@@ -250,5 +277,27 @@ class TalkEpisodeMemoryTest {
         assertTrue(packet.getJSONArray("scenes").toString().contains("Earlier dialogue at 1500"))
         assertFalse(packet.getJSONArray("scenes").toString().contains("Earlier dialogue at 2000"))
         assertEquals("same-source-edition",packet.getString("captionEdition"))
+    }
+
+    @Test fun morphologicalMatchingFindsInflectedCluesAndCrossLingualCurrentExchangeLinkBack() {
+        val longCues = (0..1000 step 3).map { t ->
+            cue(t.toDouble(), t + 1.0, when (t) {
+                30 -> "She poured fluorescent tracing dyes down the drainage hatch."
+                45 -> "A spoiler warning appeared in the log."
+                945 -> "Look at the drainage hatch right now!"
+                else -> "Weather station log $t."
+            })
+        }
+        val inflected = buildTalkRecallPacket("What did she pour?", parseTalkRecallRequest("What did she pour?", 950.0),
+            950.0, longCues, "timed_captions", "cut", emptyList(), emptyList(), characterBudget = 120)
+        assertTrue(inflected.getJSONArray("matchingExchanges").toString().contains("tracing dyes"))
+
+        val oilQuery = buildTalkRecallPacket("Where is the oil?", parseTalkRecallRequest("Where is the oil?", 950.0),
+            950.0, longCues, "timed_captions", "cut", emptyList(), emptyList(), characterBudget = 120)
+        assertFalse(oilQuery.optJSONArray("matchingExchanges")?.toString().orEmpty().contains("spoiler"))
+
+        val arabicQuery = buildTalkRecallPacket("ما المادة التي سكبتها؟", parseTalkRecallRequest("ما المادة التي سكبتها؟", 950.0),
+            950.0, longCues, "timed_captions", "cut", emptyList(), emptyList(), characterBudget = 120)
+        assertTrue(arabicQuery.getJSONArray("matchingExchanges").toString().contains("tracing dyes"))
     }
 }

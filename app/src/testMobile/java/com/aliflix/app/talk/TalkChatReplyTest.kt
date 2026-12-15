@@ -5,6 +5,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TalkChatReplyTest {
+ @Test fun orphanedTableContinuationIsDiscardedWithoutLosingOrdinaryParagraphs() {
+  val reply = TalkChatReply()
+  val answer = "He used tracing dye to locate the leak."
+  reply.narrate(answer + " <br>\n<br>4. Conclusion: <font color=\"red\">arrow</font></td></tr></table>",true,emptyList(),emptyList())
+  assertEquals(answer, reply.line().text)
+  assertEquals("First.\nSecond.", talkVisibleAnswer("First.<br/>Second."))
+  assertEquals("A < B and B > C", talkVisibleAnswer("A < B and B > C"))
+ }
+ @Test fun pointingPayloadNeverBecomesVisibleOrReplacesTheSpokenAnswer() {
+  val reply = TalkChatReply()
+  val answer = "He learned of his diagnosis."
+  val plan = """{"frameId": "paused", "targets": [{"mention":"Walter", "box":[20,30,40,50]}]}"""
+  for (sideband in listOf("\n\n```json\n$plan\n```", "\n$plan", "\n```\n{\"targets\":[]}```")) {
+   for (end in 1..sideband.length) {
+    reply.narrate(answer + sideband.take(end), false, emptyList(), emptyList())
+    assertEquals("fragment $end", answer, reply.line().text)
+   }
+  }
+  assertEquals("First. Second.", talkVisibleAnswer("First.```json\n$plan\n``` Second."))
+  assertEquals("The note says {wait}.", talkVisibleAnswer("The note says {wait}."))
+  assertEquals("```json\n{\"movie\":1}\n```", talkVisibleAnswer("```json\n{\"movie\":1}\n```"))
+ }
  @Test fun providerUiSidebandsNeverAppearEvenWhileTheirTagIsStreaming() {
   val answer="That is an assumption, not proof."
   for(suffix in listOf("<","<L","<LMDX","<LMDX>","<LMDX>### Internal<List><ListTile>State</ListTile></List></LMDX>"))
