@@ -269,6 +269,32 @@ private fun matchingExchanges(cues: List<SubtitleCue>, terms: List<String>, infe
     return hits
 }
 
+private val roleQuestion = Regex("""(?iu)\b(who|whose|whom|which (?:one|person)|his|hers|theirs|blam\w*|responsible|wer|wem|wessen|من|لمن)\b""")
+private val responsibilityQuestion = Regex("""(?iu)\b(blam\w*|fault|responsible|accus\w*|culprit|schuld\w*|verantwortlich|المسؤول|اللوم)\b""")
+private val accountability = Regex("""(?iu)\b(blam\w*|fault|responsible|accus\w*|culprit|mess(?:ed)? up|screw(?:ed)? up|ruin(?:ed)?|mistake|schuld\w*|verantwortlich|المسؤول|اللوم)\b""")
+private val correction = Regex("""(?iu)\b(?:mine|yours|theirs|instead|actually|(?:not|isn't|wasn't|isn’t|wasn’t) (?:my|your|his|her|our|their|the)|you(?:'re| are|’re) the|gehört|sondern|ليس)\b""")
+private val speakerLabel = Regex("""^\s*(?:[-–]\s*)?(?:\[[\p{Lu} ]{2,40}\]|[\p{Lu}][\p{L} .'-]{1,28}:)""")
+
+/** Reconstruct short exchanges in order, even when the middle line alone
+ * matches. A nearby name or reaction shot isn't an attribution. */
+private fun roleEvidence(query: String, cues: List<SubtitleCue>, hits: List<SubtitleCue>, anchor: Double): JSONObject? {
+    if (!roleQuestion.containsMatchIn(query) || cues.isEmpty()) return null
+    val relevant = cues.indices.filter { i ->
+        val cue = cues[i]
+        cue.endSeconds >= anchor - 90 || hits.any { kotlin.math.abs(it.startSeconds - cue.startSeconds) <= 35 }
+    }
+    val blame = responsibilityQuestion.containsMatchIn(query)
+    val challenges = relevant.filter { accountability.containsMatchIn(cues[it].text) }
+    val references = relevant.filter { correction.containsMatchIn(cues[it].text) || speakerLabel.containsMatchIn(cues[it].text) }
+    val pivots = (challenges.takeLast(3) + references.takeLast(5)).distinct()
+    val rows = pivots.flatMap { listOf(it-1, it, it+1) }.distinct().sorted().filter { i ->
+        i in cues.indices && pivots.any { kotlin.math.abs(cues[it].startSeconds - cues[i].startSeconds) <= 12 }
+    }.takeLast(16)
+    return JSONObject().put("chronology", JSONArray(rows.map { JSONArray().put(cues[it].startSeconds).put(cues[it].text.take(240)) }))
+        .put("responsibilityExchangeFound", if (blame) challenges.isNotEmpty() else null)
+        .put("rule", "Read the exchanges in time order. A later correction supersedes the earlier claim. Distinguish the experiencer, owner, maker and target. An address or reaction does not identify the speaker. Only name someone for a role supported by a specific exchange or action. If still unclear, say which role is unresolved.")
+}
+
 internal fun buildTalkRecallPacket(
     query: String,
     request: TalkRecallRequest,
@@ -345,6 +371,8 @@ internal fun buildTalkRecallPacket(
     } else null
     val packet = JSONObject()
         .put("matchingExchanges", exchanges)
+        .put("roleEvidence", if (request.mode in setOf(TalkRecallMode.CONTEXT, TalkRecallMode.SEARCH))
+            roleEvidence(query, availableCues, hits, anchorSeconds) else null)
         .put("status", "recalled")
         .put("mode", request.mode.name.lowercase(Locale.ROOT))
         .put("query", query.take(1600))

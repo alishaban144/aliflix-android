@@ -8,6 +8,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TalkEpisodeMemoryTest {
+    @Test fun rolesPreserveDenialsAndCannotAssignResponsibilityFromALaterArgument() {
+        val cues = listOf(cue(10.0,12.0,"LIA: This is my boat."),
+            cue(13.0,14.0,"Not your boat. It's mine."), cue(15.0,16.0,"I only borrowed it."),
+            cue(42.0,44.0,"It was my fault."))
+        val query = "Whose boat was it and who was blamed?"
+        fun roles(at: Double) = buildTalkRecallPacket(query,parseTalkRecallRequest(query, at),at,
+            cues,"timed_captions","cut",emptyList(), emptyList()).getJSONObject("roleEvidence")
+        val before = roles(35.0)
+        assertFalse(before.getBoolean("responsibilityExchangeFound"))
+        assertEquals(3,before.getJSONArray("chronology").length())
+        assertTrue(before.toString().contains("Not your boat."))
+        assertFalse(before.toString().contains("my fault"))
+        assertTrue(roles(50.0).getBoolean("responsibilityExchangeFound"))
+    }
+
     @Test fun beforeSpeechRecognitionDistinctiveWordsFindEarlierSetupBeyondRecentPage() {
         val cues = (0..1000 step 3).map { time -> cue(time.toDouble(), time + 1.0, when(time) {
             12 -> "There's a second key in the locket."

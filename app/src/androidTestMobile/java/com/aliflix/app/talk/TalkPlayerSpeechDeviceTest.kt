@@ -61,6 +61,7 @@ class TalkPlayerSpeechDeviceTest {
                 .put("question", voice.debugSceneRead?.optString("question"))
                 .put("readMs", voice.debugSceneRead?.optLong("elapsedMs"))
                 .put("matches",voice.debugSceneRead?.optJSONObject("episodeRecall")?.optJSONArray("matchingExchanges")?.length())
+                .put("accountability",voice.debugSceneRead?.optJSONObject("episodeRecall")?.optJSONObject("roleEvidence")?.opt("responsibilityExchangeFound"))
                 .put("anchor",voice.debugSceneRead?.optJSONObject("episodeRecall")?.optDouble("anchorSeconds"))
                 .put("storyState",voice.debugSceneContext?.optString("storyState"))
                 .put("cues", voice.debugSceneContext?.optJSONObject("episodeRecall")?.optJSONObject("storyThroughAnchor")?.optInt("includedCues"))
@@ -173,6 +174,10 @@ class TalkPlayerSpeechDeviceTest {
                     assertTrue(spoken, spoken.contains("Walter",true) && spoken.contains("earlier",true))
                 }
                 val follow = ask(voice,if(tv)"pilot2" else "followup")
+                if (args.getString("roles") == "true") {
+                    assertFalse(follow, Regex("(?i)(?:Arthur|Cobb) (?:is|was|gets) (?:the architect|blamed|responsible)").containsMatchIn(follow))
+                    assertTrue(follow, Regex("(?i)Nash|architect|not (?:yet )?(?:clear|established|revealed)|hasn't|has not|unclear").containsMatchIn(follow))
+                }
                 if (!tv) assertFalse(first, Regex("(?i)Cobb (?:points out|realizes|notices|recognizes|discovers)").containsMatchIn(first))
                 assertTrue(first, if(tv) Regex("(?i)cancer|diagnos").containsMatchIn(first)
                     else Regex("(?i)wool|polyester|synthetic|fabric").containsMatchIn(first) && first.contains("dream",true))

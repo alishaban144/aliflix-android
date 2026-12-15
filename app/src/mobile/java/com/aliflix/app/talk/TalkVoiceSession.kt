@@ -1539,10 +1539,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             if (BuildConfig.DEBUG) debugSceneFrames += extra.size
                         }
                         sceneQuestion = owner to question
+                        val roles = recall?.optJSONObject("roleEvidence")
+                        val ownership = when {
+                            roles == null -> ""
+                            roles.has("responsibilityExchangeFound") && !roles.getBoolean("responsibilityExchangeFound") ->
+                                " No accusation or admission was located in the relevant dialogue. Unless the footage or a verified earlier exchange establishes blame, say that has not been established yet. Do not assign fault to the person confronted, the leader or a bystander."
+                            else -> " Apply roleEvidence in chronological order. Distinguish a claim from a subsequent correction. Never transfer responsibility or ownership to another participant. Support each name with its actual role or leave that particular identity open."
+                        }
                         compactTalkSceneMetadata(metadata).put("question", question)
                             .put("previousQuestionAtPause", previous).put("focus", talkSceneQuestionFocus(question))
                             .put("videoSeconds", JSONArray(sentFrameSeconds.sorted()))
-                            .put("instruction", "Answer every part of the spoken request. Transcription may be partial or misspell names. Check matchingExchanges and footage for who noticed the clue, who acted and whose knowledge or possessions are involved. A name in dialogue may be the listener. Keep their roles distinct. Earlier setup and consequences through this pause outrank film lore. If a revelation has not happened yet, say so without revealing it. Give the specific answer first, then its story link. Qualify inference. No shot description, source commentary or repeat lookup.")
+                            .put("instruction", "Answer every part of the spoken request. Transcription may be partial or misspell names. Check matchingExchanges and footage for who noticed the clue, who acted and whose knowledge or possessions are involved. A name in dialogue may be the listener. Earlier setup and consequences through this pause outrank film lore. If a revelation has not happened yet, say so without revealing it. Give the specific answer first, then its story link. Qualify inference. No shot description, source commentary or repeat lookup." + ownership)
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { null }

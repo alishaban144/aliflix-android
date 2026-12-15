@@ -66,6 +66,8 @@ it('waits for question-specific evidence only on supported player voice connecti
  expect(read(setup(23,true,player))).toBeUndefined();
  expect(read(setup(23,false))).toBeUndefined();
  expect(voice.systemInstruction.parts[0].text).toContain('BEFORE speaking');
+ expect(voice.systemInstruction.parts[0].text).toContain('responsibilityExchangeFound');
+ expect(setup(23,true,player).systemInstruction.parts[0].text).toContain('roleEvidence');
  expect(voice.systemInstruction.parts[0].text).toContain('Questions may use read-only');
  expect(voice.systemInstruction.parts[0].text).not.toContain('never questions or hypotheticals');
 });
