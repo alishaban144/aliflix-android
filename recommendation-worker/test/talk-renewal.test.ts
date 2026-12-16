@@ -73,7 +73,7 @@ it('recovers cooled keys after 60s and automatically fails over when a pinned re
   const id=crypto.randomUUID(),expires=Date.now()+600000;
   // Simulate primary & secondary previously cooled, now expired, while tertiary is active.
   state.storage.sql.exec('INSERT INTO memory VALUES(?,?,?)','live:'+id,JSON.stringify({
-   keySlot:'tertiary',keyCooldowns:{primary:Date.now()-1000,secondary:Date.now()-1000},
+   keySlot:'tertiary',keyFailures:['primary','secondary'],keyCooldowns:{primary:Date.now()-1000,secondary:Date.now()-1000},
    context:TalkContextSchema.parse({voice:'Aoede',responseLanguage:'en'}),expires,calls:4,searches:0,grants:[],
   }),expires);
   vi.spyOn(Math,'random').mockReturnValue(0);

@@ -216,6 +216,19 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     }
     internal fun closeTalk() = closeTalk(keepTransport = true)
 
+    private fun openDuplexTalk() {
+        val snapshot = talkSceneSnapshot()
+        val viewing = snapshot.optString("title").trim().take(180).takeIf { it.isNotBlank() }?.let { title ->
+            JSONObject().put("title", title).put("position", snapshot.optDouble("positionSeconds", 0.0).toInt().coerceIn(0, 604800))
+                .apply {
+                    snapshot.optInt("season", -1).takeIf { it in 0..1000 }?.let { put("season", it) }
+                    snapshot.optInt("episode", 0).takeIf { it in 1..10000 }?.let { put("episode", it) }
+                }
+        }
+        closeTalk(keepTransport = false)
+        startActivity(com.aliflix.app.talk.TalkVoiceActivity.duplexIntent(this, viewing))
+    }
+
     private fun closeTalk(keepTransport: Boolean) {
         talkVisible = false
         talkConnectJob?.cancel(); talkConnectJob = null
@@ -894,7 +907,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     com.aliflix.app.talk.TalkPlayerBubble(talkVoice,onStart=::openTalk,onClose=::closeTalk,tracker=talkTouches,
                         orbTransition=com.aliflix.app.talk.playerOrbTransition(flight,talkMotion),
                         videoBounds=talkVideoBounds, captionBounds=talkCaptionBounds,
-                        opened=talkVisible, settledClosed=!talkVisible && settled)
+                        opened=talkVisible, settledClosed=!talkVisible && settled, onDuplex=::openDuplexTalk)
                 }
             } }
         }, FrameLayout.LayoutParams(-1, -1))

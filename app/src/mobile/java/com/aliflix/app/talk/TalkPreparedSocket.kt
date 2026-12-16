@@ -13,6 +13,12 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
 
+internal fun supportsTalkLiveModel(credential: JSONObject): Boolean {
+    val model = credential.optString("model")
+    return model in setOf("gemini-live-1", "gemini-4-live") &&
+        credential.optJSONObject("setup")?.optString("model") == "models/$model"
+}
+
 internal class TalkPreparedSocket(
     http: OkHttpClient,
     request: Request,

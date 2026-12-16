@@ -22,7 +22,7 @@ export const hasGeminiCredentials = (env: GeminiCredentials) => keys(env).length
 export const configuredGeminiSlots = (env:GeminiCredentials)=>keys(env).map(key=>key.slot);
 const canRotateProject = (status: number) => [401, 403, 408, 429].includes(status) || status >= 500;
 
-function rotateCandidates<T>(candidates: T[]): T[] {
+export function rotateGeminiCandidates<T>(candidates: T[]): T[] {
  const start=candidates.length>1 ? Math.floor(Math.random()*candidates.length) : 0;
  return [...candidates.slice(start),...candidates.slice(0,start)];
 }
@@ -35,7 +35,8 @@ export function redactGeminiKeys(env: GeminiCredentials, text: string) {
 // contain a hash, never a credential. No secret or mutable quota state lives in
 // module globals, and a quota error for embeddings does not disable voice.
 async function healthRequest(key: Key, url: string) {
- const family = new URL(url).pathname.match(/\/models\/([^/:]+)/)?.[1] || (url.includes('/auth_tokens') ? 'live-token' : 'live-stream');
+ const path = new URL(url).pathname;
+ const family = path.match(/\/models\/([^/:]+)/)?.[1] || (path.startsWith('/v1beta/interactions') ? 'live-duplex' : path.includes('/auth_tokens') ? 'live-token' : 'live-stream');
  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key.value));
  const id = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
  return new Request(`https://aliflix-provider-health.invalid/gemini/${family}/${id}`);
@@ -66,7 +67,7 @@ export async function geminiProjectRequest(env: GeminiCredentials, url: string, 
  const pool = keys(env), trackHealth = pool.length > 1||free;
  let candidates = pool.filter(key=>!excluded.includes(key.slot));
  if (pinned) candidates = candidates.filter(key => key.slot === pinned);
- else candidates = rotateCandidates(candidates);
+ else candidates = rotateGeminiCandidates(candidates);
  if (!candidates.length) throw Error('GEMINI_NOT_CONFIGURED');
  const unavailable: Cooling[] = [];
  for (let index = 0; index < candidates.length; index++) {
@@ -135,7 +136,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
  hedgeDelayMs = 650,
 ): Promise<GeminiGenerationResult<T>> {
  const eligible = configuredGeminiSlots(env).filter(slot => !excluded.includes(slot));
- const slots = rotateCandidates(eligible);
+ const slots = rotateGeminiCandidates(eligible);
  const requestInit = {...init, geminiInputTokens: init.geminiInputTokens ?? estimateGeminiInput(init.body)};
  if (slots.length <= 1) {
   const {response, keySlot} = await geminiProjectRequest(env, url, requestInit, slots[0], excluded);

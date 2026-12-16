@@ -1141,7 +1141,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         // Deliberately omit every TMDB text field. Only the viewer's own progress
         // and opaque identifiers are used to look up permitted, independent data.
         val progress = (context.applicationContext as AliflixApplication).playbackProgressStore.entries.value.values.maxByOrNull { it.updatedAtMillis }
-        val conversationContext = JSONObject().put("companionVersion",version).put("textMode",state.value.textMode).put("clientDate",java.time.LocalDate.now().toString()).put("locale",Locale.getDefault().toLanguageTag()).put("agentPreferences",agent.preferences()).put("voice",state.value.voice).put("stickyLanguage",true).put("season", progress?.seasonNumber ?: 1).put("episode", progress?.episodeNumber ?: 1)
+        val conversationContext = JSONObject().put("companionVersion",version).put("voiceModelConfig",true).put("textMode",state.value.textMode).put("clientDate",java.time.LocalDate.now().toString()).put("locale",Locale.getDefault().toLanguageTag()).put("agentPreferences",agent.preferences()).put("voice",state.value.voice).put("stickyLanguage",true).put("season", progress?.seasonNumber ?: 1).put("episode", progress?.episodeNumber ?: 1)
             .put("position", progress?.positionSeconds ?: 0).put("completed", progress?.let { talkPlaybackCompleted(it.positionSeconds,it.durationSeconds,it.completed) } == true)
         progress?.let { p -> conversationContext.put("id", p.media.id).put("type", p.media.type.routeName)
             p.media.imdbId?.takeIf { it.matches(Regex("tt\\d{1,12}")) }?.let { conversationContext.put("imdbId", it) } }
@@ -1255,7 +1255,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (prepared.key != expectedKey ||
             prepared.credential.optString("inputActivity") != "manual" ||
             prepared.credential.optString("voice") != state.value.voice ||
-            prepared.credential.optString("model") != "gemini-4-live") return false
+            !supportsTalkLiveModel(prepared.credential)) return false
         val claimed = prepared.claim(
             receive = { message ->
                 if (ticket == epoch && permitted) scope.launch {
@@ -1283,11 +1283,18 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             try { return post("session", JSONObject().put("context", value)) }
             catch(error: TalkHttpException) {
                 if(error.status!=400 || error.code!="INVALID_REQUEST" || version<=17)throw error
-                value.put("companionVersion",--version)
+                if(value.remove("voiceModelConfig")==null)value.put("companionVersion",--version)
             }
         }
     }
     private val accountSnapshots by lazy{com.aliflix.app.account.AccountLocalSnapshotStore(context)}
+
+    internal suspend fun duplexAnswer(offer: String, viewing: JSONObject?): String {
+        val answer = post("duplex", JSONObject().put("offer", offer).put("voice", state.value.voice)
+            .apply { viewing?.let { put("viewing", it) } }, timeout = 17_000)
+        check(answer.getString("model") == "gemini-live-duplex-1")
+        return answer.getString("answer")
+    }
     private fun accountTicket()=com.aliflix.app.recommendation.AskAccountTicket(FirebaseAuth.getInstance().currentUser?.uid?:"guest",accountSnapshots.activeScope,accountSnapshots.scopeRevision).also{
         it.requireCurrent(it);if(it.owner!=sessionOwner)throw CancellationException("Account changed")
     }
@@ -1388,7 +1395,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 ephemeral=minted;backendSession=minted.getString("session");resumeHandle=null
             }
             val live=checkNotNull(ephemeral)
-            require(live.getString("model")=="gemini-4-live" && live.getString("voice")==state.value.voice)
+            require(supportsTalkLiveModel(live) && live.getString("voice")==state.value.voice)
             localActivityMode=live.optString("inputActivity")=="manual"
             check(localActivityMode){"This client requires explicit microphone activity ownership"}
             if(ticket!=epoch || !permitted) return

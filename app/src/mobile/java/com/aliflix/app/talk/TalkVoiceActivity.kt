@@ -1,6 +1,8 @@
 package com.aliflix.app.talk
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Bundle
@@ -12,8 +14,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.aliflix.app.ui.theme.AliflixMobileTheme
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class TalkVoiceActivity : ComponentActivity() {
+    companion object {
+        internal fun duplexIntent(context: Context, viewing: JSONObject? = null) = Intent(context, TalkVoiceActivity::class.java)
+            .putExtra("duplexVoice", true).putExtra("duplexViewing", viewing?.toString())
+    }
+
     internal val voice by lazy { TalkVoiceSession(this, lifecycleScope, restoreHistory=!(com.aliflix.app.BuildConfig.DEBUG&&intent.getBooleanExtra("validationFreshHistory",false))) }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) voice.setTextMode(true)
@@ -21,6 +29,16 @@ class TalkVoiceActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.getBooleanExtra("duplexVoice", false)) {
+            volumeControlStream = AudioManager.STREAM_VOICE_CALL
+            val viewing = intent.getStringExtra("duplexViewing")?.let { JSONObject(it) }
+            setContent {
+                AliflixMobileTheme {
+                    TalkDuplexScreen(viewing, answer = { voice.duplexAnswer(it, viewing) }, onClose = ::finish)
+                }
+            }
+            return
+        }
         volumeControlStream = AudioManager.STREAM_MUSIC
         lifecycleScope.launch {
             voice.state.collect { state ->
@@ -33,7 +51,12 @@ class TalkVoiceActivity : ComponentActivity() {
             intent.getStringExtra("initialTitle")?.let { raw -> runCatching{org.json.JSONObject(raw)}.getOrNull()?.let { voice.seedTitle(it) } }
             voice.sendText(prompt)
         }
-        setContent { AliflixMobileTheme { TalkVoiceScreen(voice, onStart = ::startListening, onClose = ::finish) } }
+        setContent {
+            AliflixMobileTheme {
+                TalkVoiceScreen(voice, onStart = ::startListening, onClose = ::finish,
+                    onDuplex = { voice.pauseSession(); startActivity(duplexIntent(this)) })
+            }
+        }
     }
     private fun startListening() {
         if(com.aliflix.app.BuildConfig.DEBUG&&intent.getBooleanExtra("validationLocalAudio",false))return

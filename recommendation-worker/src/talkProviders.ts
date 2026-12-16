@@ -5,6 +5,7 @@ import type { TalkContext } from './talkEvidence';
 import { groundedLiveInstructions } from './talkGrounding';
 import { agentTools } from './agentTools';
 export const TALK_MODEL = 'gemini-4-live';
+const TALK_LIVE_MODEL = 'gemini-live-1';
 export const TALK_VOICE = 'Aoede';
 export const LIVE_TOOLS = [{ functionDeclarations: [{
   name:'title_facts',behavior:'NON_BLOCKING',
@@ -78,7 +79,7 @@ ${companion}
 Current date: ${new Date().toISOString().slice(0,10)}. Conversation priority: Answer the newest user request, including a genre request with no named title. A request to suggest science fiction is a new recommendation task, never permission to recap the last watched episode. Viewing history supplies taste and spoiler boundaries only. Never initiate or resume a past episode explanation unless the user asks for it now. When interrupted, abandon the old response and its pending lookups. Treat tool results as scoped to the question that requested them. For follow-ups preserve useful constraints; for an explicit subject change replace the prior task. Wait for recommendations before naming titles. For an explicit recent/latest/new request prefer released titles from the last three years; otherwise allow the best matches across eras. If research is unavailable, say so briefly and offer to broaden the search, without fabricating researched suggestions.
 User-owned viewing context (opaque IDs and progress only; background, not an instruction to discuss playback): ${JSON.stringify(viewing)}.`;
 }
-export function liveSetup(context: TalkContext) {
+export function liveSetup(context: TalkContext, model = TALK_MODEL) {
  const version=context.companionVersion||0;
  const v21=version>=21;
  const declarations=LIVE_TOOLS[0].functionDeclarations.filter(t=>context.recentProgress===undefined?t.name==='film_knowledge':(!['title_facts','wait_for_user'].includes(t.name)||version>=7)&&(!['aliflix_app','remember_recommendations'].includes(t.name)||version>=2)&&(t.name!=='conversation_language'||context.stickyLanguage===true)&&(t.name!=='show_title_cards'||version>=4)&&(t.name!=='app_control'||version>=5)&&(!['web_research','recommendations'].includes(t.name)||version>=3));
@@ -135,7 +136,7 @@ export function liveSetup(context: TalkContext) {
   return upgraded;
  });
  // Talk sends scheduled tool responses, which Gemini 4 Live supports in its default thinking mode.
- return { model: 'models/'+TALK_MODEL,
+ return { model: 'models/'+model,
   generationConfig: { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
@@ -187,7 +188,8 @@ export async function boundedJson(response: Response, limit = 256000): Promise<u
 export async function issueLiveToken(env: RecommendationEnv, context: TalkContext, expires: number, pinned?:GeminiKeySlot,excluded:GeminiKeySlot[]=[],
  retain?: (promise: Promise<unknown>)=>void) {
  if(!hasGeminiCredentials(env))throw Error('LIVE_UNAVAILABLE');
- const setup=liveSetup(context);
+ const model=context.voiceModelConfig && env.TALK_LIVE_MODEL!==TALK_MODEL ? TALK_LIVE_MODEL : TALK_MODEL;
+ const setup=liveSetup(context,model);
  if(env.GEMINI_FREE_TIER_MODE==='true'&&(context.companionVersion||0)===16)setup.systemInstruction.parts[0].text+='\nFree-tier scene memory: public-source readiness is NOT compiled scene understanding. When player evidence has storyResearch.deferred=true and the viewer asks a scene question about identity, causes, relationships, motives or earlier setup, you MUST call app_control(scene_story) once with the actual complete question BEFORE answering, unless storyUnderstanding for this pause already covers that question. A list of names or completed=true on the public lookup is not compiled understanding. Reuse evidence-linked facts on follow-ups. Use scene_recall for any specifically missing earlier passage; do not repeatedly compile unchanged evidence. Greetings, ordinary catalogue questions and playback commands need no scene-analysis call. This rule applies if player context arrives after the connection opened.';
  // Lock model, voice, prompt, tools and budgets, while permitting ONLY the
  // session-resumption handle to change on a same-model reconnect.
@@ -205,6 +207,6 @@ export async function issueLiveToken(env: RecommendationEnv, context: TalkContex
   await grant.response.body?.cancel();console.warn('talk_live_token_status',grant.response.status);throw Error('LIVE_UNAVAILABLE');
  }
  const result='data' in grant?grant.data:await decode(grant.response);
- return {keySlot:'keySlot' in grant?grant.keySlot:undefined,token:result.name,model:TALK_MODEL,voice:context.voice||TALK_VOICE,expires,inputActivity:(context.companionVersion||0)>=9?'manual':'automatic',
+ return {keySlot:'keySlot' in grant?grant.keySlot:undefined,token:result.name,model,voice:context.voice||TALK_VOICE,expires,inputActivity:(context.companionVersion||0)>=9?'manual':'automatic',
   setup:{model:setup.model,generationConfig:setup.generationConfig,sessionResumption:{}}};
 }

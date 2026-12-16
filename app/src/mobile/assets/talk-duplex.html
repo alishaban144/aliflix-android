@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<audio autoplay></audio>
+<script>
+    'use strict';
+    let mic;
+    let peer;
+    let events;
+    let stopped = false;
+    const transcriptSources = new Map();
+    const audio = document.querySelector('audio');
+
+    function stop(complete = true) {
+        if (stopped) return;
+        stopped = true;
+        mic?.getTracks().forEach(track => track.stop());
+        audio.srcObject = null;
+        transcriptSources.clear();
+        if (complete && events?.readyState === 'open') {
+            try {
+                events.send(JSON.stringify({event_type: 'interaction.complete'}));
+                setTimeout(() => peer?.close(), 150);
+                return;
+            } catch { /* The other peer already disconnected. */ }
+        }
+        peer?.close();
+    }
+
+    function fail(reason) {
+        if (stopped) return;
+        stop(false);
+        AliflixDuplex.status(reason);
+    }
+
+    async function start() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}, video: false
+            });
+            if (stopped) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
+            mic = stream;
+            peer = new RTCPeerConnection();
+            for (const track of mic.getAudioTracks()) peer.addTrack(track, mic);
+            peer.ontrack = event => {
+                if (!stopped && event.track.kind === 'audio') {
+                    audio.srcObject = new MediaStream([event.track]);
+                    audio.play().catch(() => fail('audio'));
+                }
+            };
+            peer.onconnectionstatechange = () => {
+                if (peer.connectionState === 'failed') fail('network');
+                if (peer.connectionState === 'disconnected') {
+                    setTimeout(() => {
+                        if (peer.connectionState === 'disconnected') fail('network');
+                    }, 3500);
+                }
+            };
+            events = peer.createDataChannel('events');
+            events.onopen = () => { if (!stopped) AliflixDuplex.status('connected'); };
+            events.onclose = () => fail('network');
+            events.onmessage = ({data}) => {
+                if (stopped || typeof data !== 'string' || data.length > 24000) return;
+                let event;
+                try { event = JSON.parse(data); } catch { return; }
+                const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
+                switch (event.event_type) {
+                    case 'output.transcript.start':
+                        if (id && ['user', 'model'].includes(event.source)) {
+                            if (transcriptSources.size >= 24) transcriptSources.delete(transcriptSources.keys().next().value);
+                            transcriptSources.set(id, event.source);
+                        }
+                        break;
+                    case 'output.transcript.delta':
+                        const source = event.source ?? transcriptSources.get(id);
+                        if (id && source && event.transcription_type !== 'interim' && typeof event.text === 'string') {
+                            AliflixDuplex.caption(source === 'user', id, event.text);
+                        }
+                        break;
+                    case 'output.transcript.stop': transcriptSources.delete(id); break;
+                    case 'interaction.requires_reconnection': fail('network'); break;
+                    case 'interaction.completed': fail('ended'); break;
+                    case 'interaction.cancelled': case 'error': fail('service'); break;
+                }
+            };
+            await peer.setLocalDescription(await peer.createOffer());
+            if (!stopped) AliflixDuplex.offer(peer.localDescription.sdp);
+        } catch (error) {
+            fail(error.name === 'NotAllowedError' ? 'permission' : 'audio');
+        }
+    }
+
+    async function accept(sdp) {
+        if (stopped) return;
+        try { await peer.setRemoteDescription({type: 'answer', sdp}); }
+        catch { fail('service'); }
+    }
+
+    function mute(muted) {
+        mic?.getAudioTracks().forEach(track => { track.enabled = !muted; });
+    }
+
+    addEventListener('pagehide', () => stop());
+    start();
+</script>

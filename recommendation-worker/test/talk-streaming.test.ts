@@ -25,6 +25,19 @@ describe('Live bounded provisioning',()=>{
   expect(liveInstructions(TalkContextSchema.parse({companionVersion:5,recentProgress:[]}))).not.toContain('Do not claim you can control playback');
   expect(liveInstructions(context)).toContain('Do not claim you can control playback');
  });
+ it('locks Gemini Live 1 for capable clients and keeps installed versions and the rollback setting compatible',async()=>{
+  const spy=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json({name:'auth_tokens/model-config'}));
+  const config={...env,CURSOR_SIGNING_SECRET:'test',GEMINI_API_KEY:'test'};
+  const deadline=Date.now()+60_000;
+  const capable=TalkContextSchema.parse({companionVersion:23,voiceModelConfig:true,activePlayer:{id:1,type:'movie'}});
+  const old=TalkContextSchema.parse({companionVersion:23});
+  const upgraded=await issueLiveToken(config,capable,deadline);
+  expect(upgraded).toMatchObject({model:'gemini-live-1',setup:{model:'models/gemini-live-1'}});
+  const setup=JSON.parse(String(spy.mock.calls[0][1]?.body)).bidiGenerateContentSetup;
+  expect(setup.tools[0].functionDeclarations.map((tool:{name:string})=>tool.name)).toContain('scene_evidence');
+  expect((await issueLiveToken(config,old,deadline)).model).toBe('gemini-4-live');
+  expect((await issueLiveToken({...config,TALK_LIVE_MODEL:'gemini-4-live'},capable,deadline)).model).toBe('gemini-4-live');
+ });
  it('rejects oversized and failing responses',async()=>{await expect(boundedJson(Response.json({value:'x'.repeat(100)}),20)).rejects.toThrow('RESPONSE_LIMIT');await expect(boundedJson(new Response('unavailable',{status:503}))).rejects.toThrow('SOURCE_UNAVAILABLE');});
  it('has no automatic voice or model fallback on failure',async()=>{const spy=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response('',{status:503}));await expect(issueLiveToken({...env,GEMINI_API_KEY:'test',CURSOR_SIGNING_SECRET:'test'},TalkContextSchema.parse({}),Date.now()+60000)).rejects.toThrow();expect(spy).toHaveBeenCalledTimes(1);expect(String(spy.mock.calls[0][0])).toContain('generativelanguage.googleapis.com');});
 });

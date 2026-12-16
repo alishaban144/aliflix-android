@@ -62,7 +62,7 @@ import kotlin.math.roundToInt
 @Composable internal fun TalkPlayerBubble(session: TalkVoiceSession, onStart: () -> Unit, onClose: () -> Unit, orbTransition: Modifier = Modifier,
     tracker: com.aliflix.app.ui.discover.DiscoverTouchTracker = remember { com.aliflix.app.ui.discover.DiscoverTouchTracker() },
     videoBounds: Rect? = null, captionBounds: Rect? = null,
-    opened: Boolean = true, settledClosed: Boolean = false) {
+    opened: Boolean = true, settledClosed: Boolean = false, onDuplex: (() -> Unit)? = null) {
     fun Modifier.measured(key: String): Modifier = if (!com.aliflix.app.BuildConfig.DEBUG) this else onGloballyPositioned {
         session.debugCardBounds[key] = it.findRootCoordinates().localBoundingBoxOf(it, clipBounds = false)
     }
@@ -281,6 +281,9 @@ import kotlin.math.roundToInt
                             if(compactComposer)composer(Modifier.weight(1f),true)
                             if(activity==TalkOrbActivity.UNAVAILABLE)
                                 ScenePaletteButton(Icons.Rounded.Refresh,"Reconnect",onClick=onStart)
+                            if (!typing) onDuplex?.let { open ->
+                                ScenePaletteButton(Icons.Rounded.RecordVoiceOver, "Duplex voice", Modifier.testTag("talk-player-duplex"), onClick = open)
+                            }
                             ScenePaletteButton(if(typing)Icons.Rounded.GraphicEq else Icons.Rounded.Keyboard,
                                 if(typing)"Voice conversation" else "Type",Modifier.measured("player-type").semantics { selected=typing },active=typing) {
                                 if(typing) returnToVoice() else { session.setTextMode(true); onStart() }

@@ -136,6 +136,7 @@ internal object TalkVoicePrewarm {
 
                 val convContext = JSONObject()
                     .put("companionVersion", 22)
+                    .put("voiceModelConfig", true)
                     .put("textMode", false)
                     .put("clientDate", java.time.LocalDate.now().toString())
                     .put("locale", Locale.getDefault().toLanguageTag())
@@ -180,7 +181,7 @@ internal object TalkVoicePrewarm {
                     if (!resp.isSuccessful) return@launch
                     JSONObject(resp.body?.string().orEmpty())
                 }
-                if (credential.optString("model") != "gemini-4-live" || credential.optString("inputActivity") != "manual") {
+                if (!supportsTalkLiveModel(credential) || credential.optString("inputActivity") != "manual") {
                     return@launch
                 }
                 val wsRequest = Request.Builder()

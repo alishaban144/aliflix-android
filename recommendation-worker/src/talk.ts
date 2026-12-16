@@ -7,6 +7,7 @@ import type { RecommendationEnv, RecommendationResult } from './types';
 import { AskRequestSchema, WebResearchSchema, researchFailure } from './askResearch';
 import { TalkContextSchema, TalkContext, KnowledgeSchema, KnowledgeRequest, explicitlyRequestsSpoilers, permittedEpisode, retrieveKnowledge, Evidence, requestedEpisodeBoundary, avoidsSpoilers, resolveViewingTitle, TalkLibraryItemSchema, TalkViewingPageSchema, wikipediaTitle, wikipediaEpisodeEvidence, tvEpisodeEvidence } from './talkEvidence';
 import { issueLiveToken, TALK_MODEL, TALK_VOICE, boundedJson } from './talkProviders';
+import { DuplexOfferSchema, answerDuplexOffer } from './talkDuplex';
 import { talkRecommendationPolicy, cachedTalkDiscovery, canRetainTalkResearch, talkRecommendationQuery, talkRecommendationCount, talkChatRecommendationCount, talkSeriesStatus, refineTalkCollection, simpleTalkDiscoveryGenres } from './talkIntent';
 import { TalkChat, TalkChatsRequestSchema, talkChatAccountOwner } from './talkChats';
 import { TmdbClient, tmdbCredentials } from './tmdb';
@@ -24,7 +25,7 @@ const requestSchema=z.object({session:z.string().uuid(),question:z.string().max(
 const TitlesRequest=z.object({titles:z.array(z.string().trim().min(1).max(180)).min(1).max(16),kind:z.enum(['movie','tv']).optional(),year:z.number().int().min(1870).max(2200).optional(),dismiss:z.boolean().optional()}).strict();
 export async function talkRoute(request:Request,env:RecommendationEnv):Promise<Response|null> {
  const path=new URL(request.url).pathname;if(!path.startsWith('/v1/talk'))return null;
- if(request.method!=='POST'||!['/v1/talk/session','/v1/talk/scene','/v1/talk/story','/v1/talk/renew','/v1/talk/knowledge','/v1/talk/titles','/v1/talk/close','/v1/talk/viewing','/v1/talk/research','/v1/talk/recommendations','/v1/talk/cancel','/v1/talk/chats'].includes(path))return json({error:'UPDATE_REQUIRED'},426);
+ if(request.method!=='POST'||!['/v1/talk/session','/v1/talk/duplex','/v1/talk/scene','/v1/talk/story','/v1/talk/renew','/v1/talk/knowledge','/v1/talk/titles','/v1/talk/close','/v1/talk/viewing','/v1/talk/research','/v1/talk/recommendations','/v1/talk/cancel','/v1/talk/chats'].includes(path))return json({error:'UPDATE_REQUIRED'},426);
  try {
   const owner=await verifyIdentity(request.headers.get('Authorization')?.replace(/^Bearer /,'')||'',env.CURSOR_SIGNING_SECRET);
   const bodyLimit=path.endsWith('/scene')||path.endsWith('/story')?2300000:24000;
@@ -49,12 +50,14 @@ export async function talkRoute(request:Request,env:RecommendationEnv):Promise<R
    await user.authorizeScene(body.session);
    return json(await observePlayerScene(body.scene,env));
   }
-  if(path.endsWith('/session')) {
-   const body=sessionSchema.parse(bodyRaw);
+  if(path.endsWith('/session')||path.endsWith('/duplex')) {
+   const duplex=path.endsWith('/duplex');
+   const offer=duplex?DuplexOfferSchema.parse(bodyRaw):null;
+   const context=duplex?null:sessionSchema.parse(bodyRaw).context;
    // Shared networks must not freeze after connection starts/cancellations.
    // The per-minute identity limiter and overall daily budget still apply.
    if(!await env.TALK_SESSIONS.getByName('quota:global').reserve(1,TALK_DAILY_SESSION_LIMIT))return json({error:'DAILY_LIMIT',retryAt:(Math.floor(Date.now()/DAY)+1)*DAY},429);
-   return json(await user.open(body.context));
+   return json(offer?await answerDuplexOffer(env,offer):await user.open(context!));
   }
   if(path.endsWith('/renew')){
    const b=z.object({session:z.string().uuid(),responseLanguage:z.string().regex(/^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/).optional(),rotateProject:z.boolean().optional()}).strict().parse(bodyRaw);
@@ -203,7 +206,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   if(responseLanguage)state.context.responseLanguage=responseLanguage;
   const cooldowns:Partial<Record<GeminiKeySlot,number>>={};
   for(const [slot,until] of Object.entries(state.keyCooldowns||{}))if(until&&until>now)cooldowns[slot as GeminiKeySlot]=until;
-  for(const slot of state.keyFailures||[])if(!cooldowns[slot])cooldowns[slot]=now+60000;
+  if(!state.keyCooldowns)for(const slot of state.keyFailures||[])cooldowns[slot]=now+60000;
   if(rotateProject)cooldowns[state.keySlot||'primary']=now+60000;
   const failed=rotateProject?(Object.keys(cooldowns) as GeminiKeySlot[]):[];
   const configured=configuredGeminiSlots(this.env);

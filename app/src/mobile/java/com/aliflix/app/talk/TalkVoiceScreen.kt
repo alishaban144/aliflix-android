@@ -77,7 +77,8 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onClose: () -> Unit, touchTracker:DiscoverTouchTracker?=null,
-    playerOverlay:Boolean=false,composerDraft:MutableState<TextFieldValue>?=null,showComposer:Boolean=false,showTranscript:Boolean=false,initialOrbPose:TalkOrbPose?=null) {
+    playerOverlay:Boolean=false,composerDraft:MutableState<TextFieldValue>?=null,showComposer:Boolean=false,showTranscript:Boolean=false,initialOrbPose:TalkOrbPose?=null,
+    onDuplex: (() -> Unit)? = null) {
     val state by rememberTalkPresentation(session)
     val titleContext=LocalContext.current
     fun openTitle(title:TalkTitleCard){titleContext.startActivity(Intent(titleContext,TalkTitleActivity::class.java).putExtra("title",title.media().toJson().toString()))}
@@ -204,6 +205,10 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                         DropdownMenuItem(text={Text("Recent chats")},onClick={recent=true;session.history.refresh();settings=false},leadingIcon={Icon(Icons.Rounded.History,null)},modifier=Modifier.testTag("talk-recent-chats"))
                         DropdownMenuItem(text={Text("New chat")},onClick={session.newChat();draft=TextFieldValue();settings=false;onStart()},leadingIcon={Icon(Icons.Rounded.AddComment,null)})
                         DropdownMenuItem(text={Text("Choose voice")},onClick={voices=true;settings=false},leadingIcon={Icon(Icons.Rounded.GraphicEq,null)},modifier=Modifier.testTag("talk-voice-picker"))
+                        onDuplex?.let { open ->
+                            DropdownMenuItem(text={ Text("Duplex voice") },onClick={ settings=false; open() },
+                                leadingIcon={ Icon(Icons.Rounded.RecordVoiceOver,null) },modifier=Modifier.testTag("talk-open-duplex"))
+                        }
                         DropdownMenuItem(text={Text("Background work")},onClick={agentTasks=true;settings=false},leadingIcon={Icon(Icons.Rounded.Workspaces,null)})
                         DropdownMenuItem(text={Text("Privacy")},onClick={privacy=true;settings=false},leadingIcon={Icon(Icons.Rounded.PrivacyTip,null)})
                     }
