@@ -16,14 +16,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -41,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.aliflix.app.ui.common.rememberMobileMotionEnabled
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -62,6 +69,8 @@ internal fun TalkDuplexScreen(
     viewing: JSONObject?,
     answer: suspend (offer: String) -> String,
     onClose: () -> Unit,
+    onSceneControls: (() -> Unit)? = null,
+    autoStart: Boolean = false,
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -131,6 +140,18 @@ internal fun TalkDuplexScreen(
         if (granted) start() else status = DuplexState.Permission
     }
 
+    fun startWithPermission() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+        else permission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    LaunchedEffect(autoStart) {
+        if (autoStart) {
+            TalkAudioLease.awaitOwnRelease(context)
+            startWithPermission()
+        }
+    }
+
     DisposableEffect(lifecycle) {
         val auth = FirebaseAuth.getInstance()
         var owner = auth.currentUser?.uid
@@ -158,11 +179,20 @@ internal fun TalkDuplexScreen(
         }
     }
 
-    Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.systemBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    val inPlayer = onSceneControls != null
+    Surface(if (inPlayer) Modifier.fillMaxWidth() else Modifier.fillMaxSize(),
+        shape = RoundedCornerShape(if (inPlayer) 24.dp else 0.dp)) {
+        val padding = if (inPlayer) Modifier else Modifier.systemBarsPadding()
+        Column(padding.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("Duplex voice", style = MaterialTheme.typography.headlineSmall)
-            Text("Have a hands-free conversation in English. Duplex listens while it speaks, so you can interrupt naturally. It uses your microphone until you mute or end the call.")
-            if (viewing != null) Text("Discuss ${viewing.optString("title")} here. For scene analysis and playback controls, return to player Talk.")
+            viewing?.optString("title")?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            TalkLiveOrb(
+                phase = if (status == DuplexState.Connected && !muted) "Listening" else if (status == DuplexState.Connecting) "Connecting" else "Ready",
+                level = { 0f }, motion = rememberMobileMotionEnabled(),
+                modifier = Modifier.align(Alignment.CenterHorizontally).size(100.dp),
+                haloReady = status == DuplexState.Connected, eyesClosed = muted, blinkOnConnect = status == DuplexState.Connected,
+            )
+            Text("Speak in English and interrupt anytime. Mute stops sending microphone audio.")
             Text(when (status) {
                 DuplexState.Ready -> "Ready"
                 DuplexState.Connecting -> "Connecting…"
@@ -175,10 +205,7 @@ internal fun TalkDuplexScreen(
             }, modifier = Modifier.testTag("talk-duplex-status"), style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (connection == null) {
-                    Button(onClick = {
-                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
-                        else permission.launch(Manifest.permission.RECORD_AUDIO)
-                    }, modifier = Modifier.testTag("talk-duplex-start")) { Text("Start call") }
+                    Button(onClick = ::startWithPermission, modifier = Modifier.testTag("talk-duplex-start")) { Text("Start call") }
                 } else {
                     Button(enabled = status == DuplexState.Connected, onClick = {
                         muted = !muted
@@ -186,6 +213,11 @@ internal fun TalkDuplexScreen(
                     }) { Text(if (muted) "Unmute" else "Mute") }
                 }
                 OutlinedButton(onClick = { end(DuplexState.Ready); onClose() }) { Text(if (connection == null) "Back" else "End call") }
+            }
+            onSceneControls?.let { open ->
+                TextButton(onClick = { end(DuplexState.Ready); open() }, modifier = Modifier.testTag("talk-duplex-scene-controls")) {
+                    Text("Scene & player controls")
+                }
             }
             if (userCaption.text.isNotBlank()) Text(userCaption.text, modifier = Modifier.testTag("talk-duplex-user"))
             if (talkCaption.text.isNotBlank()) Text(talkCaption.text, modifier = Modifier.testTag("talk-duplex-answer"))

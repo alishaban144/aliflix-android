@@ -15,6 +15,7 @@ class TalkGeminiLiveAcceptanceDeviceTest {
   Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveTalkAcceptance")=="true")
   val context=InstrumentationRegistry.getInstrumentation().targetContext
   val session=compose.activity.voice
+  val selectedVoice=session.state.value.voice
   val receipts=JSONArray()
   val prompts=listOf(
    "Explain the ending of The Shining (1980).",
@@ -36,7 +37,7 @@ class TalkGeminiLiveAcceptanceDeviceTest {
      else session.debugInjectText(prompt)
     }
     withTimeout(40000){while(session.debugFirstAudioAt==0L)delay(20)}
-    assertEquals("gemini-live-1",session.debugModel);assertEquals("Aoede",session.debugVoice)
+    assertEquals("gemini-live-1",session.debugModel);assertEquals(selectedVoice,session.debugVoice)
     val item=JSONObject().put("turn",index+1).put("prompt",prompt).put("model",session.debugModel).put("voice",session.debugVoice)
       .put("firstRenderedAudioMs",session.debugFirstAudioAt-began)
     if(index==4){
@@ -46,27 +47,27 @@ class TalkGeminiLiveAcceptanceDeviceTest {
      item.put("nativeBargeIn",true)
     }
     withTimeout(65000){while(session.debugFirstAudioAt==0L||session.debugTurnCompleteAt<session.debugFirstAudioAt||session.state.value.phase=="Speaking")delay(50)}
-    val answer=session.state.value.lines.lastOrNull{it.role=="assistant"}?.text.orEmpty()
+    val answer=session.state.value.lines.filter{it.role=="assistant"}.drop(before).joinToString("\n") { it.text }
+    item.put("totalMs",android.os.SystemClock.elapsedRealtime()-began).put("answer",answer).put("renderedSamples",session.debugRenderedSamples)
+    receipts.put(item)
+    File(context.getExternalFilesDir(null),"talk-validation/gemini-live1-stress-turns.json").writeText(receipts.toString(2))
     assertTrue("Expected substantive native output transcription: $answer",answer.length>20)
     if(index==0){assertTrue(answer.lowercase().let{ "jack" in it && ("1921" in it||"photograph" in it) });assertFalse(answer.contains("permission",true));assertFalse("Incorrect survivor/driver: $answer",answer.contains("driven by Dick Hallorann",true));assertFalse(answer.contains("Hallorann drives",true))}
     if(index==1)assertTrue(answer.lowercase().let{"photograph" in it||"photo" in it||"1921" in it})
     if(index==6||index==9)for(leak in listOf("Mikkel is Michael","Mikkel becomes Michael","Michael Kahnwald is Mikkel","Jonas is Adam"))assertFalse("Future-episode leakage: $answer",answer.contains(leak,true))
-    item.put("totalMs",android.os.SystemClock.elapsedRealtime()-began).put("answer",answer).put("renderedSamples",session.debugRenderedSamples)
-    receipts.put(item)
-    File(context.getExternalFilesDir(null),"talk-validation/gemini-ten-turns.json").writeText(receipts.toString(2))
     if(index==5){
      withTimeout(5000){while(!session.debugResumeAvailable)delay(20)}
      val history=session.state.value.lines
      val previous=session.debugReadyGeneration
      withContext(Dispatchers.Main){session.debugReconnect()}
      withTimeout(20000){while(session.debugReadyGeneration<=previous||session.state.value.phase !in listOf("Listening","Muted"))delay(30)}
-     assertEquals(history,session.state.value.lines);assertEquals("Aoede",session.debugVoice)
+     assertEquals(history,session.state.value.lines);assertEquals(selectedVoice,session.debugVoice)
      item.put("resumed",true)
     }
    }
    assertEquals(10,receipts.length())
   } }catch(error:Throwable){
-    File(context.getExternalFilesDir(null),"talk-validation/gemini-failure.json").writeText(JSONObject().put("error",error.toString()).put("phase",session.state.value.phase).put("firstAudioAt",session.debugFirstAudioAt).put("turnCompleteAt",session.debugTurnCompleteAt).put("rendered",session.debugRenderedSamples).put("lastAnswer",session.state.value.lines.lastOrNull()?.text).toString())
+    File(context.getExternalFilesDir(null),"talk-validation/gemini-live1-stress-failure.json").writeText(JSONObject().put("error",error.toString()).put("phase",session.state.value.phase).put("firstAudioAt",session.debugFirstAudioAt).put("turnCompleteAt",session.debugTurnCompleteAt).put("rendered",session.debugRenderedSamples).put("lastAnswer",session.state.value.lines.lastOrNull()?.text).toString())
     throw error
   }finally { compose.runOnUiThread{session.suspendSession()} }
  }

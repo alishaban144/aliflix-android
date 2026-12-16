@@ -67,6 +67,15 @@ internal fun dampOrbLook(current: Offset, target: Offset, deltaSeconds: Float, r
     return current + (target - current) * p
 }
 
+private const val ORB_BLINK_SECONDS = 0.11f
+
+internal fun orbBlinkClosure(elapsed: Float): Float = when {
+    elapsed < 0f || elapsed >= ORB_BLINK_SECONDS -> 0f
+    elapsed < .030f -> elapsed / .030f
+    elapsed < .045f -> 1f
+    else -> 1f - (elapsed - .045f) / (ORB_BLINK_SECONDS - .045f)
+}
+
 internal data class OrbExpression(
     val gaze: Offset,
     val openness: Float,
@@ -107,6 +116,7 @@ internal fun DiscoverLiveOrb(
     var bounds by remember { mutableStateOf(Rect.Zero) }
     var look by remember { mutableStateOf(Offset(0f, .08f)) }
     var blink by remember { mutableFloatStateOf(0f) }
+    var companionBlinkAt by remember { mutableFloatStateOf(Float.NEGATIVE_INFINITY) }
     val seconds = rememberMobileAnimationClock(motion && resumed)
     var idleLook by remember { mutableStateOf(Offset(0f, .08f)) }
     val speaking by rememberUpdatedState(conversing)
@@ -116,6 +126,7 @@ internal fun DiscoverLiveOrb(
     val activeExpression by rememberUpdatedState(expressionAtFrame)
     val phrasePauseFn by rememberUpdatedState(phrasePauseAtFrame)
     val thinkingState by rememberUpdatedState(isThinking)
+    val lidsResting by rememberUpdatedState(eyesClosed)
 
     var openness by remember { mutableFloatStateOf(expression?.openness ?: 1f) }
     var asymmetry by remember { mutableFloatStateOf(expression?.asymmetry ?: 0f) }
@@ -154,22 +165,13 @@ internal fun DiscoverLiveOrb(
         idleLook = Offset(0f, if (voiceCompanion) .06f else .08f)
     }
 
-    // Organic, asymmetric blinking: avoids robotic intervals, skips loud speech peaks,
-    // inserts natural phrase-pause blinks and occasional double-blinks.
+    // Keep the brief blink envelope independent from the idle and speech clocks.
     var gazeBlinkLockout by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(voiceCompanion, motion, resumed, eyesClosed, blinkOnConnect) {
-        blink = 0f
+        companionBlinkAt = Float.NEGATIVE_INFINITY
         if (eyesClosed) return@LaunchedEffect
-        if (blinkOnConnect && motion && resumed) {
-            kotlinx.coroutines.delay(175)
-            repeat(2) {
-                blink = 1f
-                kotlinx.coroutines.delay(65)
-                blink = 0f
-                kotlinx.coroutines.delay(160)
-            }
-        }
         if (voiceCompanion && motion && resumed) {
+            if (blinkOnConnect) companionBlinkAt = seconds.value
             var prng = 0x5EED234L
             while (true) {
                 prng = prng * 1664525L + 1013904223L
@@ -180,14 +182,8 @@ internal fun DiscoverLiveOrb(
                     kotlinx.coroutines.delay(36)
                     waited += 36
                 }
-                blink = 1f
-                kotlinx.coroutines.delay(60)
-                blink = 0f
-                if (((prng ushr 8) and 0xFF) < 34) {
-                    kotlinx.coroutines.delay(150)
-                    blink = 1f
-                    kotlinx.coroutines.delay(55)
-                    blink = 0f
+                if (seconds.value - companionBlinkAt >= ORB_BLINK_SECONDS) {
+                    companionBlinkAt = seconds.value
                 }
             }
         }
@@ -290,8 +286,9 @@ internal fun DiscoverLiveOrb(
                     bodySquashY += (tBy - bodySquashY) * fastBlend
 
                     val phraseNow = phrasePauseFn?.invoke() == true
-                    if (voiceCompanion && phraseNow && !lastPhraseBlink && tSec > gazeBlinkLockout) {
-                        blink = 1f
+                    if (voiceCompanion && !lidsResting && phraseNow && !lastPhraseBlink &&
+                        tSec > gazeBlinkLockout && tSec - companionBlinkAt >= ORB_BLINK_SECONDS) {
+                        companionBlinkAt = tSec
                         gazeBlinkLockout = tSec + 0.85f
                     }
                     lastPhraseBlink = phraseNow
@@ -299,17 +296,11 @@ internal fun DiscoverLiveOrb(
                     if (!voiceCompanion) {
                         discoverBlinkClock += dt
                         val sinceTrigger = discoverBlinkClock - discoverNextBlinkAt
-                        blink = when {
-                            sinceTrigger < 0f -> 0f
-                            sinceTrigger < 0.048f -> (sinceTrigger / 0.048f)
-                            sinceTrigger < 0.088f -> 1f
-                            sinceTrigger < 0.213f -> 1f - (sinceTrigger - 0.088f) / 0.125f
-                            else -> {
-                                val pseudo = abs(sin(tSec * 12.9898f) * 43758.5453f) % 1f
-                                discoverNextBlinkAt = discoverBlinkClock + 2.4f + pseudo * 2.8f
-                                0f
-                            }
-                        }.coerceIn(0f, 1f)
+                        blink = orbBlinkClosure(sinceTrigger)
+                        if (sinceTrigger >= ORB_BLINK_SECONDS) {
+                            val pseudo = abs(sin(tSec * 12.9898f) * 43758.5453f) % 1f
+                            discoverNextBlinkAt = discoverBlinkClock + 2.4f + pseudo * 2.8f
+                        }
                     }
                 }
                 previous = now
@@ -317,10 +308,10 @@ internal fun DiscoverLiveOrb(
         }
     }
 
-    val companionBlink by androidx.compose.animation.core.animateFloatAsState(
-        if (eyesClosed) 1f else blink,
-        androidx.compose.animation.core.tween(if (!motion) 0 else if (eyesClosed || blink > 0f) 48 else 125),
-        label = "companion-blink",
+    val restingLid by androidx.compose.animation.core.animateFloatAsState(
+        if (eyesClosed) 1f else 0f,
+        androidx.compose.animation.core.tween(if (motion) 45 else 0),
+        label = "companion-resting-lid",
     )
 
     val softWarmColor = Color(0xFFFFD8E8)
@@ -328,7 +319,7 @@ internal fun DiscoverLiveOrb(
 
     Canvas(modifier.onGloballyPositioned { bounds = it.boundsInRoot() }) {
         val baseRadius = size.minDimension * .47f
-        val lid = if (voiceCompanion) companionBlink else blink
+        val lid = if (voiceCompanion) maxOf(restingLid, orbBlinkClosure(seconds.value - companionBlinkAt)) else blink
         val radius = baseRadius
         val yaw = (look.x * .90f).coerceIn(-0.98f, 0.98f)
         val pitch = (-(look.y + headNod) * .78f).coerceIn(-0.92f, 0.92f)

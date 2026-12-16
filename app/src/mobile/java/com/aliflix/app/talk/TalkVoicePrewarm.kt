@@ -68,7 +68,7 @@ internal object TalkVoicePrewarm {
                 runCatching { TalkSpeechMonitor.loadModelBytes(appContext) }
 
                 val prefs = appContext.getSharedPreferences("aliflix-talk", Context.MODE_PRIVATE)
-                val voice = prefs.getString("voice", "Aoede")?.takeIf { it in VOICES } ?: "Aoede"
+                val voice = prefs.getString("voice", DEFAULT_TALK_VOICE)?.takeIf { it in VOICES } ?: DEFAULT_TALK_VOICE
                 val owner = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull() ?: "guest"
                 val expectedScope = if (owner == "guest") "guest" else "user:$owner"
                 if (AccountLocalSnapshotStore(appContext).activeScope != expectedScope) return@launch

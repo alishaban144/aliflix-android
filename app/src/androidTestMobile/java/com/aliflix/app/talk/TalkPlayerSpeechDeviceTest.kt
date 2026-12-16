@@ -50,6 +50,8 @@ class TalkPlayerSpeechDeviceTest {
                 }
             }
             val lines = voice.state.value.lines.drop(before)
+            assertEquals("gemini-live-1", voice.debugModel)
+            assertEquals(voice.state.value.voice, voice.debugVoice)
             val answer = lines.last { it.role == "assistant" }.text
             assertFalse(answer, Regex("(?i)frameId|scene_attention|```json").containsMatchIn(answer))
             assertTrue(lines.any { it.role == "user" && it.text.isNotBlank() })

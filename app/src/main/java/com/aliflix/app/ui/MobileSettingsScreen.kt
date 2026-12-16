@@ -3,6 +3,8 @@ package com.aliflix.app.ui
 
 import com.aliflix.app.ui.common.*
 import com.aliflix.app.ui.common.AliflixSurface
+import com.aliflix.app.talk.DEFAULT_TALK_VOICE
+import com.aliflix.app.talk.VOICES
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -178,7 +180,7 @@ internal fun MobileSettingsDialog(
                         )
                     }
                     val talkPrefs = remember(context) { context.getSharedPreferences("aliflix-talk", android.content.Context.MODE_PRIVATE) }
-                    var selectedVoice by remember { mutableStateOf(talkPrefs.getString("voice", "Aoede") ?: "Aoede") }
+                    var selectedVoice by remember { mutableStateOf(talkPrefs.getString("voice", DEFAULT_TALK_VOICE)?.takeIf { it in VOICES } ?: DEFAULT_TALK_VOICE) }
                     var voiceMenu by remember { mutableStateOf(false) }
                     SettingsGroup("DISCOVER") {
                         SettingsToggle(Icons.Rounded.AutoAwesome, "Ask Aliflix", "", aiRecommendationsEnabled, "settings-ask-aliflix-switch", onSetAiRecommendationsEnabled)
@@ -195,7 +197,7 @@ internal fun MobileSettingsDialog(
                             SettingsMenu(
                                 expanded = voiceMenu,
                                 dismiss = { voiceMenu = false },
-                                items = listOf("Aoede", "Kore", "Puck", "Charon"),
+                                items = VOICES,
                                 label = { it },
                                 selected = selectedVoice,
                             ) { chosen ->

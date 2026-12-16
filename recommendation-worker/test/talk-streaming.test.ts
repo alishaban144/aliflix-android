@@ -32,10 +32,10 @@ describe('Live bounded provisioning',()=>{
   const capable=TalkContextSchema.parse({companionVersion:23,voiceModelConfig:true,activePlayer:{id:1,type:'movie'}});
   const old=TalkContextSchema.parse({companionVersion:23});
   const upgraded=await issueLiveToken(config,capable,deadline);
-  expect(upgraded).toMatchObject({model:'gemini-live-1',setup:{model:'models/gemini-live-1'}});
+  expect(upgraded).toMatchObject({model:'gemini-live-1',voice:'Fola',setup:{model:'models/gemini-live-1'}});
   const setup=JSON.parse(String(spy.mock.calls[0][1]?.body)).bidiGenerateContentSetup;
   expect(setup.tools[0].functionDeclarations.map((tool:{name:string})=>tool.name)).toContain('scene_evidence');
-  expect((await issueLiveToken(config,old,deadline)).model).toBe('gemini-4-live');
+  expect(await issueLiveToken(config,old,deadline)).toMatchObject({model:'gemini-4-live',voice:'Aoede'});
   expect((await issueLiveToken({...config,TALK_LIVE_MODEL:'gemini-4-live'},capable,deadline)).model).toBe('gemini-4-live');
  });
  it('rejects oversized and failing responses',async()=>{await expect(boundedJson(Response.json({value:'x'.repeat(100)}),20)).rejects.toThrow('RESPONSE_LIMIT');await expect(boundedJson(new Response('unavailable',{status:503}))).rejects.toThrow('SOURCE_UNAVAILABLE');});

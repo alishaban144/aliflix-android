@@ -54,6 +54,7 @@ import org.json.JSONObject
 class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayerHost {
     internal var talkVisible by mutableStateOf(false)
         private set
+    private var duplexTalk by mutableStateOf<JSONObject?>(null)
     internal val talkVoice by lazy { com.aliflix.app.talk.TalkVoiceSession(this, lifecycleScope,
         restoreHistory = !(com.aliflix.app.BuildConfig.DEBUG && intent.getBooleanExtra("validationFreshHistory",false))).also { voice ->
         talkCreated = true
@@ -217,6 +218,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     internal fun closeTalk() = closeTalk(keepTransport = true)
 
     private fun openDuplexTalk() {
+        if (duplexTalk != null) return
+        talkPreparationJob?.cancel()
+        controller?.pause()
         val snapshot = talkSceneSnapshot()
         val viewing = snapshot.optString("title").trim().take(180).takeIf { it.isNotBlank() }?.let { title ->
             JSONObject().put("title", title).put("position", snapshot.optDouble("positionSeconds", 0.0).toInt().coerceIn(0, 604800))
@@ -226,7 +230,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 }
         }
         closeTalk(keepTransport = false)
-        startActivity(com.aliflix.app.talk.TalkVoiceActivity.duplexIntent(this, viewing))
+        duplexTalk = viewing ?: JSONObject()
     }
 
     private fun closeTalk(keepTransport: Boolean) {
@@ -241,7 +245,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     }
 
     private fun prepareTalkTransport() {
-        if (talkVisible || controller?.playbackState != Player.STATE_READY ||
+        if (talkVisible || duplexTalk != null || controller?.playbackState != Player.STATE_READY ||
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED) return
         talkCreated = true
@@ -681,7 +685,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         subtitleChoices.registerOnSharedPreferenceChangeListener(syncedCaptionListener)
         correctionStore.preferences.registerOnSharedPreferenceChangeListener(correctionStoreListener)
         if (savedInstanceState == null) PlaybackStartupTiming.begin(intent.getLongExtra("playTapElapsedMs", android.os.SystemClock.elapsedRealtime()))
-        onBackPressedDispatcher.addCallback(this) { if(talkVisible)closeTalk()else pauseAndLeavePlayer() }
+        onBackPressedDispatcher.addCallback(this) {
+            if (duplexTalk != null) duplexTalk = null else if (talkVisible) closeTalk() else pauseAndLeavePlayer()
+        }
         requestAccepted = savedInstanceState?.getBoolean("requestAccepted") == true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -763,7 +769,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 NativePlayerScreen(
                     sceneRange = sceneRange,
                     previewSurface = video,
-                    onTalk = { if(talkVisible)closeTalk()else openTalk() },
+                    onTalk = { if(talkVisible)closeTalk()else openDuplexTalk() },
                     onWatchTogether = {
                         if (isActiveLocalMedia()) return@NativePlayerScreen
                         if (ui.external) ui = ui.copy(message = "Stop casting to start Watch Together")
@@ -908,6 +914,17 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         orbTransition=com.aliflix.app.talk.playerOrbTransition(flight,talkMotion),
                         videoBounds=talkVideoBounds, captionBounds=talkCaptionBounds,
                         opened=talkVisible, settledClosed=!talkVisible && settled, onDuplex=::openDuplexTalk)
+                }
+                duplexTalk?.let { viewing ->
+                    androidx.compose.ui.window.Dialog(onDismissRequest = { duplexTalk = null }) {
+                        com.aliflix.app.talk.TalkDuplexScreen(
+                            viewing = viewing.takeIf { it.has("title") },
+                            answer = { talkVoice.duplexAnswer(it, viewing.takeIf { it.has("title") }) },
+                            onClose = { duplexTalk = null },
+                            onSceneControls = { duplexTalk = null; openTalk() },
+                            autoStart = true,
+                        )
+                    }
                 }
             } }
         }, FrameLayout.LayoutParams(-1, -1))
@@ -4120,6 +4137,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (talkCreated) talkVoice.cancelPlayerPreparation()
         sceneCaptureJob?.cancel(); sceneCaptureJob = null
         sceneMemory.invalidate()
+        duplexTalk = null
         if (talkVisible) closeTalk(keepTransport = false) else if (talkCreated) talkVoice.pauseSession()
         com.aliflix.app.talk.TalkPlayerConnection.detach(this)
         audioSyncJob?.cancel(); audioSyncJob = null

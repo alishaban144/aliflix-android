@@ -7,6 +7,7 @@ import { agentTools } from './agentTools';
 export const TALK_MODEL = 'gemini-4-live';
 const TALK_LIVE_MODEL = 'gemini-live-1';
 export const TALK_VOICE = 'Aoede';
+export const NEW_TALK_VOICE = 'Fola';
 export const LIVE_TOOLS = [{ functionDeclarations: [{
   name:'title_facts',behavior:'NON_BLOCKING',
   description:'Read exact TMDB catalogue facts for one to three supplied/established films or series, without a recommendation search or plot research. Use when a decision depends on runtime, release year, genres, language or title identity. Reuse canonical movie:id/tv:id keys when known. Clients at companionVersion 17 also return canonical premise metadata for brief title introductions. Missing fields are unknown, not permission to invent facts. Does not play, save or navigate.',
@@ -138,7 +139,7 @@ export function liveSetup(context: TalkContext, model = TALK_MODEL) {
  // Talk sends scheduled tool responses, which Gemini 4 Live supports in its default thinking mode.
  return { model: 'models/'+model,
   generationConfig: { responseModalities: ['AUDIO'], maxOutputTokens: (context.companionVersion||0)>=16&&context.activePlayer?.id?4096:(context.companionVersion||0)>=8?8192:2048,
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || TALK_VOICE } } } },
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: context.voice || (context.voiceModelConfig ? NEW_TALK_VOICE : TALK_VOICE) } } } },
   systemInstruction: { parts: [{ text: liveInstructions(context) }] },
   // Legacy installed clients cannot answer the new local topic/history tools.
   tools: [{functionDeclarations:[...tools,...((context.companionVersion||0)>=22&&context.textMode===true?[{
@@ -207,6 +208,6 @@ export async function issueLiveToken(env: RecommendationEnv, context: TalkContex
   await grant.response.body?.cancel();console.warn('talk_live_token_status',grant.response.status);throw Error('LIVE_UNAVAILABLE');
  }
  const result='data' in grant?grant.data:await decode(grant.response);
- return {keySlot:'keySlot' in grant?grant.keySlot:undefined,token:result.name,model,voice:context.voice||TALK_VOICE,expires,inputActivity:(context.companionVersion||0)>=9?'manual':'automatic',
+ return {keySlot:'keySlot' in grant?grant.keySlot:undefined,token:result.name,model,voice:setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,expires,inputActivity:(context.companionVersion||0)>=9?'manual':'automatic',
   setup:{model:setup.model,generationConfig:setup.generationConfig,sessionResumption:{}}};
 }

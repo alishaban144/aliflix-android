@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { configuredGeminiSlots, geminiProjectRequest, rotateGeminiCandidates } from './geminiKeys';
-import { boundedJson, TALK_VOICE } from './talkProviders';
+import { TalkVoiceSchema } from './talkEvidence';
+import { boundedJson, NEW_TALK_VOICE } from './talkProviders';
 import type { RecommendationEnv } from './types';
 
 const MODEL = 'gemini-live-duplex-1';
@@ -8,7 +9,7 @@ const INTERACTIONS = 'https://generativelanguage.googleapis.com/v1beta/interacti
 
 export const DuplexOfferSchema = z.object({
  offer: z.string().min(64).max(16_384).startsWith('v=0'),
- voice: z.enum(['Aoede', 'Kore', 'Puck', 'Charon']).default(TALK_VOICE),
+ voice: TalkVoiceSchema.default(NEW_TALK_VOICE),
  viewing: z.object({
   title: z.string().trim().min(1).max(180),
   position: z.number().int().min(0).max(604800),
@@ -18,10 +19,11 @@ export const DuplexOfferSchema = z.object({
 }).strict();
 
 export async function answerDuplexOffer(env: RecommendationEnv, request: z.infer<typeof DuplexOfferSchema>) {
- const signal = AbortSignal.timeout(13_000);
- const json = (body: object) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+ const deadline = AbortSignal.timeout(13_000);
+ const json = (body: object, signal: AbortSignal) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
  const instruction = 'You are Aliflix, a concise, friendly movie and TV conversation partner. ' +
-  'Wait for the viewer to speak. Let them finish and yield naturally when they redirect you. ' +
+  'Wait for the viewer to begin. Listen throughout the conversation and acknowledge them naturally. ' +
+  'Yield when they interrupt and respond to their new request. Keep answers brief unless they ask for detail. ' +
   'Discuss films and series without giving spoilers unless requested. You have no ability to see their screen, verify current facts, or control playback.';
  const setup = {
   model: MODEL,
@@ -37,8 +39,9 @@ export async function answerDuplexOffer(env: RecommendationEnv, request: z.infer
  // Both requests must use the same project. A failed setup or negotiation can
  // try another project before any microphone audio has been sent to Gemini.
  for (const slot of rotateGeminiCandidates(configuredGeminiSlots(env))) {
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
   try {
-   const opened = await geminiProjectRequest(env, INTERACTIONS, json(setup), slot);
+   const opened = await geminiProjectRequest(env, INTERACTIONS, json(setup, signal), slot);
    if (!opened.response.ok) {
     await opened.response.body?.cancel();
     continue;
@@ -46,7 +49,7 @@ export async function answerDuplexOffer(env: RecommendationEnv, request: z.infer
    const interaction = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/) })
     .parse(await boundedJson(opened.response, 32_768));
    const negotiated = await geminiProjectRequest(env, `${INTERACTIONS}/${interaction.id}:webrtc`,
-    json({ offer_sdp: request.offer }), slot);
+    json({ offer_sdp: request.offer }, signal), slot);
    if (!negotiated.response.ok) {
     await negotiated.response.body?.cancel();
     continue;
@@ -60,7 +63,7 @@ export async function answerDuplexOffer(env: RecommendationEnv, request: z.infer
     () => `a=candidate:aliflix${++foundation} `);
    return { model: MODEL, answer };
   } catch {
-   if (signal.aborted) break;
+   if (deadline.aborted) break;
   }
  }
  throw Error('LIVE_UNAVAILABLE');

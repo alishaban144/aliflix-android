@@ -34,8 +34,9 @@ internal fun talkConnectionDetail(error:Throwable)=when((error as? TalkHttpExcep
     "TRY_LATER"->"Try again shortly"
     else->""
 }
-internal val VOICES=listOf("Aoede","Kore","Puck","Charon")
-internal data class TalkVoiceState(val phase: String = "Ready", val words: String = "ALIFLIX", val level: Float = 0f, val voice:String="Aoede",
+internal const val DEFAULT_TALK_VOICE = "Fola"
+internal val VOICES=listOf(DEFAULT_TALK_VOICE,"Aoede","Kore","Puck","Charon")
+internal data class TalkVoiceState(val phase: String = "Ready", val words: String = "ALIFLIX", val level: Float = 0f, val voice:String=DEFAULT_TALK_VOICE,
     val muted: Boolean = false, val keepHistory: Boolean = false, val lines: List<TalkLine> = emptyList(), val provider: String = "", val textMode:Boolean=false, val sending:Boolean=false,
     val conversationId:String=java.util.UUID.randomUUID().toString(),val cards:TalkCardContext=TalkCardContext(),val panelRequest:String="",val answerComplete:Boolean=true,val connectionDetail:String="",val spokenCardKey:String?=null,
     val evidenceStage:TalkEvidenceStage=TalkEvidenceStage.NONE,
@@ -65,7 +66,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private val preferenceListener=android.content.SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if(key=="keep-history")update { it.copy(keepHistory=restoreHistory&&prefs.getBoolean("keep-history",true)) }
         if(key=="voice") {
-            val voice=prefs.getString("voice","Aoede").orEmpty()
+            val voice=prefs.getString("voice",DEFAULT_TALK_VOICE).orEmpty()
             if(voice in VOICES&&voice!=state.value.voice) {
                 // A remote choice takes effect without starting a background mic.
                 cancelPlayerPreparation();pauseSession();ephemeral=null;backendSession=null;resumeHandle=null
@@ -82,7 +83,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
         }
     }.getOrDefault(emptyList())
-    private val _state = MutableStateFlow(TalkVoiceState(keepHistory=restoreHistory&&prefs.getBoolean("keep-history",true),lines=emptyList(),voice=prefs.getString("voice","Aoede")?.takeIf{it in VOICES}?:"Aoede"))
+    private val _state = MutableStateFlow(TalkVoiceState(keepHistory=restoreHistory&&prefs.getBoolean("keep-history",true),lines=emptyList(),voice=prefs.getString("voice",DEFAULT_TALK_VOICE)?.takeIf{it in VOICES}?:DEFAULT_TALK_VOICE))
     val state = _state.asStateFlow()
     internal fun handoff()=TalkConversationHandoff(state.value,responseLanguage).also(TalkConversationRoutes::publish)
     internal fun restoreHandoff(value:TalkConversationHandoff) {
