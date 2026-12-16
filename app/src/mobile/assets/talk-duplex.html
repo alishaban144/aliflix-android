@@ -7,6 +7,7 @@
     let mic;
     let peer;
     let events;
+    let remoteEvents;
     let stopped = false;
     const transcriptSources = new Map();
     const audio = document.querySelector('audio');
@@ -17,9 +18,10 @@
         mic?.getTracks().forEach(track => track.stop());
         audio.srcObject = null;
         transcriptSources.clear();
-        if (complete && events?.readyState === 'open') {
+        const channel = events?.readyState === 'open' ? events : remoteEvents;
+        if (complete && channel?.readyState === 'open') {
             try {
-                events.send(JSON.stringify({event_type: 'interaction.complete'}));
+                channel.send(JSON.stringify({event_type: 'interaction.complete'}));
                 setTimeout(() => peer?.close(), 150);
                 return;
             } catch { /* The other peer already disconnected. */ }
@@ -59,10 +61,18 @@
                     }, 3500);
                 }
             };
-            events = peer.createDataChannel('events');
-            events.onopen = () => { if (!stopped) AliflixDuplex.status('connected'); };
-            events.onclose = () => fail('network');
-            events.onmessage = ({data}) => {
+            function watchChannel(channel) {
+                channel.binaryType = 'arraybuffer';
+                channel.onopen = () => { if (!stopped) AliflixDuplex.status('connected'); };
+                channel.onclose = () => {
+                    if (events?.readyState !== 'open' && remoteEvents?.readyState !== 'open') fail('network');
+                };
+                channel.onmessage = ({data}) => {
+                    if (data instanceof ArrayBuffer && data.byteLength <= 24000) data = new TextDecoder().decode(data);
+                    receive(data);
+                };
+            }
+            function receive(data) {
                 if (stopped || typeof data !== 'string' || data.length > 24000) return;
                 let event;
                 try { event = JSON.parse(data); } catch { return; }
@@ -85,7 +95,15 @@
                     case 'interaction.completed': fail('ended'); break;
                     case 'interaction.cancelled': case 'error': fail('service'); break;
                 }
+            }
+            peer.ondatachannel = ({channel}) => {
+                if (channel.label === 'events') {
+                    remoteEvents = channel;
+                    watchChannel(channel);
+                } else channel.close();
             };
+            events = peer.createDataChannel('events');
+            watchChannel(events);
             await peer.setLocalDescription(await peer.createOffer());
             if (!stopped) AliflixDuplex.offer(peer.localDescription.sdp);
         } catch (error) {
