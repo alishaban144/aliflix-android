@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,12 +39,8 @@ import kotlin.math.sin
 internal fun DiscoverAskCard(touchTracker: DiscoverTouchTracker = remember { DiscoverTouchTracker() }) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val haptic = LocalHapticFeedback.current
-    LaunchedEffect(Unit) {
-        runCatching {
-            Class.forName("com.aliflix.app.talk.TalkVoicePrewarm")
-                .getMethod("warmDiscover", android.content.Context::class.java)
-                .invoke(null, context)
-        }
+    LaunchedEffect(context) {
+        com.aliflix.app.talk.TalkVoicePrewarm.warmDiscover(context)
     }
     AliflixSurface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = AliflixSpacing.Content, vertical = AliflixSpacing.Small)
@@ -83,10 +80,10 @@ internal fun DiscoverAskCard(touchTracker: DiscoverTouchTracker = remember { Dis
                     Button(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (index == 1) context.startActivity(android.content.Intent().setClassName(context, "com.aliflix.app.talk.TalkVoiceActivity"))
+                            if (index == 1) context.startActivity(android.content.Intent(context, com.aliflix.app.talk.TalkVoiceActivity::class.java))
                             else openAskConversation(context)
                         },
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag(if (index == 1) "discover-talk-button" else "discover-ask-button"),
                         shape = AliflixCorners.Small,
                         contentPadding = PaddingValues(horizontal = 9.dp),
                         colors = ButtonDefaults.buttonColors(

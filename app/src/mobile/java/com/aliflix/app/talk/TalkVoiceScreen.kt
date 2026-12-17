@@ -78,8 +78,9 @@ import java.util.Locale
 @Composable
 internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onClose: () -> Unit, touchTracker:DiscoverTouchTracker?=null,
     playerOverlay:Boolean=false,composerDraft:MutableState<TextFieldValue>?=null,showComposer:Boolean=false,showTranscript:Boolean=false,initialOrbPose:TalkOrbPose?=null,
-    onDuplex: (() -> Unit)? = null) {
-    val state by rememberTalkPresentation(session)
+    onDuplex: (() -> Unit)? = null, duplex: DuplexAudio? = null) {
+    val liveState by rememberTalkPresentation(session)
+    val state = duplex?.presentation(liveState) ?: liveState
     val titleContext=LocalContext.current
     fun openTitle(title:TalkTitleCard){titleContext.startActivity(Intent(titleContext,TalkTitleActivity::class.java).putExtra("title",title.media().toJson().toString()))}
     val chats by session.history.chats.collectAsState()
@@ -181,7 +182,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
 
     if(agentTasks)TalkAgentSheet(session,{agentTasks=false},::openTitle)
     BackHandler { if(agentTasks)agentTasks=false else if(recent)recent=false else if(voices)voices=false else if(privacy)privacy=false else onClose() }
-    LaunchedEffect(Unit) { onStart() }
+    LaunchedEffect(duplex == null) { if (duplex == null) onStart() }
     val idle=state.phase in listOf("Ready","Resume","Reconnect","Microphone permission","Audio unavailable","Try again later","Opened elsewhere")
     val haptics=LocalHapticFeedback.current
     fun send(){if(draft.text.isNotBlank()){haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.sendText(draft.text);draft=TextFieldValue()}}
@@ -192,31 +193,37 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
             center=Offset(screenSize.width*.5f,screenSize.height*.36f),radius=(screenSize.height*.66f).coerceAtLeast(1f))))
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).padding(horizontal=20.dp)) {
             Row(Modifier.fillMaxWidth().padding(vertical=if(compactComposer)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
+                if (!chatLayout) Spacer(Modifier.weight(1f)) else Column(Modifier.weight(1f)) {
                     Text("Talk",color=AliflixContentPrimary,fontSize=if(compactComposer)20.sp else 25.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                     if(!compactComposer&&playerMoment!=null)Text(playerMoment,color=AliflixContentSecondary,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(top=4.dp))
                 }
-                AliflixIconButton(onClick={session.setTextMode(!state.textMode);onStart()},modifier=Modifier.testTag("talk-chat-mode").semantics { stateDescription=if(state.textMode)"Text chat selected" else "Voice selected" }) {
-                    Icon(if(state.textMode)Icons.Rounded.GraphicEq else Icons.Rounded.EditNote,if(state.textMode)"Voice conversation" else "Chat",tint=AliflixAccentSecondary)
-                }
-                Box {
-                    AliflixIconButton(onClick={settings=true}) { Icon(Icons.Rounded.MoreHoriz,"Conversation settings",tint=AliflixContentSecondary) }
-                    DropdownMenu(expanded=settings,onDismissRequest={settings=false}) {
-                        DropdownMenuItem(text={Text("Recent chats")},onClick={recent=true;session.history.refresh();settings=false},leadingIcon={Icon(Icons.Rounded.History,null)},modifier=Modifier.testTag("talk-recent-chats"))
-                        DropdownMenuItem(text={Text("New chat")},onClick={session.newChat();draft=TextFieldValue();settings=false;onStart()},leadingIcon={Icon(Icons.Rounded.AddComment,null)})
-                        DropdownMenuItem(text={Text("Choose voice")},onClick={voices=true;settings=false},leadingIcon={Icon(Icons.Rounded.GraphicEq,null)},modifier=Modifier.testTag("talk-voice-picker"))
-                        onDuplex?.let { open ->
-                            DropdownMenuItem(text={ Text("Duplex voice") },onClick={ settings=false; open() },
-                                leadingIcon={ Icon(Icons.Rounded.RecordVoiceOver,null) },modifier=Modifier.testTag("talk-open-duplex"))
+                if (duplex != null) {
+                    AliflixIconButton(onClick=duplex.switchToLive, modifier=Modifier.semantics { stateDescription=orbAppearance.label }) {
+                        Icon(Icons.Rounded.GraphicEq, "Live 1 & tools", tint=AliflixAccentSecondary)
+                    }
+                } else {
+                    AliflixIconButton(onClick={session.setTextMode(!state.textMode);onStart()},modifier=Modifier.testTag("talk-chat-mode").semantics { stateDescription=if(state.textMode)"Text chat selected" else "Voice selected" }) {
+                        Icon(if(state.textMode)Icons.Rounded.GraphicEq else Icons.Rounded.EditNote,if(state.textMode)"Voice conversation" else "Chat",tint=AliflixAccentSecondary)
+                    }
+                    Box {
+                        AliflixIconButton(onClick={settings=true}) { Icon(Icons.Rounded.MoreHoriz,"Conversation settings",tint=AliflixContentSecondary) }
+                        DropdownMenu(expanded=settings,onDismissRequest={settings=false}) {
+                            DropdownMenuItem(text={Text("Recent chats")},onClick={recent=true;session.history.refresh();settings=false},leadingIcon={Icon(Icons.Rounded.History,null)},modifier=Modifier.testTag("talk-recent-chats"))
+                            DropdownMenuItem(text={Text("New chat")},onClick={session.newChat();draft=TextFieldValue();settings=false;onStart()},leadingIcon={Icon(Icons.Rounded.AddComment,null)})
+                            DropdownMenuItem(text={Text("Choose voice")},onClick={voices=true;settings=false},leadingIcon={Icon(Icons.Rounded.GraphicEq,null)},modifier=Modifier.testTag("talk-voice-picker"))
+                            if (!chatLayout) onDuplex?.let { open ->
+                                DropdownMenuItem(text={ Text("Duplex voice") },onClick={ settings=false; open() },
+                                    leadingIcon={ Icon(Icons.Rounded.RecordVoiceOver,null) },modifier=Modifier.testTag("talk-open-duplex"))
+                            }
+                            DropdownMenuItem(text={Text("Background work")},onClick={agentTasks=true;settings=false},leadingIcon={Icon(Icons.Rounded.Workspaces,null)})
+                            DropdownMenuItem(text={Text("Privacy")},onClick={privacy=true;settings=false},leadingIcon={Icon(Icons.Rounded.PrivacyTip,null)})
                         }
-                        DropdownMenuItem(text={Text("Background work")},onClick={agentTasks=true;settings=false},leadingIcon={Icon(Icons.Rounded.Workspaces,null)})
-                        DropdownMenuItem(text={Text("Privacy")},onClick={privacy=true;settings=false},leadingIcon={Icon(Icons.Rounded.PrivacyTip,null)})
                     }
                 }
                 AliflixIconButton(onClick=onClose,modifier=Modifier.testTag("talk-conversation-close").playerMeasured("player-full-close")) { Icon(if(playerOverlay)Icons.Rounded.CloseFullscreen else Icons.Rounded.Close,if(playerOverlay)"Return to player" else "Close conversation",tint=AliflixContentPrimary) }
             }
             val activeWork=missions.count{it.optString("status") in setOf("queued","running","waiting","needs_input","paused")}+downloads.count{it.stage !in setOf("Cancelled","Completed")}
-            if(activeWork>0)TextButton(onClick={agentTasks=true},modifier=Modifier.align(Alignment.End).testTag("talk-active-work")){
+            if(chatLayout && activeWork>0)TextButton(onClick={agentTasks=true},modifier=Modifier.align(Alignment.End).testTag("talk-active-work")){
                 Icon(Icons.Rounded.Workspaces,null,Modifier.size(16.dp));Spacer(Modifier.width(8.dp));Text("$activeWork active",fontSize=12.sp)
             }
             if(chatLayout) {
@@ -339,29 +346,20 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 val manyCards=state.cards.visible.size>=7
                 Box(anchor(Modifier.fillMaxWidth().weight(if(hasCards)1f else .56f).then(if(hasCards)Modifier.heightIn(min=if(manyCards)84.dp else 96.dp) else Modifier)),contentAlignment=Alignment.Center) {}
                 if(!hasCards)Spacer(Modifier.fillMaxWidth().weight(.28f))
-                if(state.phase in setOf("Reconnect", "Try again later", "Microphone permission", "Audio unavailable", "Opened elsewhere", "Reply unavailable")) {
-                    Text(
-                        state.connectionDetail.ifBlank { if (state.phase == "Reply unavailable") "Unavailable" else state.phase },
-                        color = AliflixContentSecondary,
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
-                    )
-                }
                 TalkTitleCards(state.cards.visible,::openTitle,Modifier.padding(bottom=8.dp),motion=motion,focusedKey=state.spokenCardKey,onBounds={key,bounds->cardBounds[key]=bounds;if(com.aliflix.app.BuildConfig.DEBUG)session.debugCardBounds[key]=bounds})
-                Row(Modifier.fillMaxWidth().padding(bottom=20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterHorizontally)) {
+                Row(Modifier.fillMaxWidth().padding(bottom=20.dp).testTag("talk-voice-controls"),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterHorizontally)) {
                     if(state.phase=="Reply unavailable")AliflixIconButton(onClick=session::retryLastMessage,modifier=Modifier.size(52.dp)) {
                         Icon(Icons.Rounded.Refresh,"Retry recommendations",tint=AliflixAccentSecondary)
                     }
-                    else if(idle)AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onStart()},modifier=Modifier.size(52.dp)) { Icon(Icons.Rounded.Refresh,"Retry connection",tint=AliflixAccentSecondary) }
-                    else AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.toggleMute()},modifier=Modifier.size(52.dp).testTag("talk-mute-toggle")) {
+                    else if(idle)AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);(duplex?.retry ?: onStart)()},modifier=Modifier.size(52.dp)) { Icon(Icons.Rounded.Refresh,"Retry connection",tint=AliflixAccentSecondary) }
+                    else AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);(duplex?.toggleMute ?: session::toggleMute)()},modifier=Modifier.size(52.dp).testTag("talk-mute-toggle").semantics { stateDescription=orbAppearance.label }) {
                         Icon(if(state.muted)Icons.Rounded.MicOff else Icons.Rounded.Mic,if(state.muted)"Unmute microphone" else "Mute microphone",tint=if(state.muted)AliflixAccentSecondary else AliflixContentPrimary)
                     }
-                    if(state.sending||state.phase=="Speaking") {
+                    if(duplex == null && (state.sending||state.phase=="Speaking")) {
                         AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);session.stopAnswer()},modifier=Modifier.size(52.dp).testTag("talk-voice-stop")) {
                             Icon(Icons.Rounded.Stop,"Stop",tint=AliflixAccentSecondary)
                         }
                     }
-                    AliflixIconButton(onClick={haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove);onClose()},modifier=Modifier.size(52.dp)) { Icon(if(playerOverlay)Icons.Rounded.CloseFullscreen else Icons.Rounded.CallEnd,if(playerOverlay)"Return to player" else "End conversation",tint=AliflixContentSecondary) }
                 }
             }
         }

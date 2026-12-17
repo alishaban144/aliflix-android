@@ -30,7 +30,10 @@ The answer resolves speaker, listener, owner, maker, target and blame separately
 
 New Talk clients advertise `voiceModelConfig` when asking the Worker for a session. The Worker selects Gemini Live 1 and mints a constrained token. `TALK_LIVE_MODEL` can switch new sessions back to Gemini 4 Live. Previous APKs still receive Gemini 4 Live. Both modes default to Fola for new clients and honor an existing voice preference. The same credential pool serves both modes and can move a reconnect to another project without closing Talk.
 
-The player opens an English Duplex call when the viewer taps Talk. Discover offers Duplex from its Talk menu. `/v1/talk/duplex` creates a short-lived Gemini interaction and negotiates WebRTC using one Worker credential. Microphone and speaker traffic then goes directly between the phone and Gemini. The player supplies the title and pause position at setup. The Scene & player controls button opens Live 1 for evidence and playback commands. [Google Live Interactions signaling](https://aistudio.google.com/docs/live-api/live-interactions#webrtc)
+Both normal Talk buttons start Gemini Live 1. Discover keeps its floating orb and the player keeps the draggable orb over the paused frame. The optional Duplex engine shares those controls. Switching back to Live 1 releases WebRTC capture before starting native audio for scene evidence and player commands. The Worker pins both stages of [WebRTC negotiation](https://aistudio.google.com/docs/live-api/live-interactions#webrtc) to one project.
+
+The original five secret bindings and numbered Cloudflare secrets `GEMINI_API_KEY_6` through `GEMINI_API_KEY_16` form one pool. Only populated, distinct values participate. Updating a secret affects new sessions without an APK change. Project selection, cooldowns and rotation stay in the Worker. Only a short-lived token or an SDP answer reaches Android.
+
 
 ## Catalogue search
 

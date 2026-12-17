@@ -117,3 +117,23 @@ it('routes Talk recommendations exclusively to gemini-4-live with standard 3 key
   expect(res.summary).toContain('Inception');
  });
 });
+
+it('exhausts eight distinct projects exactly once and keeps Live 1 and Fola through rotation', async () => {
+ await runInDurableObject(env.TALK_SESSIONS.getByName('pool-'+crypto.randomUUID()), async (_,state) => {
+  const keys = Array.from({length:8}, () => crypto.randomUUID());
+  const service = new TalkSession(state, {...env, CURSOR_SIGNING_SECRET:'test-only',
+   GEMINI_API_KEY:keys[0], GEMINI_API_KEY_SECONDARY:keys[1], GEMINI_API_KEY_TERTIARY:keys[2],
+   GEMINI_API_KEY_HYDROGEN_A:keys[3], GEMINI_API_KEY_HYDROGEN_B:keys[4],
+   GEMINI_API_KEY_6:keys[5], GEMINI_API_KEY_7:keys[6], GEMINI_API_KEY_8:keys[7],
+   GEMINI_API_KEY_10:' '+keys[0]+' '} as RecommendationEnv);
+  const fetcher=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>Response.json({name:'auth_tokens/ephemeral'}));
+  const first=await service.open(TalkContextSchema.parse({voiceModelConfig:true,voice:'Fola',companionVersion:23}));
+  for(let n=1;n<keys.length;n++) {
+   const next=await service.renew(first.session,'en',true);
+   expect(next).toMatchObject({model:'gemini-live-1',voice:'Fola',session:first.session,expires:first.expires});
+   expect(next).not.toHaveProperty('keySlot');
+  }
+  await expect(service.renew(first.session,'en',true)).rejects.toThrow('LIVE_UNAVAILABLE');
+  expect(fetcher.mock.calls.map(([,init])=>new Headers(init?.headers).get('x-goog-api-key')).sort()).toEqual(keys.sort());
+ });
+});

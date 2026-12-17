@@ -15,6 +15,16 @@ class TalkInputTurnGateTest {
   assertSame(last,decision.frames.single())
  }
  private fun frame(value:Int=0)=ByteArray(1024){value.toByte()}
+ @Test fun aShortInterruptionAllowsABreathThenReturnsToFastEndDetection() {
+  val gate = TalkInputTurnGate()
+  repeat(3) { assertFalse(gate.accept(frame(9), .98f, false, outputActive=true).start) }
+  assertTrue(gate.accept(frame(9), .98f, false, outputActive=true).start)
+  repeat(6) { gate.accept(frame(9), .98f, false, endSilenceMs=500) }
+  repeat(30) { assertFalse(gate.accept(frame(), 0f, false, endSilenceMs=500).end) }
+  repeat(30) { assertFalse(gate.accept(frame(9), .98f, false, endSilenceMs=500).start) }
+  repeat(15) { assertFalse(gate.accept(frame(), 0f, false, endSilenceMs=500).end) }
+  assertTrue(gate.accept(frame(), 0f, false, endSilenceMs=500).end)
+ }
  @Test fun silenceAndEchoNeverOpenAnActivityEvenDuringLongOutput(){
   val gate=TalkInputTurnGate()
   repeat(6000){assertFalse(gate.accept(frame(),0f,false).start)}

@@ -229,8 +229,13 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     snapshot.optInt("episode", 0).takeIf { it in 1..10000 }?.let { put("episode", it) }
                 }
         }
+        if (talkCreated) talkVoice.cancelPlayerPreparation()
         closeTalk(keepTransport = false)
         duplexTalk = viewing ?: JSONObject()
+    }
+
+    internal fun closeDuplexTalk() {
+        duplexTalk = null
     }
 
     private fun closeTalk(keepTransport: Boolean) {
@@ -769,7 +774,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 NativePlayerScreen(
                     sceneRange = sceneRange,
                     previewSurface = video,
-                    onTalk = { if(talkVisible)closeTalk()else openDuplexTalk() },
+                    onTalk = { if (duplexTalk != null) duplexTalk = null else if (talkVisible) closeTalk() else openTalk() },
                     onWatchTogether = {
                         if (isActiveLocalMedia()) return@NativePlayerScreen
                         if (ui.external) ui = ui.copy(message = "Stop casting to start Watch Together")
@@ -904,27 +909,26 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     onOverlayVisibilityChanged = { captionGestureBlocked = it },
                 )
                 val talkMotion=com.aliflix.app.ui.common.rememberMobileMotionEnabled()&&com.aliflix.app.ui.common.rememberMobileResumed()
-                if (ui.ready || talkVisible) {
+                val showOrb = talkVisible || duplexTalk != null
+                if (ui.ready || showOrb) {
+                    val duplex = duplexTalk?.let { viewing ->
+                        com.aliflix.app.talk.rememberDuplexAudio(answer = { sdp, previous, rotate ->
+                            talkVoice.duplexAnswer(sdp, viewing.takeIf { it.has("title") }, previous, rotate)
+                        }) {
+                            closeDuplexTalk()
+                            openTalk()
+                        }
+                    }
                     val flight = updateTransition(
-                        if (talkVisible) EnterExitState.Visible else EnterExitState.PreEnter,
+                        if (showOrb) EnterExitState.Visible else EnterExitState.PreEnter,
                         label = "player-talk-visibility",
                     )
                     val settled = flight.currentState == flight.targetState && !flight.isRunning
-                    com.aliflix.app.talk.TalkPlayerBubble(talkVoice,onStart=::openTalk,onClose=::closeTalk,tracker=talkTouches,
+                    com.aliflix.app.talk.TalkPlayerBubble(talkVoice, onStart=::openTalk,
+                        onClose={ if (duplexTalk != null) closeDuplexTalk() else closeTalk() }, tracker=talkTouches,
                         orbTransition=com.aliflix.app.talk.playerOrbTransition(flight,talkMotion),
                         videoBounds=talkVideoBounds, captionBounds=talkCaptionBounds,
-                        opened=talkVisible, settledClosed=!talkVisible && settled, onDuplex=::openDuplexTalk)
-                }
-                duplexTalk?.let { viewing ->
-                    androidx.compose.ui.window.Dialog(onDismissRequest = { duplexTalk = null }) {
-                        com.aliflix.app.talk.TalkDuplexScreen(
-                            viewing = viewing.takeIf { it.has("title") },
-                            answer = { talkVoice.duplexAnswer(it, viewing.takeIf { it.has("title") }) },
-                            onClose = { duplexTalk = null },
-                            onSceneControls = { duplexTalk = null; openTalk() },
-                            autoStart = true,
-                        )
-                    }
+                        opened=showOrb, settledClosed=!showOrb && settled, onDuplex=::openDuplexTalk, duplex=duplex)
                 }
             } }
         }, FrameLayout.LayoutParams(-1, -1))

@@ -51,3 +51,14 @@ describe('contextual conversation protocol',()=>{
   expect(initial).not.toContain('latest typed or spoken question language');
  });
 });
+
+it('answers interruptions that contain a new request in both spoken modes', () => {
+ for (const activePlayer of [undefined, { id:1, type:'movie' }]) {
+  const setup=liveSetup(TalkContextSchema.parse({companionVersion:23,voiceModelConfig:true,recentProgress:[],activePlayer}), 'gemini-live-1');
+  expect(setup.realtimeInputConfig.activityHandling).toBe('START_OF_ACTIVITY_INTERRUPTS');
+  expect(setup.systemInstruction.parts[0].text).toContain('answer the newest request directly');
+  expect(setup.systemInstruction.parts[0].text).not.toContain('If interrupted or told to stop');
+  const wait=setup.tools[0].functionDeclarations.find(tool=>tool.name==='wait_for_user');
+  expect(wait?.description).toContain('standalone request');
+ }
+});

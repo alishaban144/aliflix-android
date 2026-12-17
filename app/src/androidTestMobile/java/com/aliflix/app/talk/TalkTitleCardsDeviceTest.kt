@@ -44,7 +44,7 @@ class TalkTitleCardsDeviceTest {
             compose.onNodeWithTag("talk-orb").assertIsDisplayed()
             compose.onNodeWithTag("talk-title-movie:27205").assertIsDisplayed()
             val orb=compose.onNodeWithTag("talk-orb").fetchSemanticsNode().boundsInRoot
-            val controls=compose.onNodeWithContentDescription("End conversation").fetchSemanticsNode().boundsInRoot
+            val controls=compose.onNodeWithTag("talk-voice-controls").fetchSemanticsNode().boundsInRoot
             for(title in titles) {
                 val card=compose.onNodeWithTag("talk-title-${title.key}").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 assertTrue("Each card must sit below the orb",card.top>=orb.bottom)
@@ -138,7 +138,7 @@ class TalkTitleCardsDeviceTest {
             compose.waitForIdle()
             compose.onNodeWithTag("talk-orb").assertIsDisplayed()
             val orb = compose.onNodeWithTag("talk-orb").fetchSemanticsNode().boundsInRoot
-            val controls = compose.onNodeWithContentDescription("End conversation").fetchSemanticsNode().boundsInRoot
+            val controls = compose.onNodeWithTag("talk-voice-controls").fetchSemanticsNode().boundsInRoot
             val minCardHeight = 100f * InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
             for (card in eightCards) {
                 val bounds = compose.onNodeWithTag("talk-title-${card.key}").assertIsDisplayed().fetchSemanticsNode().boundsInRoot

@@ -27,6 +27,7 @@ import kotlin.math.sqrt
 
 internal data class TalkLine(val role: String, val text: String, val sources: List<TalkReference> = emptyList(),val stopped:Boolean=false,val titles:List<TalkTitleCard> = emptyList())
 internal data class TalkReference(val title: String, val url: String, val license: String)
+internal data class DuplexAnswerResult(val answer: String, val session: String?)
 internal class TalkHttpException(val status:Int,val code:String):IllegalStateException("$code (HTTP $status)")
 internal fun talkFailureIsLimited(error:Throwable)=error is TalkHttpException&&error.status==429 || error.message=="Limited"
 internal fun talkConnectionDetail(error:Throwable)=when((error as? TalkHttpException)?.code) {
@@ -942,6 +943,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if (lease !== preparingRoute) lease?.close()
     }
     @Volatile private var outputEnergy = 0.0
+    @Volatile private var renderGain = 1.0
     @Volatile private var outputProsody = TalkVoiceProsody.SILENT
     private val outputEnvelope=TalkOutputEnvelope()
     internal fun currentOutputProsody(): TalkVoiceProsody = if (speaking) outputProsody else TalkVoiceProsody.SILENT
@@ -1284,17 +1286,35 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             try { return post("session", JSONObject().put("context", value)) }
             catch(error: TalkHttpException) {
                 if(error.status!=400 || error.code!="INVALID_REQUEST" || version<=17)throw error
-                if(value.remove("voiceModelConfig")==null)value.put("companionVersion",--version)
+                value.put("companionVersion",--version)
             }
         }
     }
     private val accountSnapshots by lazy{com.aliflix.app.account.AccountLocalSnapshotStore(context)}
 
-    internal suspend fun duplexAnswer(offer: String, viewing: JSONObject?): String {
-        val answer = post("duplex", JSONObject().put("offer", offer).put("voice", state.value.voice)
-            .apply { viewing?.let { put("viewing", it) } }, timeout = 17_000)
-        check(answer.getString("model") == "gemini-live-duplex-1")
-        return answer.getString("answer")
+    internal suspend fun duplexAnswer(
+        offer: String,
+        viewing: JSONObject?,
+        session: String? = null,
+        rotateProject: Boolean = false,
+    ): DuplexAnswerResult {
+        val body = JSONObject()
+            .put("offer", offer)
+            .put("voice", state.value.voice)
+            .apply {
+                viewing?.let { put("viewing", it) }
+                if (rotateProject && !session.isNullOrBlank()) {
+                    put("session", session)
+                    put("rotateProject", true)
+                }
+            }
+        val answer = post("duplex", body, timeout = 20_000)
+        val model = answer.optString("model")
+        check(model == "gemini-live-duplex-1") { "Unexpected Duplex model" }
+        return DuplexAnswerResult(
+            answer = answer.getString("answer"),
+            session = answer.optString("session").takeIf { it.isNotBlank() },
+        )
     }
     private fun accountTicket()=com.aliflix.app.recommendation.AskAccountTicket(FirebaseAuth.getInstance().currentUser?.uid?:"guest",accountSnapshots.activeScope,accountSnapshots.scopeRevision).also{
         it.requireCurrent(it);if(it.owner!=sessionOwner)throw CancellationException("Account changed")
@@ -1732,7 +1752,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     pending -> "Thinking"
                     muted && !it.textMode -> "Muted"
                     else -> "Listening"
-                },provider="gemini-4-live · ${it.voice}",connectionDetail="")}
+                },provider="${ephemeral?.optString("model").orEmpty()} · ${it.voice}",connectionDetail="")}
                 if(pending&&!remoteSpeechActive)answerDeadline.awaiting(if(pendingToolReply!=null)chatAnswerTimeoutMs(12000) else chatAnswerTimeoutMs(45000))
                 val changedVoice=pendingVoiceAcknowledgement
                 if(changedVoice!=null){
@@ -2933,7 +2953,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val recentlySpeaking=speaking||(lastSpeakingAt>0L&&SystemClock.elapsedRealtime()-lastSpeakingAt<350L)
             inputTurns.accept(frame,probability,echo,outputActive=recentlySpeaking&&!ownedFixture,
                 endSilenceMs=if(conversationContext.has("activePlayer")) PLAYER_END_SILENCE_MS else if(inputTurns.isNoisyEnvironment)420 else 500,
-                outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy else 0.0)
+                outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy * renderGain else 0.0)
         }
         val activeNow=inputTurns.active
         if(state.value.userSpeaking!=activeNow)update{it.copy(userSpeaking=activeNow)}
@@ -3218,6 +3238,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
         outputPump=scope.launch(Dispatchers.IO) {
             var diagnosticAt=0L
+            var nextVolumeRead = 0L
+            val stream = talkPlaybackAttributes(usesCommunicationAudio).volumeControlStream
             val health=TalkOutputHealth()
             try { while(isActive&&permitted&&ticket==epoch) {
                 delay(20)
@@ -3231,6 +3253,27 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val rendered=track.playbackHeadPosition.toLong() and 0xffffffffL
                 val prosody=outputEnvelope.prosodyAt(rendered)
                 outputProsody=prosody
+                val now = SystemClock.elapsedRealtime()
+                if (speaking && now >= nextVolumeRead) {
+                    nextVolumeRead = now + 500
+                    renderGain = runCatching {
+                        val device = when (track.routedDevice?.type) {
+                            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                            AudioDeviceInfo.TYPE_WIRED_HEADSET -> AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                            AudioDeviceInfo.TYPE_HDMI -> AudioDeviceInfo.TYPE_HDMI
+                            AudioDeviceInfo.TYPE_USB_DEVICE -> AudioDeviceInfo.TYPE_USB_DEVICE
+                            AudioDeviceInfo.TYPE_USB_HEADSET -> AudioDeviceInfo.TYPE_USB_HEADSET
+                            AudioDeviceInfo.TYPE_HEARING_AID -> AudioDeviceInfo.TYPE_HEARING_AID
+                            AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioDeviceInfo.TYPE_BLE_HEADSET
+                            AudioDeviceInfo.TYPE_BLE_SPEAKER -> AudioDeviceInfo.TYPE_BLE_SPEAKER
+                            else -> AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        talkRenderGain(manager.getStreamVolumeDb(stream, manager.getStreamVolume(stream), device))
+                    }.getOrDefault(1.0)
+                }
                 outputEnergy=prosody.rms.toDouble()
                 val attention=if(speaking)spokenAttention?.cardAt(rendered)else null
                 if(attention!=state.value.spokenCardKey)update{it.copy(spokenCardKey=attention)}

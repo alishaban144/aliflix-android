@@ -63,7 +63,7 @@ class Talk185JourneyDeviceTest {
    delay(1100);if(android.os.Build.VERSION.SDK_INT>=33)automation.clearCache()
    val root=requireNotNull(automation.rootInActiveWindow);val nodes=all(root);val screen=bounds(root)
    val orb=bounds(nodes.single{it.contentDescription?.startsWith("Aliflix voice:")==true})
-   val end=bounds(nodes.first{it.contentDescription=="End conversation"})
+   val end=bounds(nodes.first{it.contentDescription in setOf("Mute microphone","Unmute microphone","Retry connection","Retry recommendations")})
    assertTrue(screen.contains(orb));assertTrue(screen.contains(end));assertFalse(Rect.intersects(orb,end))
    assertTrue(orb.width()>=128*i.targetContext.resources.displayMetrics.density*.9f)
    val visible=voice.state.value.cards.visible

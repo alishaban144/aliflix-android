@@ -20,6 +20,7 @@ internal class TalkInputTurnGate {
     private var voicedMs = 0
     private var quietMs = 0
     private var activeMs = 0
+    private var interruptedOutput = false
     private var echoCooldownMs = 0
     private var noiseFloor = 0.0015
     private var turnSpeechRms = 0.0
@@ -127,6 +128,7 @@ internal class TalkInputTurnGate {
             voicedMs = if (near && !echo) voicedMs + ms else 0
             if (voicedMs < (if (outputActive) 128 else 96)) return Decision()
             active = true
+            interruptedOutput = outputActive
             quietMs = 0
             voicedMs = 0
             activeMs = 0
@@ -159,7 +161,11 @@ internal class TalkInputTurnGate {
             quietMs += ms
         }
 
-        if (quietMs >= endSilenceMs || activeMs >= maxTurnMs) {
+        // Yield at speech onset, but allow a breath after a short interruption
+        // ("Wait ... change that to green") before requesting a new answer.
+        val speechMs = activeMs - quietMs
+        val pause = if (interruptedOutput && speechMs < 800) maxOf(endSilenceMs, 1_056) else endSilenceMs
+        if (quietMs >= pause || activeMs >= maxTurnMs) {
             val retainLastFrame = near && !echo
             active = false
             quietMs = 0
@@ -181,6 +187,7 @@ internal class TalkInputTurnGate {
     @Synchronized
     fun reset() {
         active = false
+        interruptedOutput = false
         voicedMs = 0
         quietMs = 0
         activeMs = 0

@@ -53,8 +53,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.aliflix.app.ui.theme.AliflixAccentSecondary
 import kotlin.math.roundToInt
@@ -62,14 +60,15 @@ import kotlin.math.roundToInt
 @Composable internal fun TalkPlayerBubble(session: TalkVoiceSession, onStart: () -> Unit, onClose: () -> Unit, orbTransition: Modifier = Modifier,
     tracker: com.aliflix.app.ui.discover.DiscoverTouchTracker = remember { com.aliflix.app.ui.discover.DiscoverTouchTracker() },
     videoBounds: Rect? = null, captionBounds: Rect? = null,
-    opened: Boolean = true, settledClosed: Boolean = false, onDuplex: (() -> Unit)? = null) {
+    opened: Boolean = true, settledClosed: Boolean = false, onDuplex: (() -> Unit)? = null, duplex: DuplexAudio? = null) {
     fun Modifier.measured(key: String): Modifier = if (!com.aliflix.app.BuildConfig.DEBUG) this else onGloballyPositioned {
         session.debugCardBounds[key] = it.findRootCoordinates().localBoundingBoxOf(it, clipBounds = false)
     }
-    val state by rememberTalkPresentation(session)
+    val liveState by rememberTalkPresentation(session)
+    val state = duplex?.presentation(liveState) ?: liveState
     var controls by rememberSaveable { mutableStateOf(false) }
     val typing = state.textMode
-    val connected = session.playerVoiceReady()
+    val connected = duplex?.ready ?: session.playerVoiceReady()
     val draft = rememberSaveable(state.conversationId, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var dragX by rememberSaveable { mutableFloatStateOf(0f) }
     var dragY by rememberSaveable { mutableFloatStateOf(0f) }
@@ -146,7 +145,7 @@ import kotlin.math.roundToInt
     fun dismissComposer() { focus.clearFocus(); keyboard?.hide() }
     fun returnToVoice() {
         dismissComposer()
-        if(state.textMode || state.muted) { session.usePlayerVoice(); onStart() }
+        if(state.textMode) { session.usePlayerVoice(); onStart() }
     }
     fun send() {
         val text = draft.value.text.trim()
@@ -279,14 +278,28 @@ import kotlin.math.roundToInt
                         val compactComposer=typing&&LocalConfiguration.current.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
                             if(compactComposer)composer(Modifier.weight(1f),true)
-                            if(activity==TalkOrbActivity.UNAVAILABLE)
-                                ScenePaletteButton(Icons.Rounded.Refresh,"Reconnect",onClick=onStart)
-                            if (!typing) onDuplex?.let { open ->
-                                ScenePaletteButton(Icons.Rounded.RecordVoiceOver, "Duplex voice", Modifier.testTag("talk-player-duplex"), onClick = open)
-                            }
-                            ScenePaletteButton(if(typing)Icons.Rounded.GraphicEq else Icons.Rounded.Keyboard,
-                                if(typing)"Voice conversation" else "Type",Modifier.measured("player-type").semantics { selected=typing },active=typing) {
-                                if(typing) returnToVoice() else { session.setTextMode(true); onStart() }
+                            if (activity == TalkOrbActivity.UNAVAILABLE)
+                                ScenePaletteButton(Icons.Rounded.Refresh, "Reconnect", onClick=duplex?.retry ?: onStart)
+                            else if (!typing)
+                                ScenePaletteButton(if (state.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                    if (state.muted) "Unmute microphone" else "Mute microphone", active=state.muted,
+                                    onClick=duplex?.toggleMute ?: session::toggleMute)
+                            if (duplex != null) {
+                                ScenePaletteButton(Icons.Rounded.GraphicEq, "Live 1 & tools", Modifier.semantics { stateDescription=appearance.label }) {
+                                    controls = false
+                                    duplex.switchToLive()
+                                }
+                            } else {
+                                if (!typing && onDuplex != null) {
+                                    ScenePaletteButton(Icons.Rounded.RecordVoiceOver, "Duplex voice", Modifier.testTag("talk-player-duplex")) {
+                                        controls = false
+                                        onDuplex()
+                                    }
+                                }
+                                ScenePaletteButton(if(typing)Icons.Rounded.GraphicEq else Icons.Rounded.Keyboard,
+                                    if(typing)"Voice conversation" else "Type",Modifier.measured("player-type").semantics { selected=typing },active=typing) {
+                                    if(typing) returnToVoice() else { session.setTextMode(true); onStart() }
+                                }
                             }
                             ScenePaletteButton(Icons.Rounded.Close,"Close Talk",Modifier.measured("player-close")) { dismissComposer();onClose() }
                         }

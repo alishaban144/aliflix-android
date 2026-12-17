@@ -1,10 +1,10 @@
 import {waitUntil} from 'cloudflare:workers';
-import {estimateGeminiInput,geminiCooldown} from './geminiQuota';
+import {estimateGeminiInput,geminiCooldown,isGeminiApiKeyError} from './geminiQuota';
 import type { RecommendationEnv, SecretBindings } from './types';
 
-export type GeminiKeySlot = 'primary' | 'secondary' | 'tertiary' | 'hydrogen-a' | 'hydrogen-b';
+export type GeminiKeySlot = 'primary' | 'secondary' | 'tertiary' | 'hydrogen-a' | 'hydrogen-b' | `project-${number}`;
 type GeminiCredentials = Pick<SecretBindings, 'GEMINI_API_KEY' | 'GEMINI_API_KEY_SECONDARY' | 'GEMINI_API_KEY_TERTIARY' |
- 'GEMINI_API_KEY_HYDROGEN_A' | 'GEMINI_API_KEY_HYDROGEN_B'> & Partial<Pick<RecommendationEnv,'TALK_SESSIONS'|'GEMINI_FREE_TIER_MODE'|'GEMINI_FREE_TIER_RPM'|'GEMINI_FREE_TIER_TPM'>>;
+ 'GEMINI_API_KEY_HYDROGEN_A' | 'GEMINI_API_KEY_HYDROGEN_B' | `GEMINI_API_KEY_${number}`> & Partial<Pick<RecommendationEnv,'TALK_SESSIONS'|'GEMINI_FREE_TIER_MODE'|'GEMINI_FREE_TIER_RPM'|'GEMINI_FREE_TIER_TPM'>>;
 type Key = { slot: GeminiKeySlot; value: string };
 type Cooling = { until: number; status: number };
 type GeminiRequestInit=RequestInit & {geminiInputTokens?:number};
@@ -16,15 +16,30 @@ function keys(env: GeminiCredentials): Key[] {
   ['hydrogen-a', env.GEMINI_API_KEY_HYDROGEN_A], ['hydrogen-b', env.GEMINI_API_KEY_HYDROGEN_B],
  ] as const)
   if (value?.trim() && !result.some(key => key.value === value.trim())) result.push({ slot, value: value.trim() });
+ // Numbered Worker secrets can be added independently of the APK. Slot
+ // names are stable across gaps, removals and credential replacements.
+ for (let n = 6; n <= 16; n++) {
+  const value = env[`GEMINI_API_KEY_${n}`]?.trim();
+  if (value && !result.some(key => key.value === value)) result.push({ slot: `project-${n}`, value });
+ }
  return result;
 }
 export const hasGeminiCredentials = (env: GeminiCredentials) => keys(env).length > 0;
 export const configuredGeminiSlots = (env:GeminiCredentials)=>keys(env).map(key=>key.slot);
 const canRotateProject = (status: number) => [401, 403, 408, 429].includes(status) || status >= 500;
+const shouldRotateResponse = async (response: Response) => canRotateProject(response.status) || await isGeminiApiKeyError(response);
 
 export function rotateGeminiCandidates<T>(candidates: T[]): T[] {
  const start=candidates.length>1 ? Math.floor(Math.random()*candidates.length) : 0;
  return [...candidates.slice(start),...candidates.slice(0,start)];
+}
+export function spreadGeminiCandidates<T>(candidates: T[]): T[] {
+ const result = [...candidates];
+ for (let index = 0; index < result.length - 1; index++) {
+  const pick = index + Math.floor(Math.random() * (result.length - index));
+  [result[index], result[pick]] = [result[pick], result[index]];
+ }
+ return result;
 }
 export function redactGeminiKeys(env: GeminiCredentials, text: string) {
  for (const key of keys(env)) text = text.replaceAll(key.value, '[key]');
@@ -36,7 +51,7 @@ export function redactGeminiKeys(env: GeminiCredentials, text: string) {
 // module globals, and a quota error for embeddings does not disable voice.
 async function healthRequest(key: Key, url: string) {
  const path = new URL(url).pathname;
- const family = path.match(/\/models\/([^/:]+)/)?.[1] || (path.startsWith('/v1beta/interactions') ? 'live-duplex' : path.includes('/auth_tokens') ? 'live-token' : 'live-stream');
+ const family = path.match(/\/models\/([^/:]+)/)?.[1] || (path.startsWith('/v1beta/interactions') ? 'live-duplex-v2' : path.includes('/auth_tokens') ? 'live-token' : 'live-stream');
  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key.value));
  const id = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
  return new Request(`https://aliflix-provider-health.invalid/gemini/${family}/${id}`);
@@ -94,7 +109,7 @@ export async function geminiProjectRequest(env: GeminiCredentials, url: string, 
   }finally{
    if(quota&&lease)await quota.releaseGeminiBudget(owner,scope,lease).catch(()=>undefined);
   }
-  if (!canRotateProject(response.status)) return { response, keySlot: key.slot };
+  if (!(await shouldRotateResponse(response))) return { response, keySlot: key.slot };
   const blocked=health?await cool(health,response):undefined;
   if(quota&&blocked)await quota.blockGeminiBudget(owner,scope,blocked.until,blocked.status);
   if (index === candidates.length - 1) return { response, keySlot: key.slot };
@@ -136,7 +151,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
  hedgeDelayMs = 650,
 ): Promise<GeminiGenerationResult<T>> {
  const eligible = configuredGeminiSlots(env).filter(slot => !excluded.includes(slot));
- const slots = rotateGeminiCandidates(eligible);
+ const slots = spreadGeminiCandidates(eligible);
  const requestInit = {...init, geminiInputTokens: init.geminiInputTokens ?? estimateGeminiInput(init.body)};
  if (slots.length <= 1) {
   const {response, keySlot} = await geminiProjectRequest(env, url, requestInit, slots[0], excluded);
@@ -160,7 +175,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
     const {response, keySlot} = await geminiProjectRequest(env, url, {...requestInit, signal}, slot);
     signal.throwIfAborted();
     if (!response.ok) {
-     if (canRotateProject(response.status)) {
+     if (await shouldRotateResponse(response)) {
       failures.push({response, controller, provider: keySlot !== undefined});
       continue;
      }

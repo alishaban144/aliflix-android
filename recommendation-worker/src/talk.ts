@@ -57,7 +57,7 @@ export async function talkRoute(request:Request,env:RecommendationEnv):Promise<R
    // Shared networks must not freeze after connection starts/cancellations.
    // The per-minute identity limiter and overall daily budget still apply.
    if(!await env.TALK_SESSIONS.getByName('quota:global').reserve(1,TALK_DAILY_SESSION_LIMIT))return json({error:'DAILY_LIMIT',retryAt:(Math.floor(Date.now()/DAY)+1)*DAY},429);
-   return json(offer?await answerDuplexOffer(env,offer):await user.open(context!));
+   return json(offer?await user.duplex(offer):await user.open(context!));
   }
   if(path.endsWith('/renew')){
    const b=z.object({session:z.string().uuid(),responseLanguage:z.string().regex(/^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/).optional(),rotateProject:z.boolean().optional()}).strict().parse(bodyRaw);
@@ -87,6 +87,7 @@ export async function talkRoute(request:Request,env:RecommendationEnv):Promise<R
 }
 type TalkSelection={tmdbId:number;mediaType:'movie'|'tv';title:string;originalTitle?:string;year?:string;posterPath?:string};
 type Session={keySlot?:GeminiKeySlot;keyFailures?:GeminiKeySlot[];keyCooldowns?:Partial<Record<GeminiKeySlot,number>>;projectRotations?:number;context:TalkContext;expires:number;calls:number;searches:number;grants:string[];renewals?:number;sceneCalls?:number;selection?:TalkSelection[];recommendationRequest?:string;recommendationCollection?:RecommendationResult[];recommendationQuery?:string;recommendationAnchors?:Array<{tmdbId:number;mediaType:"movie"|"tv";title:string}>};
+type DuplexSession={usedSlots:GeminiKeySlot[];expires:number};
 export class TalkSession extends DurableObject<RecommendationEnv> {
  private storyJobs=new Map<string,Promise<Record<string,unknown>>>();
  private storySourceJobs=new Map<string,Promise<StorySources>>();
@@ -193,6 +194,27 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   // A new player/text connection must not invalidate another in-flight session.
   this.ctx.storage.sql.exec("DELETE FROM memory WHERE key LIKE 'live:%' AND key NOT IN (SELECT key FROM memory WHERE key LIKE 'live:%' ORDER BY expires DESC, rowid DESC LIMIT 8)");
   await this.ctx.storage.setAlarm(expires);return {...token,session};}
+ async duplex(offer:z.infer<typeof DuplexOfferSchema>) {
+  const now=Date.now();
+  if(offer.rotateProject) {
+   const session=offer.session;
+   const state=session?this.read<DuplexSession>('duplex:'+session):undefined;
+   if(!session||!state||state.expires<now+5000)throw Error('SESSION_EXPIRED');
+   const {keySlot,...result}=await answerDuplexOffer(this.env,offer,state.usedSlots);
+   const latest=this.read<DuplexSession>('duplex:'+session);
+   if(!latest)throw Error('SESSION_EXPIRED');
+   const usedSlots=keySlot&&!latest.usedSlots.includes(keySlot)?[...latest.usedSlots,keySlot]:latest.usedSlots;
+   this.put('duplex:'+session,{usedSlots,expires:latest.expires} satisfies DuplexSession,latest.expires);
+   return {...result,session};
+  }
+  const {keySlot,...result}=await answerDuplexOffer(this.env,offer);
+  const session=crypto.randomUUID(),expires=now+10*MINUTE;
+  this.ctx.storage.sql.exec('DELETE FROM memory WHERE expires<?',now);
+  this.put('duplex:'+session,{usedSlots:keySlot?[keySlot]:[],expires} satisfies DuplexSession,expires);
+  this.ctx.storage.sql.exec("DELETE FROM memory WHERE key LIKE 'duplex:%' AND key NOT IN (SELECT key FROM memory WHERE key LIKE 'duplex:%' ORDER BY expires DESC, rowid DESC LIMIT 8)");
+  await this.ctx.storage.setAlarm(expires);
+  return {...result,session};
+ }
  async renew(session:string,responseLanguage?:string,rotateProject=false){
   const state=this.read<Session>('live:'+session);if(!state||state.expires<Date.now()+10000)throw Error('SESSION_EXPIRED');
   const now=Date.now();

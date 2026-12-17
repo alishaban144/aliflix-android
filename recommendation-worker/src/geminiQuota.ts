@@ -40,6 +40,7 @@ type GeminiErrorBody = {
   message?: string;
   details?: Array<{
    '@type'?:string;
+   reason?:string;
    retryDelay?:string;
    violations?:Array<{quotaId?:string;quotaMetric?:string;description?:string}>;
   }>;
@@ -72,12 +73,28 @@ export async function readGeminiError(response:Response):Promise<GeminiErrorBody
  if (detail && typeof detail === 'object') return detail as GeminiErrorBody;
 }
 
+function geminiErrorSummary(error:GeminiErrorBody['error']){
+ return [
+  error?.status,
+  error?.message,
+  ...(error?.details||[]).flatMap(d=>[d.reason,...(d.violations||[]).map(v=>[v.quotaId,v.quotaMetric,v.description].join(' '))]),
+ ].filter(Boolean).join(' ');
+}
+
+export async function isGeminiApiKeyError(response:Response):Promise<boolean> {
+ if(response.status!==400)return false;
+ const error=(await readGeminiError(response.clone()))?.error;
+ return /API_KEY_INVALID|API key not valid|API key expired/i.test(geminiErrorSummary(error));
+}
+
 export async function geminiCooldown(response:Response,now=Date.now()){
  const error=(await readGeminiError(response.clone()))?.error;
- const daily=response.status===429&&/per.?day|daily/i.test([error?.message,...(error?.details||[]).flatMap(d=>(d.violations||[]).map(v=>[v.quotaId,v.quotaMetric,v.description].join(' ')))].join(' '));
+ const summary=geminiErrorSummary(error);
+ const daily=response.status===429&&/per.?day|daily/i.test(summary);
+ const keyRejected=response.status===400&&/API_KEY_INVALID|API key not valid|API key expired/i.test(summary);
  const retry=response.headers.get('retry-after');
  const header=retry&&/^\d+(?:\.\d+)?$/.test(retry)?Number(retry):retry?(Date.parse(retry)-now)/1000:0;
  const info=Math.max(0,...(error?.details||[]).map(d=>Number(/^(\d+(?:\.\d+)?)s$/.exec(d.retryDelay||'')?.[1])||0));
- const fallback=response.status===429?60:[401,403].includes(response.status)?300:response.status>=500?30:2;
- return {until:daily?nextPacificMidnight(now):now+Math.min(3600,Math.max(1,header||0,info||0,header||info?0:fallback))*1000,status:response.status};
+ const fallback=response.status===429?60:[401,403].includes(response.status)||keyRejected?300:response.status>=500?30:2;
+ return {until:daily?nextPacificMidnight(now):now+Math.min(3600,Math.max(1,header||0,info||0,header||info?0:fallback))*1000,status:keyRejected?403:response.status};
 }

@@ -42,7 +42,8 @@ class TalkGeminiLiveAcceptanceDeviceTest {
       .put("firstRenderedAudioMs",session.debugFirstAudioAt-began)
     if(index==4){
      val interruptions=session.debugInterruptions
-     withContext(Dispatchers.Main){session.debugInjectUtterance(File(context.getExternalFilesDir(null),"talk-validation/question-en.pcm").readBytes())}
+     // Keep the interruption reply independent of catalogue or research availability.
+     withContext(Dispatchers.Main){session.debugInjectUtterance(File(context.getExternalFilesDir(null),"talk-validation/stress-barge-en.pcm").readBytes())}
      withTimeout(12000){while(session.debugInterruptions<=interruptions)delay(20)}
      item.put("nativeBargeIn",true)
     }
@@ -51,7 +52,8 @@ class TalkGeminiLiveAcceptanceDeviceTest {
     item.put("totalMs",android.os.SystemClock.elapsedRealtime()-began).put("answer",answer).put("renderedSamples",session.debugRenderedSamples)
     receipts.put(item)
     File(context.getExternalFilesDir(null),"talk-validation/gemini-live1-stress-turns.json").writeText(receipts.toString(2))
-    assertTrue("Expected substantive native output transcription: $answer",answer.length>20)
+    if(index==4)assertTrue("Expected the spoken interruption to take over: $answer",answer.contains("comet",true))
+    else assertTrue("Expected substantive native output transcription: $answer",answer.length>20)
     if(index==0){assertTrue(answer.lowercase().let{ "jack" in it && ("1921" in it||"photograph" in it) });assertFalse(answer.contains("permission",true));assertFalse("Incorrect survivor/driver: $answer",answer.contains("driven by Dick Hallorann",true));assertFalse(answer.contains("Hallorann drives",true))}
     if(index==1)assertTrue(answer.lowercase().let{"photograph" in it||"photo" in it||"1921" in it})
     if(index==6||index==9)for(leak in listOf("Mikkel is Michael","Mikkel becomes Michael","Michael Kahnwald is Mikkel","Jonas is Adam"))assertFalse("Future-episode leakage: $answer",answer.contains(leak,true))

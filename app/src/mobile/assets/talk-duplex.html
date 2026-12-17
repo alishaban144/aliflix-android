@@ -15,14 +15,18 @@
     function stop(complete = true) {
         if (stopped) return;
         stopped = true;
+        try { AliflixDuplex.speaking(false); } catch {}
         mic?.getTracks().forEach(track => track.stop());
+        peer?.getSenders().forEach(sender => sender.track?.stop());
+        peer?.getReceivers().forEach(receiver => receiver.track?.stop());
+        try { audio.pause(); } catch {}
         audio.srcObject = null;
         transcriptSources.clear();
         const channel = events?.readyState === 'open' ? events : remoteEvents;
         if (complete && channel?.readyState === 'open') {
             try {
                 channel.send(JSON.stringify({event_type: 'interaction.complete'}));
-                setTimeout(() => peer?.close(), 150);
+                setTimeout(() => peer?.close(), 80);
                 return;
             } catch { /* The other peer already disconnected. */ }
         }
@@ -45,6 +49,7 @@
                 return;
             }
             mic = stream;
+            mute(AliflixDuplex.initiallyMuted());
             peer = new RTCPeerConnection();
             for (const track of mic.getAudioTracks()) peer.addTrack(track, mic);
             peer.ontrack = event => {
@@ -78,7 +83,17 @@
                 try { event = JSON.parse(data); } catch { return; }
                 const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
                 switch (event.event_type) {
+                    case 'output.audio.start':
+                        AliflixDuplex.speaking(true);
+                        break;
+                    case 'output.audio.stop':
+                        AliflixDuplex.speaking(false);
+                        break;
+                    case 'interaction.status_update':
+                        if (event.status === 'idle') AliflixDuplex.speaking(false);
+                        break;
                     case 'output.transcript.start':
+                        if (event.source === 'user') AliflixDuplex.speaking(false);
                         if (id && ['user', 'model'].includes(event.source)) {
                             if (transcriptSources.size >= 24) transcriptSources.delete(transcriptSources.keys().next().value);
                             transcriptSources.set(id, event.source);
@@ -86,9 +101,8 @@
                         break;
                     case 'output.transcript.delta':
                         const source = event.source ?? transcriptSources.get(id);
-                        if (id && source && event.transcription_type !== 'interim' && typeof event.text === 'string') {
-                            AliflixDuplex.caption(source === 'user', id, event.text);
-                        }
+                        if (source === 'model') AliflixDuplex.speaking(true);
+                        else if (source === 'user') AliflixDuplex.speaking(false);
                         break;
                     case 'output.transcript.stop': transcriptSources.delete(id); break;
                     case 'interaction.requires_reconnection': fail('network'); break;
@@ -119,6 +133,9 @@
 
     function mute(muted) {
         mic?.getAudioTracks().forEach(track => { track.enabled = !muted; });
+        peer?.getSenders().forEach(sender => {
+            if (sender.track?.kind === 'audio') sender.track.enabled = !muted;
+        });
     }
 
     addEventListener('pagehide', () => stop());

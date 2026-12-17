@@ -12,23 +12,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.ui.draw.alpha
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,16 +23,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.aliflix.app.ui.common.rememberMobileMotionEnabled
+import com.aliflix.app.BuildConfig
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -60,18 +43,26 @@ private const val DUPLEX_PAGE = "$DUPLEX_ORIGIN/"
 
 private enum class DuplexState { Ready, Connecting, Connected, Permission, Audio, Network, Service, Ended }
 
-private data class DuplexCaption(val id: String = "", val text: String = "") {
-    fun append(next: String, delta: String) = DuplexCaption(next, (if (id == next) text + delta else delta).takeLast(800))
+/** WebRTC owns audio only. Both surfaces keep their existing orb and controls. */
+internal class DuplexAudio(
+    val phase: String,
+    val muted: Boolean,
+    val ready: Boolean,
+    val toggleMute: () -> Unit,
+    val retry: () -> Unit,
+    val switchToLive: () -> Unit,
+) {
+    fun presentation(live: TalkVoiceState) = TalkVoiceState(
+        phase = phase, muted = muted, microphoneReady = ready, voice = live.voice,
+        conversationId = live.conversationId,
+    )
 }
 
 @Composable
-internal fun TalkDuplexScreen(
-    viewing: JSONObject?,
-    answer: suspend (offer: String) -> String,
-    onClose: () -> Unit,
-    onSceneControls: (() -> Unit)? = null,
-    autoStart: Boolean = false,
-) {
+internal fun rememberDuplexAudio(
+    answer: suspend (offer: String, previous: String?, rotate: Boolean) -> DuplexAnswerResult,
+    onLiveMode: () -> Unit,
+): DuplexAudio {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -80,38 +71,50 @@ internal fun TalkDuplexScreen(
     var connection by remember { mutableStateOf<DuplexConnection?>(null) }
     var connectingJob by remember { mutableStateOf<Job?>(null) }
     var muted by remember { mutableStateOf(false) }
-    var userCaption by remember { mutableStateOf(DuplexCaption()) }
-    var talkCaption by remember { mutableStateOf(DuplexCaption()) }
+    var modelSpeaking by remember { mutableStateOf(false) }
+    var switchingToLive by remember { mutableStateOf(false) }
+    var duplexSessionId by remember { mutableStateOf<String?>(null) }
+    var retryRotate by remember { mutableStateOf(false) }
+    var started by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    var autoStarted by remember { mutableStateOf(false) }
+    var recoveryAttempts by remember { mutableStateOf(0) }
 
     fun end(next: DuplexState) {
         connectingJob?.cancel()
         connectingJob = null
         connection?.stop()
         connection = null
-        muted = false
+        modelSpeaking = false
         status = next
     }
 
     fun start() {
-        if (connection != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-        userCaption = DuplexCaption()
-        talkCaption = DuplexCaption()
+        if (switchingToLive || connection != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val previousSession = duplexSessionId
+        val rotate = retryRotate && !previousSession.isNullOrBlank()
+        retryRotate = false
+        modelSpeaking = false
         status = DuplexState.Connecting
         val view = WebView(context)
         val active = DuplexConnection(view)
         connection = active
         active.start(page, object : DuplexBridge(view) {
+            override val mutedAtStart = muted
             override fun onOffer(sdp: String) {
                 if (connection !== active || connectingJob != null || sdp.length !in 64..16_384) return
                 connectingJob = scope.launch {
                     try {
-                        val result = answer(sdp)
-                        if (connection === active) view.evaluateJavascript("accept(${JSONObject.quote(result)})", null)
+                        val result = answer(sdp, previousSession, rotate)
+                        duplexSessionId = result.session ?: duplexSessionId
+                        if (connection === active) view.evaluateJavascript("accept(${JSONObject.quote(result.answer)})", null)
                     } catch (cancelled: CancellationException) {
                         if (connection === active) end(DuplexState.Service)
                         throw cancelled
                     } catch (_: Exception) {
-                        if (connection === active) end(DuplexState.Service)
+                        if (connection === active) {
+                            duplexSessionId = null
+                            end(DuplexState.Service)
+                        }
                     }
                 }
             }
@@ -119,19 +122,31 @@ internal fun TalkDuplexScreen(
             override fun onStatus(value: String) {
                 if (connection !== active) return
                 when (value) {
-                    "connected" -> status = DuplexState.Connected
+                    "connected" -> {
+                        retryRotate = false
+                        view.evaluateJavascript("mute($muted)", null)
+                        status = DuplexState.Connected
+                    }
                     "permission" -> end(DuplexState.Permission)
                     "audio" -> end(DuplexState.Audio)
-                    "network" -> end(DuplexState.Network)
-                    "ended" -> end(DuplexState.Ended)
-                    "service" -> end(DuplexState.Service)
+                    "network" -> {
+                        retryRotate = true
+                        end(DuplexState.Network)
+                    }
+                    "ended" -> {
+                        retryRotate = false
+                        end(DuplexState.Ended)
+                    }
+                    "service" -> {
+                        retryRotate = true
+                        end(DuplexState.Service)
+                    }
                 }
             }
 
-            override fun onCaption(user: Boolean, id: String, delta: String) {
+            override fun onSpeaking(speaking: Boolean) {
                 if (connection !== active) return
-                if (user) userCaption = userCaption.append(id, delta)
-                else talkCaption = talkCaption.append(id, delta)
+                modelSpeaking = speaking
             }
         })
     }
@@ -141,12 +156,25 @@ internal fun TalkDuplexScreen(
     }
 
     fun startWithPermission() {
+        if (switchingToLive) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
         else permission.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    LaunchedEffect(autoStart) {
-        if (autoStart) {
+    fun switchToLive() {
+        if (switchingToLive) return
+        switchingToLive = true
+        end(DuplexState.Ready)
+        scope.launch {
+            delay(160)
+            TalkAudioLease.awaitOwnRelease(context, timeoutMs = 1_800L)
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onLiveMode() else switchingToLive = false
+        }
+    }
+
+    LaunchedEffect(started) {
+        if (started && !autoStarted) {
+            autoStarted = true
             TalkAudioLease.awaitOwnRelease(context)
             startWithPermission()
         }
@@ -160,7 +188,16 @@ internal fun TalkDuplexScreen(
             if (owner != next) { owner = next; end(DuplexState.Ready) }
         }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) end(DuplexState.Ready)
+            when (event) {
+                Lifecycle.Event.ON_START -> started = true
+                Lifecycle.Event.ON_STOP -> {
+                    started = false
+                    switchingToLive = false
+                    retryRotate = false
+                    end(DuplexState.Ready)
+                }
+                else -> Unit
+            }
         }
         auth.addAuthStateListener(ownerObserver)
         lifecycle.addObserver(observer)
@@ -173,71 +210,57 @@ internal fun TalkDuplexScreen(
 
     LaunchedEffect(status) {
         when (status) {
-            DuplexState.Connecting -> { delay(25_000); end(DuplexState.Network) }
+            DuplexState.Connecting -> { delay(25_000); retryRotate = true; end(DuplexState.Network) }
             DuplexState.Connected -> { delay(20 * 60_000L); end(DuplexState.Ended) }
             else -> Unit
         }
     }
 
-    val inPlayer = onSceneControls != null
-    Surface(if (inPlayer) Modifier.fillMaxWidth() else Modifier.fillMaxSize(),
-        shape = RoundedCornerShape(if (inPlayer) 24.dp else 0.dp)) {
-        val padding = if (inPlayer) Modifier else Modifier.systemBarsPadding()
-        Column(padding.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Duplex voice", style = MaterialTheme.typography.headlineSmall)
-            viewing?.optString("title")?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-            TalkLiveOrb(
-                phase = if (status == DuplexState.Connected && !muted) "Listening" else if (status == DuplexState.Connecting) "Connecting" else "Ready",
-                level = { 0f }, motion = rememberMobileMotionEnabled(),
-                modifier = Modifier.align(Alignment.CenterHorizontally).size(100.dp),
-                haloReady = status == DuplexState.Connected, eyesClosed = muted, blinkOnConnect = status == DuplexState.Connected,
-            )
-            Text("Speak in English and interrupt anytime. Mute stops sending microphone audio.")
-            Text(when (status) {
-                DuplexState.Ready -> "Ready"
-                DuplexState.Connecting -> "Connecting…"
-                DuplexState.Connected -> if (muted) "Microphone muted" else "Listening"
-                DuplexState.Permission -> "Allow microphone access to use Duplex voice."
-                DuplexState.Audio -> "Couldn’t open audio."
-                DuplexState.Network -> "The voice connection dropped."
-                DuplexState.Service -> "Duplex voice is temporarily unavailable."
-                DuplexState.Ended -> "Call ended"
-            }, modifier = Modifier.testTag("talk-duplex-status"), style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (connection == null) {
-                    Button(onClick = ::startWithPermission, modifier = Modifier.testTag("talk-duplex-start")) { Text("Start call") }
-                } else {
-                    Button(enabled = status == DuplexState.Connected, onClick = {
-                        muted = !muted
-                        connection?.view?.evaluateJavascript("mute($muted)", null)
-                    }) { Text(if (muted) "Unmute" else "Mute") }
-                }
-                OutlinedButton(onClick = { end(DuplexState.Ready); onClose() }) { Text(if (connection == null) "Back" else "End call") }
-            }
-            onSceneControls?.let { open ->
-                TextButton(onClick = { end(DuplexState.Ready); open() }, modifier = Modifier.testTag("talk-duplex-scene-controls")) {
-                    Text("Scene & player controls")
-                }
-            }
-            if (userCaption.text.isNotBlank()) Text(userCaption.text, modifier = Modifier.testTag("talk-duplex-user"))
-            if (talkCaption.text.isNotBlank()) Text(talkCaption.text, modifier = Modifier.testTag("talk-duplex-answer"))
-            connection?.let { active ->
-                androidx.compose.runtime.key(active) { AndroidView(factory = { active.view }, modifier = Modifier.size(1.dp)) }
-            }
+    LaunchedEffect(status, started) {
+        if (started && retryRotate && !switchingToLive && recoveryAttempts < 2 &&
+            (status == DuplexState.Network || status == DuplexState.Service)) {
+            recoveryAttempts++
+            delay(300L * recoveryAttempts)
+            TalkAudioLease.awaitOwnRelease(context)
+            startWithPermission()
         }
     }
+
+    connection?.let { active ->
+        androidx.compose.runtime.key(active) {
+            // The player root supplies exact full-screen constraints. Keep the
+            // transport view out of the picture and outside the touch targets.
+            AndroidView(factory = { active.view }, modifier = Modifier.requiredSize(1.dp).alpha(0f))
+        }
+    }
+    val ready = status == DuplexState.Connected
+    val phase = when {
+        switchingToLive || status == DuplexState.Connecting -> "Connecting"
+        status == DuplexState.Ready && !autoStarted -> "Connecting"
+        !ready -> "Reconnect"
+        modelSpeaking -> "Speaking"
+        muted -> "Muted"
+        else -> "Listening"
+    }
+    return DuplexAudio(phase, muted, ready, toggleMute = {
+        muted = !muted
+        connection?.view?.evaluateJavascript("mute($muted)", null)
+    }, retry = {
+        recoveryAttempts = 0
+        startWithPermission()
+    }, switchToLive = ::switchToLive)
 }
 
 private abstract class DuplexBridge(private val view: WebView) {
+    abstract val mutedAtStart: Boolean
+    @JavascriptInterface fun initiallyMuted() = mutedAtStart
     abstract fun onOffer(sdp: String)
     abstract fun onStatus(value: String)
-    abstract fun onCaption(user: Boolean, id: String, delta: String)
+    abstract fun onSpeaking(speaking: Boolean)
 
     @JavascriptInterface fun offer(value: String) { view.post { onOffer(value) } }
     @JavascriptInterface fun status(value: String) { view.post { onStatus(value) } }
-    @JavascriptInterface fun caption(user: Boolean, id: String, delta: String) {
-        view.post { onCaption(user, id.take(128), delta.take(800)) }
-    }
+    @JavascriptInterface fun speaking(speaking: Boolean) { view.post { onSpeaking(speaking) } }
 }
 
 private class DuplexConnection(val view: WebView) {
@@ -245,6 +268,10 @@ private class DuplexConnection(val view: WebView) {
 
     @SuppressLint("SetJavaScriptEnabled")
     fun start(page: String, bridge: DuplexBridge) {
+        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
+        view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        view.importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        view.isFocusable = false
         view.settings.apply {
             javaScriptEnabled = true
             mediaPlaybackRequiresUserGesture = false
@@ -275,12 +302,14 @@ private class DuplexConnection(val view: WebView) {
     fun stop() {
         if (stopped) return
         stopped = true
+        TalkAudioLease.markExternalRelease()
         // Let the page finish its DataChannel close after turning off the mic.
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             (view.parent as? android.view.ViewGroup)?.removeView(view)
             view.removeJavascriptInterface("AliflixDuplex")
+            view.onPause()
             view.destroy()
-        }, 250)
+        }, 120)
         view.evaluateJavascript("stop()", null)
     }
 }

@@ -38,7 +38,7 @@ class Talk231LiveAcceptanceDeviceTest {
 
     private fun assertOrbAboveCardsAndCardsUnclipped(session: TalkVoiceSession, cards: List<TalkTitleCard>) {
         val orb = compose.onAllNodesWithTag("talk-orb").fetchSemanticsNodes().firstOrNull()?.boundsInRoot
-        val controls = compose.onAllNodesWithContentDescription("End conversation").fetchSemanticsNodes().firstOrNull()?.boundsInRoot
+        val controls = compose.onAllNodesWithTag("talk-voice-controls").fetchSemanticsNodes().firstOrNull()?.boundsInRoot
         val minCardTop = cards.mapNotNull { session.debugCardBounds[it.key]?.top }.minOrNull()
         val maxCardBottom = cards.mapNotNull { session.debugCardBounds[it.key]?.bottom }.maxOrNull()
         if (orb != null && minCardTop != null) {

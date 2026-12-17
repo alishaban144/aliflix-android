@@ -1,5 +1,5 @@
 import {afterEach,expect,it,vi} from 'vitest';
-import {fetchGemini,geminiProjectRequest,hasGeminiCredentials,raceGeminiGeneration,redactGeminiKeys} from '../src/geminiKeys';
+import {fetchGemini,geminiProjectRequest,hasGeminiCredentials,raceGeminiGeneration,redactGeminiKeys,spreadGeminiCandidates} from '../src/geminiKeys';
 const url='https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent';
 const credentials=()=>({GEMINI_API_KEY:'test-primary-'+crypto.randomUUID(),GEMINI_API_KEY_SECONDARY:'test-secondary-'+crypto.randomUUID()});
 const used=(init?:RequestInit)=>new Headers(init?.headers).get('x-goog-api-key');
@@ -44,6 +44,15 @@ it('does not rotate credentials for invalid model/request parameters',async()=>{
  vi.spyOn(Math,'random').mockReturnValue(0);
  const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValue(Response.json({error:{code:400}},{status:400}));
  expect((await fetchGemini(credentials(),url,{})).status).toBe(400);expect(fetcher).toHaveBeenCalledTimes(1);
+});
+it('rotates when HTTP 400 explicitly reports an invalid or expired API key and spreads candidates',async()=>{
+ const env=credentials();vi.spyOn(Math,'random').mockReturnValue(0);
+ const fetcher=vi.spyOn(globalThis,'fetch')
+  .mockResolvedValueOnce(Response.json({error:{code:400,status:'INVALID_ARGUMENT',message:'API key not valid.'}},{status:400}))
+  .mockResolvedValueOnce(Response.json({ok:true}));
+ expect((await fetchGemini(env,url,{})).ok).toBe(true);
+ expect(fetcher.mock.calls.map(call=>used(call[1]))).toEqual([env.GEMINI_API_KEY,env.GEMINI_API_KEY_SECONDARY]);
+ expect(spreadGeminiCandidates(['a','b','c'])).toEqual(['a','b','c']);
 });
 it('isolates model quotas and never puts a key in a provider URL',async()=>{
  const env=credentials();vi.spyOn(Math,'random').mockReturnValue(0);

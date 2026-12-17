@@ -209,6 +209,7 @@ export interface SecretBindings {
   GEMINI_API_KEY_TERTIARY?: string;
   GEMINI_API_KEY_HYDROGEN_A?: string;
   GEMINI_API_KEY_HYDROGEN_B?: string;
+  [slot: `GEMINI_API_KEY_${number}`]: string | undefined;
   GROQ_API_KEY?: string;
   FISH_AUDIO_API_KEY?: string;
   TAVILY_API_KEY?: string;
@@ -224,11 +225,12 @@ export interface WorkersAiBinding {
   run(model: string, input: Record<string, unknown>): Promise<unknown>;
 }
 
-export type RecommendationEnv = Omit<Env, 'TALK_LIVE_MODEL' | 'GEMINI_GENERATION_MODEL' | 'GEMINI_SCENE_MODEL' | 'GEMINI_FREE_TIER_MODE' | 'GEMINI_FREE_TIER_RPM' | 'GEMINI_FREE_TIER_TPM' | 'AI_GENERATION_MODEL' | 'AI'> & {
+export type RecommendationEnv = Omit<Env, 'TALK_LIVE_MODEL' | 'TALK_DUPLEX_MODEL' | 'GEMINI_GENERATION_MODEL' | 'GEMINI_SCENE_MODEL' | 'GEMINI_FREE_TIER_MODE' | 'GEMINI_FREE_TIER_RPM' | 'GEMINI_FREE_TIER_TPM' | 'AI_GENERATION_MODEL' | 'AI'> & {
   AI?: WorkersAiBinding;
   GEMINI_GENERATION_MODEL?: GeminiAiModel;
   GEMINI_SCENE_MODEL?: string;
   TALK_LIVE_MODEL?: string;
+  TALK_DUPLEX_MODEL?: string;
   GEMINI_FREE_TIER_MODE?: string;
   GEMINI_FREE_TIER_RPM?: string;
   GEMINI_FREE_TIER_TPM?: string;

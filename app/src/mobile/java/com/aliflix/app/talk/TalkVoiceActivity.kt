@@ -10,6 +10,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.aliflix.app.ui.theme.AliflixMobileTheme
@@ -29,32 +34,33 @@ class TalkVoiceActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.getBooleanExtra("duplexVoice", false)) {
-            volumeControlStream = AudioManager.STREAM_VOICE_CALL
-            val viewing = intent.getStringExtra("duplexViewing")?.let { JSONObject(it) }
-            setContent {
-                AliflixMobileTheme {
-                    TalkDuplexScreen(viewing, answer = { voice.duplexAnswer(it, viewing) }, onClose = ::finish)
-                }
-            }
-            return
-        }
-        volumeControlStream = AudioManager.STREAM_MUSIC
-        lifecycleScope.launch {
-            voice.state.collect { state ->
-                volumeControlStream = talkActivityVolumeStream(state.textMode, voice.usesActiveCommunicationAudio)
-            }
-        }
-        if(intent.getBooleanExtra("textMode",false)||intent.getBooleanExtra("agentTasks",false))voice.setTextMode(true)
         enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
-        if(savedInstanceState==null)intent.getStringExtra("initialPrompt")?.takeIf{it.isNotBlank()}?.let { prompt ->
-            intent.getStringExtra("initialTitle")?.let { raw -> runCatching{org.json.JSONObject(raw)}.getOrNull()?.let { voice.seedTitle(it) } }
-            voice.sendText(prompt)
+        val initialDuplex = intent.getBooleanExtra("duplexVoice", false)
+        val viewing = intent.getStringExtra("duplexViewing")?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (!initialDuplex) {
+            if (intent.getBooleanExtra("textMode", false) || intent.getBooleanExtra("agentTasks", false)) voice.setTextMode(true)
+            if (savedInstanceState == null) intent.getStringExtra("initialPrompt")?.takeIf { it.isNotBlank() }?.let { prompt ->
+                intent.getStringExtra("initialTitle")?.let { raw -> runCatching { JSONObject(raw) }.getOrNull()?.let { voice.seedTitle(it) } }
+                voice.sendText(prompt)
+            }
         }
         setContent {
+            var duplexMode by rememberSaveable { mutableStateOf(initialDuplex) }
+            val voiceState by rememberTalkPresentation(voice)
+            LaunchedEffect(duplexMode, voiceState.textMode, voice.usesActiveCommunicationAudio) {
+                volumeControlStream = if (duplexMode) AudioManager.STREAM_VOICE_CALL
+                else talkActivityVolumeStream(voiceState.textMode, voice.usesActiveCommunicationAudio)
+            }
             AliflixMobileTheme {
-                TalkVoiceScreen(voice, onStart = ::startListening, onClose = ::finish,
-                    onDuplex = { voice.pauseSession(); startActivity(duplexIntent(this)) })
+                val duplex = if (duplexMode) rememberDuplexAudio(
+                    answer = { sdp, previous, rotate -> voice.duplexAnswer(sdp, viewing, previous, rotate) },
+                    onLiveMode = { duplexMode = false },
+                ) else null
+                TalkVoiceScreen(
+                    voice, onStart = ::startListening, onClose = ::finish,
+                    onDuplex = { voice.pauseSession(); duplexMode = true },
+                    duplex = duplex,
+                )
             }
         }
     }

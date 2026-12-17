@@ -730,7 +730,7 @@ internal fun NativePlayerScreen(
                         sheet = "Quality"
                         interaction++
                     },
-                    onTalk = { interaction++; onTalk() },
+                    onTalk = { interaction++; controls = false; onTalk() },
                     onRotate = {
                         onRotate()
                         interaction++

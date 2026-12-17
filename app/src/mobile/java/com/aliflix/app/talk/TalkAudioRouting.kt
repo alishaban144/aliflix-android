@@ -25,6 +25,14 @@ internal fun talkPlaybackAttributes(communication:Boolean=true):AudioAttributes=
 internal fun talkActivityVolumeStream(textMode:Boolean,activeCommunicationAudio:Boolean):Int =
  if(!textMode&&activeCommunicationAudio)AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
 
+// The render buffer is measured before the device volume curve. At low
+// speaker volume it can be much louder than any actual microphone leakage.
+internal fun talkRenderGain(decibels: Float): Double = when {
+ decibels.isNaN() -> 1.0
+ decibels == Float.NEGATIVE_INFINITY -> 0.0
+ else -> Math.pow(10.0, decibels / 20.0).coerceIn(0.12, 1.0)
+}
+
 internal fun talkPreferredCommunicationType(available:Set<Int>,current:Int?):Int? {
  val priority=listOf(AudioDeviceInfo.TYPE_BLE_HEADSET,AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
   AudioDeviceInfo.TYPE_WIRED_HEADSET,AudioDeviceInfo.TYPE_USB_HEADSET,AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_USB_DEVICE)
@@ -47,10 +55,13 @@ internal class TalkAudioLease(context:Context,
  companion object {
   private val ownership=Any();private var owner:TalkAudioLease?=null
   @Volatile private var releasedAt=0L
-  suspend fun awaitOwnRelease(context:Context){
+  fun markExternalRelease() {
+   releasedAt=android.os.SystemClock.elapsedRealtime()
+  }
+  suspend fun awaitOwnRelease(context:Context,timeoutMs:Long=600L){
    val manager=context.getSystemService(AudioManager::class.java)
    val release=releasedAt
-   while(release>0&&releasedAt==release&&android.os.SystemClock.elapsedRealtime()-release<600&&manager.mode!=AudioManager.MODE_NORMAL)kotlinx.coroutines.delay(10)
+   while(release>0&&releasedAt==release&&android.os.SystemClock.elapsedRealtime()-release<timeoutMs&&manager.mode!=AudioManager.MODE_NORMAL)kotlinx.coroutines.delay(10)
   }
  }
  private val manager=context.getSystemService(AudioManager::class.java)

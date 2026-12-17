@@ -73,7 +73,7 @@ fun AskAliflixHeader(
         }
 
         AliflixIconButton(onClick = {
-            context.startActivity(android.content.Intent().setClassName(context, "com.aliflix.app.talk.TalkVoiceActivity"))
+            context.startActivity(android.content.Intent(context, com.aliflix.app.talk.TalkVoiceActivity::class.java))
         }) {
             AliflixCompanionIcon(Modifier.size(27.dp))
         }
