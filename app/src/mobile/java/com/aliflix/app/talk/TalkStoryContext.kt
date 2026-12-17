@@ -12,7 +12,8 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
     private val jobs=linkedMapOf<String,Deferred<JSONObject?>>()
     private var newestQuestion: String? = null
     private val ready=linkedMapOf<String,JSONObject>()
-    private val sourcesReady=linkedMapOf<String,JSONObject>()
+    private val baseSourcesReady=linkedMapOf<String,JSONObject>()
+    private val questionSourcesReady=linkedMapOf<String,JSONObject>()
     private val analysedFrames=linkedMapOf<String,String>()
     private val preparedQuestions=linkedMapOf<String,String>()
     private val retryAfter=linkedMapOf<String,Long>()
@@ -33,13 +34,14 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
         val pos = snap.optDouble("positionSeconds", snap.optDouble("position", Double.NaN))
         return pos.isFinite() && pos - scene.anchorSeconds in 0.0..0.1 && sameTalkPause(scene.metadata, snap)
     }
-    fun clear(){newestQuestion=null;analysisDiagnostic=null;jobs.values.forEach{it.cancel()};jobs.clear();ready.clear();sourcesReady.clear();analysedFrames.clear();preparedQuestions.clear();retryAfter.clear()}
-    fun cachedSources(scene:TalkSceneContext):JSONObject?=sourcesReady[pauseId(scene)]
+    fun clear(){newestQuestion=null;analysisDiagnostic=null;jobs.values.forEach{it.cancel()};jobs.clear();ready.clear();baseSourcesReady.clear();questionSourcesReady.clear();analysedFrames.clear();preparedQuestions.clear();retryAfter.clear()}
+    fun cachedSources(scene:TalkSceneContext, question:String=""):JSONObject? =
+        if (question.isNotBlank()) questionSourcesReady["${pauseId(scene)}:$question"] else baseSourcesReady[pauseId(scene)]
     fun attach(scene:TalkSceneContext, question:String = ""){
         val key = memoryKey(scene)
         val pid = pauseId(scene)
         val stored = ready[key]?.takeIf { preparedQuestions[key].isNullOrBlank() || preparedQuestions[key] == question }
-            ?: sourcesReady[pid]
+            ?: cachedSources(scene, question)
         scene.metadata.remove("storyResearch")
         scene.metadata.remove("storyUnderstanding")
         stored?.let { scene.metadata.put(if(it.optString("status")=="research_ready") "storyResearch" else "storyUnderstanding", it) }
@@ -73,8 +75,13 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
             catch(error:Exception){issue=error.message.orEmpty().take(180);null}
             if (!samePause(scene)) return@async null
             if (result?.optString("status") == "research_ready") {
-                sourcesReady[pid] = result
-                while (sourcesReady.size > 4) sourcesReady.remove(sourcesReady.keys.first())
+                if (question.isBlank()) {
+                    baseSourcesReady[pid] = result
+                    while (baseSourcesReady.size > 4) baseSourcesReady.remove(baseSourcesReady.keys.first())
+                } else {
+                    questionSourcesReady["$pid:$question"] = result
+                    while (questionSourcesReady.size > 4) questionSourcesReady.remove(questionSourcesReady.keys.first())
+                }
             }
             // Opening research can finish after a more specific request or a seek.
             if (question.isNotBlank() && newestQuestion != "$pid:$question" ||
@@ -113,7 +120,7 @@ internal class TalkStoryContext(private val scope:CoroutineScope,
         val key = memoryKey(scene)
         return result?.takeIf { it.optString("status") in setOf("grounded", "research_ready") }
             ?: ready[key]?.takeIf { preparedQuestions[key] == question }
-            ?: sourcesReady[pauseId(scene)]
+            ?: cachedSources(scene, question)
     }
 }
 

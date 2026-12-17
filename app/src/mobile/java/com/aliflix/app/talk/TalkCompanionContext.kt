@@ -8,10 +8,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** User state and identifiers; catalogue descriptions are never model context. */
-internal fun talkLibraryIdentity(item:Media,kind:String)=JSONObject().put("id",item.id)
-    .put("type",item.type.routeName).put("kind",kind).apply {
-        item.imdbId?.takeIf{it.matches(Regex("tt\\d{1,12}"))}?.let{put("imdbId",it)}
-    }
+internal fun talkLibraryIdentity(item:Media,kind:String)=JSONObject().apply {
+    if (item.id > 0) put("id", item.id)
+}.put("type",item.type.routeName).put("kind",kind).apply {
+    item.imdbId?.takeIf{it.matches(Regex("tt\\d{1,12}"))}?.let{put("imdbId",it)}
+}
 
 /** Read-only, current app context. No playback URLs, credentials or destructive actions. */
 internal fun talkAppContext(context:Context):JSONObject {
@@ -46,7 +47,7 @@ internal fun talkAppContext(context:Context):JSONObject {
             .put("voice",JSONObject().put("action","set_voice").put("choices",JSONArray(VOICES)).put("takesEffect","new_session_before_acknowledgement"))
             .put("library",JSONArray(listOf("title_state","library_state","save","unsave","favorite","unfavorite","dislike","undo_dislike","batch_library","undo")))
             .put("player",JSONArray((talkPlayerCommands+setOf("play","execute_task","task_state","cancel_task","scene_context","scene_recall","scene_story")).toList()))
-            .put("scene",JSONObject().put("tool","scene_context").put("recallTool","scene_recall")
+            .put("scene",JSONObject().put("tool","app_control").put("action","scene_context").put("recallAction","scene_recall")
                 .put("evidence","Recent and independently retrieved earlier video frames, timed captions retrieved independently of subtitle display, played dialogue and chronological transcript through the current playhead; source-scoped, local and bounded")
                 .put("rememberedFrom","The whole episode from its beginning, including transcript sections skipped by a seek")
                 .put("uses",JSONArray(listOf("explain_current_scene","explain_dialogue","translate_visible_line","previous_scene","timestamp_recall","recap_recent_events","episode_recap","replay_scene"))).put("futureSpoilers",false))

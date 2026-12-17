@@ -72,6 +72,10 @@ it('waits for question-specific evidence only on supported player voice connecti
  expect(setup(23,true,player).systemInstruction.parts[0].text).toContain('roleEvidence');
  expect(voice.systemInstruction.parts[0].text).toContain('Questions may use read-only');
  expect(voice.systemInstruction.parts[0].text).not.toContain('never questions or hypotheticals');
+ expect(voice.systemInstruction.parts[0].text).not.toContain('Do not automatically invoke scene_story');
+ expect(voice.systemInstruction.parts[0].text).not.toContain('retrieve it with scene_recall');
+ const topicTool = voice.tools[0].functionDeclarations.find(tool => tool.name === 'conversation_topic');
+ expect(topicTool?.description).not.toContain('show_title_cards');
 });
 
 describe('talk v22 fast written chat', () => {

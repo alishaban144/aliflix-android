@@ -368,7 +368,7 @@ import kotlin.math.roundToInt
                     )
                 }
             })) {
-            TalkLiveOrb(state.phase,{session.state.value.level},motion,Modifier.fillMaxSize().testTag("talk-player-orb"),activity=activity,tracker=tracker,
+            TalkLiveOrb(state.phase,duplex?.level ?: { session.state.value.level },motion,Modifier.fillMaxSize().testTag("talk-player-orb"),activity=activity,tracker=tracker,
                 attention=dragLookOffset.value ?: target?.center?.plus(overlayRootOrigin),
                 sceneFocus=target!=null,faceFloat=false,
                 compactHalo=true, haloReady=!typing && (connected && talkVoiceHaloReady(state) || capturing),
@@ -376,7 +376,7 @@ import kotlin.math.roundToInt
                 playerThinking=thinking,
                 emotionState=emotionState,
                 userSpeaking=state.userSpeaking,
-                prosody=session::currentOutputProsody,
+                prosody=duplex?.prosody ?: session::currentOutputProsody,
                 activeBeat=playerBeat,
                 beatSeq=playerBeatSeq)
         }

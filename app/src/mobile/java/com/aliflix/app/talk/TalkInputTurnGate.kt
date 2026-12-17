@@ -3,6 +3,8 @@ package com.aliflix.app.talk
 // Keep a natural breath inside a question. ASR may lag the audio, so the
 // minimum pause does not depend on receiving a transcript in time.
 internal const val PLAYER_END_SILENCE_MS = 1_152
+internal const val DISCOVER_END_SILENCE_MS = 1_056
+internal const val DISCOVER_NOISY_END_SILENCE_MS = 832
 
 /** The sole microphone turn owner. Only confirmed near-end speech opens an
  * activity; transcripts and model/tool events never create microphone turns.
@@ -106,7 +108,7 @@ internal class TalkInputTurnGate {
             0.0
         }
         val baseMinLevel = if (noiseFloor <= 0.0025) 0.0015 else maxOf(0.0015, noiseFloor * snrMultiplier)
-        val speakerDropFloor = if (active && turnSpeechRms > 0.006 && (noisyRoom || activeMs >= 320)) {
+        val speakerDropFloor = if (active && noisyRoom && turnSpeechRms > 0.006) {
             val factor = if (probability >= 0.86f) 0.28 else 0.36
             turnSpeechRms * factor
         } else {
@@ -174,7 +176,7 @@ internal class TalkInputTurnGate {
             turnSpeechRms = 0.0
             return Decision(end = true, frames = if (retainLastFrame) listOf(pcm) else emptyList())
         }
-        return Decision(frames = listOf(pcm), holdTail = quietMs >= 192)
+        return Decision(frames = listOf(pcm), holdTail = quietMs >= if (noisyRoom) 192 else 256)
     }
 
     @Synchronized

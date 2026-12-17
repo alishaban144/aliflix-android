@@ -28,6 +28,28 @@ import kotlin.math.sqrt
 internal data class TalkLine(val role: String, val text: String, val sources: List<TalkReference> = emptyList(),val stopped:Boolean=false,val titles:List<TalkTitleCard> = emptyList())
 internal data class TalkReference(val title: String, val url: String, val license: String)
 internal data class DuplexAnswerResult(val answer: String, val session: String?)
+internal fun insertUserTalkLine(
+    lines: List<TalkLine>,
+    text: String,
+    assistantLineIndex: Int,
+    maxLines: Int = 64,
+): Pair<List<TalkLine>, Int> {
+    if (assistantLineIndex in lines.indices && lines[assistantLineIndex].role == "assistant") {
+        val updated = ArrayList<TalkLine>(lines.size + 1).apply {
+            addAll(lines.subList(0, assistantLineIndex))
+            add(TalkLine("user", text))
+            addAll(lines.subList(assistantLineIndex, lines.size))
+        }
+        val drop = (updated.size - maxLines).coerceAtLeast(0)
+        val trimmed = if (drop > 0) updated.drop(drop) else updated
+        val nextAssistant = (assistantLineIndex + 1 - drop).coerceIn(0, trimmed.lastIndex)
+        return trimmed to nextAssistant
+    }
+    return (lines + TalkLine("user", text)).takeLast(maxLines) to assistantLineIndex
+}
+internal fun sanitizeTalkPlayerSnapshot(snapshot: JSONObject): JSONObject = JSONObject(snapshot.toString()).apply {
+    if (optInt("id", 0) <= 0) remove("id")
+}
 internal class TalkHttpException(val status:Int,val code:String):IllegalStateException("$code (HTTP $status)")
 internal fun talkFailureIsLimited(error:Throwable)=error is TalkHttpException&&error.status==429 || error.message=="Limited"
 internal fun talkConnectionDetail(error:Throwable)=when((error as? TalkHttpException)?.code) {
@@ -171,6 +193,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         debugRecommendationCount=0;debugRecommendationYears=emptyList();debugRecommendationIssue="";debugPresentationIssue="";presentationDelivered=false;debugPresentationCommits=0
         tools.values.forEach { it.cancel() };tools.clear()
         sequence++;interruptOutput();assistantLine=-1;outputText="";finalReferences=emptyList()
+        if(BuildConfig.DEBUG)debugTurnCompleteAt=0
         quietTurn=false
         update { it.copy(sending=true,answerComplete=false,connectionDetail="") }
     }
@@ -613,7 +636,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val parts = JSONArray()
                 sendTurnContext(userOwned=true,sceneParts=parts)
                 if (TalkPlayerConnection.current() != null && (talkSceneQuestion(question) || talkEpisodeRecallQuestion(question))) {
-                    parts.put(JSONObject().put("text", "Native answer contract: answer every part of the viewer's actual question clearly and completely from the attached timed story and video. Explain the supported cause, relevant earlier setup or inference they ask about. A narration of the pause frame is never a substitute for that answer. Resolve visual references (clothing colour, screen position, objects and gestures) against the attached images before connecting them to dialogue. A colour or role in the question may be wrong or ambiguous: correct a false premise or ask a short specific clarification; never invent an absent person, unseen action or physical cause. Distinguish visible action, earlier dialogue and supported inference. If an action occurred between sparse samples, retrieve surrounding video timestamps instead of filling the gap with an expected movement. Retrieve a specifically missing causal link with scene_recall before answering; observed footage alone does not mean the question is fully supported. When explaining a character reasoning, explicitly attribute the conclusion to that character and connect each clue to the inference. A confident character deduction is not objective proof. Cover each requested premise and exception separately. Preserve explicit qualifiers, negations, place names, numbers and conditions when the viewer asks for exact details. Before finishing, check every question clause against the answer, including what is merely claimed versus independently established. Earlier scenes through the pause are allowed. Caption windows are not cinematic scene boundaries. Use the character names and relationships established in storyUnderstanding, earlier dialogue and corroborated story/scene evidence; the name need not be spoken in this shot. Retrieve a missing identity or plot-level cause with scene_story before declaring it unknown. Name both people in an established relationship, including the girlfriend or parent relevant to the question. Begin certainty questions with a direct conclusion based on the evidence at this pause; do not substitute commentary about the show or its premise. A cast list alone is not a face binding. Explain what put them in danger and what the pursuer wants; fleeing because they are scared/being chased is circular, not the plot reason. Respond in ${responseLanguage ?: "the viewer's question language"}."))
+                    parts.put(JSONObject().put("text", "Native answer contract: answer every part of the viewer's actual question clearly and completely from the attached timed story and video. Explain the supported cause, relevant earlier setup or inference they ask about. A narration of the pause frame is never a substitute for that answer. Resolve visual references (clothing colour, screen position, objects and gestures) against the attached images before connecting them to dialogue. A colour or role in the question may be wrong or ambiguous: correct a false premise or ask a short specific clarification; never invent an absent person, unseen action or physical cause. Distinguish visible action, earlier dialogue and supported inference. If an action occurred between sparse samples, retrieve surrounding video timestamps instead of filling the gap with an expected movement. Retrieve a specifically missing causal link with app_control(action=\"scene_recall\") before answering; observed footage alone does not mean the question is fully supported. When explaining a character reasoning, explicitly attribute the conclusion to that character and connect each clue to the inference. A confident character deduction is not objective proof. Cover each requested premise and exception separately. Preserve explicit qualifiers, negations, place names, numbers and conditions when the viewer asks for exact details. Before finishing, check every question clause against the answer, including what is merely claimed versus independently established. Earlier scenes through the pause are allowed. Caption windows are not cinematic scene boundaries. Use the character names and relationships established in storyUnderstanding, earlier dialogue and corroborated story/scene evidence; the name need not be spoken in this shot. Retrieve a missing identity or plot-level cause with app_control(action=\"scene_story\") before declaring it unknown. Name both people in an established relationship, including the girlfriend or parent relevant to the question. Begin certainty questions with a direct conclusion based on the evidence at this pause; do not substitute commentary about the show or its premise. A cast list alone is not a face binding. Explain what put them in danger and what the pursuer wants; fleeing because they are scared/being chased is circular, not the plot reason. Respond in ${responseLanguage ?: "the viewer's question language"}."))
                 }
                 if(TalkPlayerConnection.current()!=null && Regex("(?i)\\b(?:exact|precise|specifically)\\b").containsMatchIn(question) &&
                     !Regex("(?i)\\b(?:earlier|previous|before|beginning)\\b").containsMatchIn(question)) {
@@ -666,6 +689,24 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         chatId=java.util.UUID.randomUUID().toString();ephemeral=null;backendSession=null;resumeHandle=null;greeted=false
         persistedLines=emptyList();fastChatReplyTurn=-1L;chatFallbackSettledTurn=-1L
         inputText="";lastQuestion="";outputText="";assistantLine=-1;responseLanguage="en"
+        synchronized(knownFilmTopics){knownFilmTopics.clear()}
+        update { it.copy(lines=emptyList(),words="ALIFLIX",sending=false,conversationId=chatId,cards=TalkCardContext()) }
+    }
+    internal fun resetForPlayerMediaChange() {
+        nativeActions.clearUndo()
+        archiveReadSequence++
+        continueAfterReconnect=false
+        markStoppedTurn()
+        textSend?.cancel();textSend=null
+        cancelPlayerPreparation()
+        clearParkedPlayer()
+        suspendSession()
+        clearSceneObservations()
+        userTurn.incrementAndGet();inputTurnActive=false
+        ephemeral=null;backendSession=null;resumeHandle=null;greeted=false
+        persistedLines=emptyList();fastChatReplyTurn=-1L;chatFallbackSettledTurn=-1L
+        inputText="";lastQuestion="";outputText="";assistantLine=-1
+        chatId=java.util.UUID.randomUUID().toString()
         synchronized(knownFilmTopics){knownFilmTopics.clear()}
         update { it.copy(lines=emptyList(),words="ALIFLIX",sending=false,conversationId=chatId,cards=TalkCardContext()) }
     }
@@ -831,10 +872,18 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val query = args.optString("query").ifBlank { currentQuestion() }
             val result = host?.prepareTalkRecall(query, fullStory = true) ?: JSONObject().put("status", "no_active_scene")
             responseLanguage?.let { result.put("responseLanguage", it) }
-            host?.prepareTalkScene()?.let { scene ->
-                scene.metadata.put("episodeRecall", result)
+            compactTalkStoryForLive(result)
+            val recalledFrames = host?.talkRecallFrames(query).orEmpty()
+                .distinctBy { (it.seconds * 1000).toLong() }
+                .takeLast(4)
+            if (recalledFrames.isNotEmpty()) {
+                val frameParts = JSONArray()
+                recalledFrames.forEach { frame ->
+                    frameParts.put(JSONObject().put("text", "Retrieved earlier video frame at %.2f seconds. This is an earlier moment, not the pause frame; use its own timestamp.".format(Locale.ROOT, frame.seconds)))
+                    frameParts.put(pausedImagePart(frame))
+                }
                 emit(JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(JSONObject().put("role", "user")
-                    .put("parts", scene.parts(false, host.talkRecallFrames(query))))).put("turnComplete", false)))
+                    .put("parts", frameParts))).put("turnComplete", false)))
             }
             TalkNativeResult(compactTalkRecall(result))
         }
@@ -1065,7 +1114,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 }
             } else {
                 val expectedScope = if (account == "guest") "guest" else "user:$account"
-                val prewarmed = TalkVoicePrewarm.takePreparedDiscover(account, expectedScope, state.value.voice)
+                val prewarmed = TalkVoicePrewarm.takePreparedDiscover(account, expectedScope, state.value.voice, responseLanguage ?: "en")
                 if (prewarmed != null) {
                     initialAudio?.start()
                     val warm = withTimeoutOrNull(1_200) {
@@ -1143,43 +1192,69 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private fun buildConversationContext(version: Int): JSONObject {
         // Deliberately omit every TMDB text field. Only the viewer's own progress
         // and opaque identifiers are used to look up permitted, independent data.
+        val imdbRegex = Regex("tt\\d{1,12}")
         val progress = (context.applicationContext as AliflixApplication).playbackProgressStore.entries.value.values.maxByOrNull { it.updatedAtMillis }
         val conversationContext = JSONObject().put("companionVersion",version).put("voiceModelConfig",true).put("textMode",state.value.textMode).put("clientDate",java.time.LocalDate.now().toString()).put("locale",Locale.getDefault().toLanguageTag()).put("agentPreferences",agent.preferences()).put("voice",state.value.voice).put("stickyLanguage",true).put("season", progress?.seasonNumber ?: 1).put("episode", progress?.episodeNumber ?: 1)
             .put("position", progress?.positionSeconds ?: 0).put("completed", progress?.let { talkPlaybackCompleted(it.positionSeconds,it.durationSeconds,it.completed) } == true)
-        progress?.let { p -> conversationContext.put("id", p.media.id).put("type", p.media.type.routeName)
-            p.media.imdbId?.takeIf { it.matches(Regex("tt\\d{1,12}")) }?.let { conversationContext.put("imdbId", it) } }
+        var activeMediaKey: String? = progress?.media?.key
+        var activeMediaType: String? = progress?.media?.type?.routeName
+        progress?.let { p ->
+            if (p.media.id > 0) conversationContext.put("id", p.media.id)
+            conversationContext.put("type", p.media.type.routeName)
+            p.media.imdbId?.takeIf { it.matches(imdbRegex) }?.let { conversationContext.put("imdbId", it) }
+        }
+        fun applyCurrentOverride(current: JSONObject) {
+            conversationContext.remove("imdbId")
+            conversationContext.remove("id")
+            conversationContext.remove("type")
+            conversationContext.put("season", 1).put("episode", 1).put("position", 0).put("completed", false)
+            val overrideType = current.optString("type").takeIf { it in setOf("movie", "tv") }
+            val overrideId = current.optInt("id", 0).takeIf { it > 0 }
+            activeMediaType = overrideType
+            activeMediaKey = if (overrideId != null && overrideType != null) "$overrideType:$overrideId" else null
+            for (key in listOf("id", "type", "season", "episode", "position", "completed")) {
+                if (!current.has(key) || current.isNull(key)) continue
+                if (key == "id" && current.optInt("id", 0) <= 0) continue
+                if (key == "type" && overrideType == null) continue
+                if ((key == "season" || key == "episode") && overrideType != "tv") continue
+                conversationContext.put(key, current.get(key))
+            }
+        }
         (context as? android.app.Activity)?.intent?.getStringExtra("playerContext")?.let{raw->runCatching{
             val current=JSONObject(raw)
-            if(current.optInt("id")>0&&current.optString("type") in setOf("movie","tv")){
-                conversationContext.remove("imdbId")
-                for(key in listOf("id","type","season","episode","position","completed"))if(current.has(key))conversationContext.put(key,current.get(key))
-            }
+            if(current.optInt("id")>0&&current.optString("type") in setOf("movie","tv")) applyCurrentOverride(current)
         }}
         TalkPlayerConnection.current()?.talkSnapshot()?.let { current ->
-            conversationContext.put("activePlayer",current).put("companionVersion", 23)
-            conversationContext.remove("imdbId")
-            for(key in listOf("id","type","season","episode","position","completed"))if(current.has(key))conversationContext.put(key,current.get(key))
+            val sanitized = sanitizeTalkPlayerSnapshot(current)
+            conversationContext.put("activePlayer",sanitized).put("companionVersion", 23)
+            applyCurrentOverride(sanitized)
         }
         val library = (context.applicationContext as AliflixApplication).libraryStore
         val identities = (library.likes.value.map { it to "favorite" } + library.myList.value.map { it to "saved" } +
-            library.recent.value.map { it to "watched" }).distinctBy { it.first.key }.take(48)
+            library.recent.value.map { it to "watched" })
+            .distinctBy { it.first.key }
+            .filter { (item, _) -> item.id > 0 || item.imdbId?.matches(imdbRegex) == true }
+            .take(48)
         conversationContext.put("library", JSONArray(identities.map { (item, kind) -> talkLibraryIdentity(item,kind) }))
-        val rejected=com.aliflix.app.recommendation.AskTaste(context).rejected().take(16).mapNotNull{key->val p=key.split(':');p.getOrNull(1)?.toIntOrNull()?.let{id->JSONObject().put("id",id).put("type",p[0])}}
+        val rejected=com.aliflix.app.recommendation.AskTaste(context).rejected().take(16).mapNotNull{key->val p=key.split(':');p.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let{id->JSONObject().put("id",id).put("type",p[0])}}
         conversationContext.put("rejected",JSONArray(rejected))
         conversationContext.put("libraryCounts",JSONObject().put("favorite",library.likes.value.size)
             .put("saved",library.myList.value.size).put("watched",library.recent.value.size))
         if(state.value.keepHistory)conversationContext.put("recentSuggestions",JSONArray(readSuggestions()))
         conversationContext.put("recentProgress",JSONArray((context.applicationContext as AliflixApplication)
             .playbackProgressStore.entries.value.values.sortedByDescending{it.updatedAtMillis}
+            .filter { it.media.id > 0 || it.media.imdbId?.matches(imdbRegex) == true }
             .take(8).map { p ->
                 talkLibraryIdentity(p.media,"watched").apply{remove("kind")}
                     .put("season",p.seasonNumber?:1).put("episode",p.episodeNumber?:1)
                     .put("position",p.positionSeconds).put("duration",p.durationSeconds)
                     .put("completed",talkPlaybackCompleted(p.positionSeconds,p.durationSeconds,p.completed))
             }))
-        val completedEpisodes = (context.applicationContext as AliflixApplication).playbackProgressStore.entries.value.values
-            .filter { it.media.key == progress?.media?.key && talkPlaybackCompleted(it.positionSeconds,it.durationSeconds,it.completed) }
-            .map { (it.seasonNumber ?: 1) to (it.episodeNumber ?: 1) }
+        val completedEpisodes = if (activeMediaType == "tv" && activeMediaKey != null) {
+            (context.applicationContext as AliflixApplication).playbackProgressStore.entries.value.values
+                .filter { it.media.key == activeMediaKey && talkPlaybackCompleted(it.positionSeconds,it.durationSeconds,it.completed) }
+                .map { (it.seasonNumber ?: 1) to (it.episodeNumber ?: 1) }
+        } else emptyList()
         conversationContext.put("viewedRanges", JSONArray(compactTalkViewedRanges(completedEpisodes).map { (season, first, last) ->
             JSONObject().put("season",season).put("first",first).put("last",last) }))
         responseLanguage?.let { conversationContext.put("responseLanguage",it) }
@@ -1207,13 +1282,6 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val now = SystemClock.elapsedRealtime()
         if(lastPlayerPreparationAt>0 && now-lastPlayerPreparationAt<12_000)return
         cancelPlayerPreparation()
-        current.remove("library")
-        current.remove("libraryCounts")
-        current.remove("recentSuggestions")
-        current.remove("rejected")
-        current.remove("agentPreferences")
-        current.put("recentProgress",JSONArray())
-        current.put("viewedRanges",JSONArray())
         lastPlayerPreparationAt=now
         playerPreparationKey = key
         playerPreparation = scope.launch {
@@ -1594,7 +1662,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         }
                         val result = analysisResult?.takeIf { it.optString("status") == "grounded" }
                             ?: fastSources?.takeIf { it.optString("status") in setOf("grounded", "research_ready") }
-                            ?: storyContext.cachedSources(scene)
+                            ?: storyContext.cachedSources(scene, question)
                         if (!current() || !samePause()) return@withTimeoutOrNull null
                         val latest = host.talkScene()?.takeIf { it.pauseKey() == owner } ?: return@withTimeoutOrNull null
                         val metadata = JSONObject(latest.metadata.toString())
@@ -1655,7 +1723,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             .put("instruction", (if (talkExactDialogueQuestion(resolvedQuestion))
                                 "Answer the wording question using the actual line and the characters' interpretation in this exchange. Quote the key words if useful. Explain only the uncertainty or distinction they establish here and leave out broader theories. "
                             else "Give the specific answer and its story link. ")+
-                                "Cover every clause. Check the dialogue and footage through this pause. State briefly if a role has not been revealed yet. No source commentary, shot description or repeat lookup. For a visible referent use scene_attention silently with currentFrameId." + ownership + perspective +
+                                "Cover every clause. Check the dialogue and footage through this pause. State briefly if a role has not been revealed yet. No source commentary, shot description or repeat lookup." +
+                                (if (activeFrameId != null) " For a visible referent use scene_attention silently with currentFrameId." else "") + ownership + perspective +
                                 if (recordingFrames.isNotEmpty()) " Check the earlier insert at earlierEvidenceFrameSeconds first. Read its visible label or reflection and connect it to the later dialogue. Explain what was in the file or recording before describing how it was found." else "")
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -1744,7 +1813,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     applyMicrophoneDecision(decision,1f,ticket,captureTicket=generation)
                 }
                 TalkPlayerConnection.current()?.let { host -> host.talkScene()?.let { scene ->
-                    if(conversationContext.optInt("companionVersion")<16)observeScene(scene) else if (backendSession != null) storyContext.prepare(scene,host)
+                    if(conversationContext.optInt("companionVersion")<16)observeScene(scene) else if (backendSession != null && scene.metadata.optInt("id") > 0) storyContext.prepare(scene,host)
                 } }
                 val pending=state.value.sending||awaitingToolAnswer||recommendationLookup
                 debugReadyGeneration=ticket;update{it.copy(phase=when {
@@ -2329,7 +2398,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val chunk=if(joinSpeechInput&&speechInputText.isNotBlank()&&!fragment.startsWith(speechInputText))" "+fragment.trimStart()else fragment
                 joinSpeechInput=false;speechInputText=appendTranscript(speechInputText,chunk);lastSpeechInputAt=now;inputText=speechInputText
                 if (!remoteSpeechActive) queueStandaloneSpokenDiscovery()
-                if(lastQuestionTurn==userTurn.get())commitQuestion()
+                if(lastQuestionTurn==userTurn.get()||responseTurn==userTurn.get())commitQuestion()
                 if(state.value.sending&&!state.value.answerComplete){answerDeadline.awaiting();update{v->v.copy(phase=if(speaking)v.phase else "Thinking")}}
             }
             // The human owns the floor. A model can still emit late audio/text
@@ -2518,6 +2587,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         } else {
                             // Keep usable results on a provider failure, without ever
                             // playing contradictory speech or retrying indefinitely.
+                            commitQuestion()
                             addLine(TalkLine("assistant",pendingTitles.joinToString(" · "){it.title+" ("+it.year+")"},finalReferences,titles=pendingTitles))
                             awaitingToolAnswer=false;pendingAnswerNeedsTitle=false;pendingToolReply=null
                             update{it.copy(sending=false,phase="Reply unavailable")};answerDeadline.clear();endOfAudio=true;debugTurnCompleteAt=SystemClock.elapsedRealtime();persistHistory()
@@ -2528,6 +2598,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     presentationDelivered=true
                     update{it.copy(answerComplete=true)}
                     answerDeadline.clear()
+                    commitQuestion()
                     addLine(TalkLine("assistant",outputText,finalReferences,titles=pendingTitles))
                     for(bytes in recommendationDelivery.drain())enqueueAudio(bytes,ticket)
                 }
@@ -2540,10 +2611,10 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val pending=tools.isNotEmpty()||awaitingToolAnswer
                 inputTurnActive=false;update { it.copy(sending=pending,answerComplete=it.answerComplete||!pending,phase=if(pending)"Thinking" else if(speaking)it.phase else if(it.textMode||!muted)"Listening" else "Muted") }
                 if(!pending)reconcileAnswerCards(outputText)
+                commitQuestion()
                 if(!pending)debugTurnCompleteAt=SystemClock.elapsedRealtime();endOfAudio=true;assistantLine=-1;outputText="";turnHasAudio=false;responseTurn=-1L;finalReferences=emptyList()
                 if(!pending)syncVisibleCardsToLive()
                 if(!pending&&state.value.textMode)runNativeNavigation()
-                commitQuestion()
                 persistHistory()
                 if(!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
                 if(tools.isNotEmpty())answerDeadline.awaiting(45000) else if(awaitingToolAnswer)answerDeadline.awaiting(4000)
@@ -2661,7 +2732,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 awaitingToolAnswer=true;pendingAnswerNeedsTitle=false;pendingToolReply=result;toolAnswerNudges=0
                 recommendationDelivery.clear();outputText="";assistantLine=-1;turnHasAudio=false;responseTurn=-1L;debugTurnCompleteAt=0
                 tools.remove(key)
-                if (TalkPlayerConnection.current() == null && recommendationPool.isNotEmpty()) {
+                val inPlayer = TalkPlayerConnection.current() != null
+                if (recommendationPool.isNotEmpty() && (!inPlayer || result.optString("status") == "displayed_on_screen")) {
                     publishVoiceCards(turn, recommendationPool, recommendationCount)
                     withTimeoutOrNull(350) { while (socketReady && !continuationIsIdle()) delay(25) }
                     val chosen = recommendationPool.take(recommendationCount.coerceIn(1, 16))
@@ -2672,10 +2744,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         pendingToolReply = result
                         toolAnswerNudges = 0
                         hydrateCards(chosen.filter { it.posterPath == null }, turn, epoch)
-                        val prompt = "All ${chosen.size} verified posters for \"$question\" are ALREADY DISPLAYED on the viewer's screen in visibleOnScreen (1..${chosen.size}). Speak directly with zero intro filler or UI narration: highlight 3-4 distinctive standouts (or briefly cover each if 4 or fewer) and leave the full list ready on screen. Never say 'once they appear'.\nVisible posters: " +
-                            state.value.cards.snapshot().optJSONArray("visibleOnScreen")?.toString().orEmpty().take(12000)
+                        val visibleJson = state.value.cards.snapshot().optJSONArray("visibleOnScreen")?.toString().orEmpty().take(12000)
+                        val prompt = if (!inPlayer) {
+                            "All ${chosen.size} verified posters for \"$question\" are ALREADY DISPLAYED on the viewer's screen in visibleOnScreen (1..${chosen.size}). Speak directly with zero intro filler or UI narration: highlight 3-4 distinctive standouts (or briefly cover each if 4 or fewer) and leave the full list ready on screen. Never say 'once they appear'.\nVisible posters: $visibleJson"
+                        } else {
+                            "The ${chosen.size} verified catalogue recommendations for \"$question\" are ready. Speak directly with zero intro filler or UI narration: highlight 3-4 distinctive standouts (or briefly cover each if 4 or fewer) by name with concrete observations. Retain each tmdbId, mediaType and year for follow-ups.\nVerified matches: $visibleJson"
+                        }
+                        sentConversationStateKey = conversationStateKey()
                         if (emitContinuation(prompt)) {
-                            syncVisibleCardsToLive()
                             answerDeadline.awaiting(9_000)
                         } else if (turn == userTurn.get() && !closed) {
                             commitSynthesizedVoicePresentation(turn, epoch)
@@ -2850,6 +2926,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if(updateExisting)update{value->
             val index=value.lines.indexOfLast{it.role=="user"}
             value.copy(lines=if(index<0)value.lines+TalkLine("user",lastQuestion)else value.lines.mapIndexed{i,line->if(i==index)line.copy(text=lastQuestion)else line})
+        }else if(responseTurn==userTurn.get()&&assistantLine>=0){
+            var nextAssistant=assistantLine
+            update{value->
+                val inserted=insertUserTalkLine(value.lines,lastQuestion,assistantLine)
+                nextAssistant=inserted.second
+                value.copy(lines=inserted.first)
+            }
+            assistantLine=nextAssistant
         }else addLine(TalkLine("user",lastQuestion))
         val subject=topicWords(lastQuestion,"",state.value.words);rememberFilmTopic(subject)
         // Never wipe posters already committed for the active user turn when late
@@ -2952,7 +3036,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             val echo=!ownedFixture&&probability>=.35f&&duplexGate.isEcho(frame,probability)
             val recentlySpeaking=speaking||(lastSpeakingAt>0L&&SystemClock.elapsedRealtime()-lastSpeakingAt<350L)
             inputTurns.accept(frame,probability,echo,outputActive=recentlySpeaking&&!ownedFixture,
-                endSilenceMs=if(conversationContext.has("activePlayer")) PLAYER_END_SILENCE_MS else if(inputTurns.isNoisyEnvironment)420 else 500,
+                endSilenceMs=if(conversationContext.has("activePlayer")) PLAYER_END_SILENCE_MS else if(inputTurns.isNoisyEnvironment) DISCOVER_NOISY_END_SILENCE_MS else DISCOVER_END_SILENCE_MS,
                 outputEnergy=if(recentlySpeaking&&!ownedFixture) outputEnergy * renderGain else 0.0)
         }
         val activeNow=inputTurns.active
@@ -2968,7 +3052,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
             if(decision.start){
                 pendingTailPcm.clear()
-                val continuing=speechInputTurn==userTurn.get()&&speechInputText.isNotBlank()&&!state.value.answerComplete&&!speaking&&remoteSpeechEndedAt>0&&SystemClock.elapsedRealtime()-remoteSpeechEndedAt<450
+                val continuing=speechInputTurn==userTurn.get()&&speechInputText.isNotBlank()&&!state.value.answerComplete&&!speaking&&remoteSpeechEndedAt>0&&SystemClock.elapsedRealtime()-remoteSpeechEndedAt<750
                 val prefix=if(continuing)speechInputText else ""
                 val interrupted=speaking||generationOpen
                 val oldGeneration=generationOpen
@@ -3215,14 +3299,16 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 require(bytes.size%2==0){"PCM16 requires complete samples"}
                 buffer.writing=true
                 try {
-                speaking = true
-                lastSpeakingAt = SystemClock.elapsedRealtime()
                 var at = 0
                 while (at < bytes.size && seq == sequence && isActive && ticket == epoch) {
                     val wrote = synchronized(outputLock) {
                         if (!isActive || ticket != epoch || seq != sequence) -1
-                        else if(awaitingInterrupt)0
-                        else runCatching { track.write(bytes, at, minOf(1920, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);echoProcessor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
+                        else {
+                            speaking = true
+                            lastSpeakingAt = SystemClock.elapsedRealtime()
+                            if (awaitingInterrupt) 0
+                            else runCatching { track.write(bytes, at, minOf(1920, bytes.size - at), AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1).also { count->if(count>0){outputEnvelope.offer(bytes,at,count,writtenSamples);echoProcessor?.render(bytes,at,count);duplexGate.reference(bytes,at,count);writtenSamples+=count/2} }
+                        }
                     }
                     if (wrote < 0) {if(seq==sequence&&ticket==epoch&&isActive)withContext(Dispatchers.Main){disconnected(ticket,false)};break}
                     if (wrote == 0) { delay(5); continue }
@@ -3375,12 +3461,12 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         update { it.copy(microphoneReady=true) }
     }
     private fun interruptOutput() {
-        speaking = false; lastSpeakingAt = 0L; localVoice = false; outputEnergy = 0.0; endOfAudio = false
+        localVoice = false; outputEnergy = 0.0; endOfAudio = false
         audio?.let{buffer->while(true){val chunk=buffer.chunks.tryReceive().getOrNull()?:break;buffer.bytes.addAndGet(-chunk.second.size)}}
         spokenAttention=null;researchNote=null
         clearFrameAttention()
         if(state.value.spokenCardKey!=null)update{it.copy(spokenCardKey=null)}
-        synchronized(outputLock) { echoProcessor?.discardRenderTail();runCatching { output?.pause(); output?.flush(); outputEnvelope.clear(); writtenSamples = 0;primingFrom=0;primingBegan=0; debugRenderedBaseline = 0 } }
+        synchronized(outputLock) { speaking = false; lastSpeakingAt = 0L; echoProcessor?.discardRenderTail();runCatching { output?.pause(); output?.flush(); outputEnvelope.clear(); writtenSamples = 0;primingFrom=0;primingBegan=0; debugRenderedBaseline = 0 } }
     }
     internal val debugPlayedSamples get() = writtenSamples
     internal fun debugStartLocalAudio(){check(BuildConfig.DEBUG);localAudioValidation=true;permitted=true;epoch++;startedAt=SystemClock.elapsedRealtime();startAudio(epoch)}
@@ -3580,8 +3666,6 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             // TLS close can write close_notify. Activity destruction must never
             // do socket cancellation or connection-pool eviction on main.
             runCatching { socket?.cancel() }
-            runCatching { http.dispatcher.cancelAll() }
-            runCatching { http.connectionPool.evictAll() }
         }
         // OkHttp owns in-flight WebSocket callbacks. Shutting its executor down
         // here races their close/failure dispatch and can terminate the process.

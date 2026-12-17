@@ -202,4 +202,45 @@ class TalkInputTurnGateTest {
   assertTrue("Expected tail-silence hold before turn end", sawHoldTail)
   assertTrue("Turn must end promptly in noisy room (ended at frame $endedAt)", endedAt in 12..16)
  }
+
+ @Test fun quietRoomPreservesSoftTrailingSpeechAndDiscoverKeepsBreathInsideOneTurn() {
+  fun sineWave(rms: Double): ByteArray = ByteArray(1024).also { out ->
+   val peak = rms * kotlin.math.sqrt(2.0) * 32767.0
+   for (i in 0 until 512) {
+    val s = (peak * kotlin.math.sin(2.0 * Math.PI * 400.0 * i / 16000.0)).toInt().coerceIn(-32768, 32767)
+    out[i * 2] = s.toByte()
+    out[i * 2 + 1] = (s shr 8).toByte()
+   }
+  }
+
+  val gate = TalkInputTurnGate()
+  val loudOpening = sineWave(0.12)
+  val softTail = sineWave(0.030)
+  val quietPause = ByteArray(1024)
+
+  var starts = 0
+  repeat(14) {
+   if (gate.accept(loudOpening, 0.92f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS).start) starts++
+  }
+  assertEquals(1, starts)
+  repeat(10) {
+   val d = gate.accept(softTail, 0.80f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS)
+   assertFalse("Soft trailing speech in quiet room must not be marked as tail silence", d.holdTail)
+   assertFalse(d.end)
+  }
+  repeat(29) { // 928ms natural breath
+   val d = gate.accept(quietPause, 0.0f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS)
+   assertFalse("Discover must not split across a ~928ms clause pause", d.end)
+  }
+  repeat(3) {
+   val d = gate.accept(loudOpening, 0.92f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS)
+   assertFalse(d.start)
+   assertFalse(d.end)
+  }
+  repeat(32) {
+   assertFalse(gate.accept(quietPause, 0.0f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS).end)
+  }
+  assertTrue(gate.accept(quietPause, 0.0f, echo = false, endSilenceMs = DISCOVER_END_SILENCE_MS).end)
+  assertFalse(gate.active)
+ }
 }

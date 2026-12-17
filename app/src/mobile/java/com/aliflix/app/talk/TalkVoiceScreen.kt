@@ -406,14 +406,14 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 !compact&&!panel&&hasCards&&safeAnchor.height>0f -> safeAnchor.translate(-screenOrigin)
                 else -> null
             }
-            TalkFloatingOrb(goal,if(panel)0f else roam,state.phase,{session.state.value.level},motion,tracker,if(compact)"talk-chat-orb" else "talk-orb",if(panel||compact)null else focusedBounds?.center,
+            TalkFloatingOrb(goal,if(panel)0f else roam,state.phase,duplex?.level ?: { session.state.value.level },motion,tracker,if(compact)"talk-chat-orb" else "talk-orb",if(panel||compact)null else focusedBounds?.center,
                 activity=talkOrbActivity(state,keyboardOpen&&!state.sending),initialPose=initialOrbPose,haloReady=talkVoiceHaloReady(state),
                 eyesClosed=!state.textMode && state.phase in setOf("Connecting","Reconnecting"),
                 blinkOnConnect=!state.textMode && state.microphoneReady,
                 motionBounds=orbBounds,
                 emotionState=emotionState,
                 userSpeaking=state.userSpeaking,
-                prosody=session::currentOutputProsody,
+                prosody=duplex?.prosody ?: session::currentOutputProsody,
                 externalBeat=activeBeat,
                 externalBeatSeq=beatSeq,
                 enableTactile=!panel && !compact)

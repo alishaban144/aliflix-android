@@ -116,6 +116,7 @@ export function liveSetup(context: TalkContext, model = TALK_MODEL) {
   if(tool.name==='show_title_cards')upgraded.parameters.properties.titles={...upgraded.parameters.properties.titles,maxItems:v21?16:8};
   if(tool.name==='title_facts')upgraded.parameters.properties.titles={...upgraded.parameters.properties.titles,maxItems:v21?12:8};
   if(v21&&tool.name==='show_title_cards')upgraded.description='Display or focus film/series posters in the app. Call silently alongside your reply when discussing newly named titles not already on screen. Keep existing visible cards during follow-ups; omit already-visible titles. Never announce card visibility.';
+  if(v21&&context.activePlayer&&tool.name==='conversation_topic')upgraded.description='Silently update the visual conversation theme only when the main subject changes (1-3 meaningful words, never filler). Do not call for questions about the active player title.';
   if(v21&&tool.name==='recommendations'){
    upgraded.description='Search the catalogue for released movies or TV series matching the user request or refinement. Infer mediaType (\'movie\' or \'tv\') from the request and context. Pass exact anchor names in similarTo for similar-to requests. Omit count unless the user explicitly asked for a specific number — never default to 3. Returned titles are immediately displayed on screen.';
    upgraded.parameters={type:'OBJECT',properties:{

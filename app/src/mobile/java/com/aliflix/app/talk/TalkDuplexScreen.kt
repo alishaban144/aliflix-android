@@ -3,6 +3,10 @@ package com.aliflix.app.talk
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
@@ -37,6 +41,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicReference
 
 private const val DUPLEX_ORIGIN = "https://aliflix-duplex.invalid"
 private const val DUPLEX_PAGE = "$DUPLEX_ORIGIN/"
@@ -44,6 +49,22 @@ private const val DUPLEX_PAGE = "$DUPLEX_ORIGIN/"
 private enum class DuplexState { Ready, Connecting, Connected, Permission, Audio, Network, Service, Ended }
 
 /** WebRTC owns audio only. Both surfaces keep their existing orb and controls. */
+internal fun duplexOrbPhase(
+    switchingToLive: Boolean,
+    connected: Boolean,
+    connecting: Boolean,
+    autoStarted: Boolean,
+    modelSpeaking: Boolean,
+    muted: Boolean,
+): String = when {
+    switchingToLive || connecting -> "Connecting"
+    !connected && !autoStarted -> "Connecting"
+    !connected -> "Reconnect"
+    modelSpeaking -> "Speaking"
+    muted -> "Muted"
+    else -> "Listening"
+}
+
 internal class DuplexAudio(
     val phase: String,
     val muted: Boolean,
@@ -51,6 +72,8 @@ internal class DuplexAudio(
     val toggleMute: () -> Unit,
     val retry: () -> Unit,
     val switchToLive: () -> Unit,
+    val level: () -> Float = { 0f },
+    val prosody: () -> TalkVoiceProsody = { TalkVoiceProsody.SILENT },
 ) {
     fun presentation(live: TalkVoiceState) = TalkVoiceState(
         phase = phase, muted = muted, microphoneReady = ready, voice = live.voice,
@@ -78,6 +101,7 @@ internal fun rememberDuplexAudio(
     var started by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var autoStarted by remember { mutableStateOf(false) }
     var recoveryAttempts by remember { mutableStateOf(0) }
+    val levelRef = remember { AtomicReference(0f) }
 
     fun end(next: DuplexState) {
         connectingJob?.cancel()
@@ -85,6 +109,7 @@ internal fun rememberDuplexAudio(
         connection?.stop()
         connection = null
         modelSpeaking = false
+        levelRef.set(0f)
         status = next
     }
 
@@ -147,7 +172,15 @@ internal fun rememberDuplexAudio(
             override fun onSpeaking(speaking: Boolean) {
                 if (connection !== active) return
                 modelSpeaking = speaking
+                if (!speaking) levelRef.set(0f)
             }
+
+            override fun onLevel(value: Float) {
+                if (connection !== active) return
+                levelRef.set(if (value.isFinite()) value.coerceIn(0f, 1f) else 0f)
+            }
+        }, onFocusLoss = {
+            if (connection === active) end(DuplexState.Ended)
         })
     }
 
@@ -234,13 +267,18 @@ internal fun rememberDuplexAudio(
         }
     }
     val ready = status == DuplexState.Connected
-    val phase = when {
-        switchingToLive || status == DuplexState.Connecting -> "Connecting"
-        status == DuplexState.Ready && !autoStarted -> "Connecting"
-        !ready -> "Reconnect"
-        modelSpeaking -> "Speaking"
-        muted -> "Muted"
-        else -> "Listening"
+    val phase = duplexOrbPhase(
+        switchingToLive = switchingToLive,
+        connected = ready,
+        connecting = status == DuplexState.Connecting || (status == DuplexState.Ready && !autoStarted),
+        autoStarted = autoStarted,
+        modelSpeaking = modelSpeaking,
+        muted = muted,
+    )
+    val level: () -> Float = { if (ready) levelRef.get() else 0f }
+    val prosody: () -> TalkVoiceProsody = {
+        val rms = if (ready && modelSpeaking) levelRef.get() else 0f
+        if (rms > 0.01f) TalkVoiceProsody(rms = rms, accent = (rms * 0.7f).coerceIn(0f, 1f)) else TalkVoiceProsody.SILENT
     }
     return DuplexAudio(phase, muted, ready, toggleMute = {
         muted = !muted
@@ -248,7 +286,7 @@ internal fun rememberDuplexAudio(
     }, retry = {
         recoveryAttempts = 0
         startWithPermission()
-    }, switchToLive = ::switchToLive)
+    }, switchToLive = ::switchToLive, level = level, prosody = prosody)
 }
 
 private abstract class DuplexBridge(private val view: WebView) {
@@ -257,17 +295,34 @@ private abstract class DuplexBridge(private val view: WebView) {
     abstract fun onOffer(sdp: String)
     abstract fun onStatus(value: String)
     abstract fun onSpeaking(speaking: Boolean)
+    abstract fun onLevel(value: Float)
 
     @JavascriptInterface fun offer(value: String) { view.post { onOffer(value) } }
     @JavascriptInterface fun status(value: String) { view.post { onStatus(value) } }
     @JavascriptInterface fun speaking(speaking: Boolean) { view.post { onSpeaking(speaking) } }
+    @JavascriptInterface fun level(value: Float) { onLevel(value) }
 }
 
 private class DuplexConnection(val view: WebView) {
     private var stopped = false
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     @SuppressLint("SetJavaScriptEnabled")
-    fun start(page: String, bridge: DuplexBridge) {
+    fun start(page: String, bridge: DuplexBridge, onFocusLoss: () -> Unit) {
+        val manager = view.context.getSystemService(AudioManager::class.java)
+        val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(talkAudioAttributes())
+            .setOnAudioFocusChangeListener({ change ->
+                if (!stopped && (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
+                    onFocusLoss()
+                }
+            }, Handler(Looper.getMainLooper()))
+            .build()
+        if (manager?.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            audioManager = manager
+            focusRequest = focus
+        }
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         view.importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -302,6 +357,9 @@ private class DuplexConnection(val view: WebView) {
     fun stop() {
         if (stopped) return
         stopped = true
+        focusRequest?.let { request -> runCatching { audioManager?.abandonAudioFocusRequest(request) } }
+        focusRequest = null
+        audioManager = null
         TalkAudioLease.markExternalRelease()
         // Let the page finish its DataChannel close after turning off the mic.
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({

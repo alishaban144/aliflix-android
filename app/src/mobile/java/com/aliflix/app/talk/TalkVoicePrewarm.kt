@@ -72,7 +72,7 @@ internal object TalkVoicePrewarm {
                 val owner = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull() ?: "guest"
                 val expectedScope = if (owner == "guest") "guest" else "user:$owner"
                 if (AccountLocalSnapshotStore(appContext).activeScope != expectedScope) return@launch
-                val key = "$owner|$expectedScope|discover|$voice"
+                val key = "$owner|$expectedScope|discover|$voice|en"
                 if (preparedKey == key && preparedDiscover != null) return@launch
 
                 val cachedToken = prefs.getString("token", null)
@@ -86,9 +86,9 @@ internal object TalkVoicePrewarm {
                     val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
                     val firebaseToken = user?.getIdToken(false)?.await()?.token
                     val idReq = Request.Builder()
-                        .url(BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/') + "/v1/talk/identity")
+                        .url(BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/') + "/v1/party/identity")
                         .post(
-                            JSONObject().apply { firebaseToken?.let { put("token", it) } }
+                            JSONObject().apply { firebaseToken?.let { put("idToken", it) } }
                                 .toString()
                                 .toRequestBody("application/json".toMediaType()),
                         )
@@ -110,16 +110,30 @@ internal object TalkVoicePrewarm {
                 val progress = appContext.playbackProgressStore.entries.value.values.maxByOrNull { it.updatedAtMillis }
                 val agent = TalkAgentWorkspace(appContext).also { it.restore() }
                 val library = appContext.libraryStore
+                val imdbRegex = Regex("tt\\d{1,12}")
                 val identities = (library.likes.value.map { it to "favorite" } +
                     library.myList.value.map { it to "saved" } +
-                    library.recent.value.map { it to "watched" }).distinctBy { it.first.key }.take(48)
+                    library.recent.value.map { it to "watched" })
+                    .distinctBy { it.first.key }
+                    .filter { (item, _) -> item.id > 0 || item.imdbId?.matches(imdbRegex) == true }
+                    .take(48)
                 val rejected = AskTaste(appContext).rejected().take(16).mapNotNull { rk ->
                     val p = rk.split(':')
-                    p.getOrNull(1)?.toIntOrNull()?.let { id -> JSONObject().put("id", id).put("type", p[0]) }
+                    p.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { id -> JSONObject().put("id", id).put("type", p[0]) }
                 }
+                val recentSuggestions = if (prefs.getBoolean("keep-history", true)) {
+                    runCatching {
+                        if (System.currentTimeMillis() - prefs.getLong("suggestions-at", 0L) > 7 * 86_400_000L) emptyList()
+                        else {
+                            val arr = JSONArray(prefs.getString("suggestions", "[]"))
+                            (0 until minOf(arr.length(), 24)).map { arr.getString(it) }
+                        }
+                    }.getOrDefault(emptyList())
+                } else emptyList()
                 val recentProgress = JSONArray(
                     appContext.playbackProgressStore.entries.value.values
                         .sortedByDescending { it.updatedAtMillis }
+                        .filter { it.media.id > 0 || it.media.imdbId?.matches(imdbRegex) == true }
                         .take(8)
                         .map { p ->
                             talkLibraryIdentity(p.media, "watched").apply { remove("kind") }
@@ -130,9 +144,11 @@ internal object TalkVoicePrewarm {
                                 .put("completed", talkPlaybackCompleted(p.positionSeconds, p.durationSeconds, p.completed))
                         },
                 )
-                val completedEpisodes = appContext.playbackProgressStore.entries.value.values
-                    .filter { it.media.key == progress?.media?.key && talkPlaybackCompleted(it.positionSeconds, it.durationSeconds, it.completed) }
-                    .map { (it.seasonNumber ?: 1) to (it.episodeNumber ?: 1) }
+                val completedEpisodes = if (progress?.media?.type == com.aliflix.app.model.MediaType.TV) {
+                    appContext.playbackProgressStore.entries.value.values
+                        .filter { it.media.key == progress.media.key && talkPlaybackCompleted(it.positionSeconds, it.durationSeconds, it.completed) }
+                        .map { (it.seasonNumber ?: 1) to (it.episodeNumber ?: 1) }
+                } else emptyList()
 
                 val convContext = JSONObject()
                     .put("companionVersion", 22)
@@ -143,12 +159,18 @@ internal object TalkVoicePrewarm {
                     .put("agentPreferences", agent.preferences())
                     .put("voice", voice)
                     .put("stickyLanguage", true)
+                    .put("responseLanguage", "en")
                     .put("season", progress?.seasonNumber ?: 1)
                     .put("episode", progress?.episodeNumber ?: 1)
                     .put("position", progress?.positionSeconds ?: 0)
                     .put("completed", progress?.let { talkPlaybackCompleted(it.positionSeconds, it.durationSeconds, it.completed) } == true)
                     .put("library", JSONArray(identities.map { (item, kind) -> talkLibraryIdentity(item, kind) }))
                     .put("rejected", JSONArray(rejected))
+                    .apply {
+                        if (prefs.getBoolean("keep-history", true)) {
+                            put("recentSuggestions", JSONArray(recentSuggestions))
+                        }
+                    }
                     .put(
                         "libraryCounts",
                         JSONObject()
@@ -164,8 +186,9 @@ internal object TalkVoicePrewarm {
                         }),
                     )
                 progress?.let { p ->
-                    convContext.put("id", p.media.id).put("type", p.media.type.routeName)
-                    p.media.imdbId?.takeIf { it.matches(Regex("tt\\d{1,12}")) }?.let { convContext.put("imdbId", it) }
+                    if (p.media.id > 0) convContext.put("id", p.media.id)
+                    convContext.put("type", p.media.type.routeName)
+                    p.media.imdbId?.takeIf { it.matches(imdbRegex) }?.let { convContext.put("imdbId", it) }
                 }
 
                 val currentScope = AccountLocalSnapshotStore(appContext).activeScope
@@ -203,8 +226,8 @@ internal object TalkVoicePrewarm {
     }
 
     @Synchronized
-    fun takePreparedDiscover(owner: String, scopeName: String, voice: String): TalkPreparedSocket? {
-        val expected = "$owner|$scopeName|discover|$voice"
+    fun takePreparedDiscover(owner: String, scopeName: String, voice: String, responseLanguage: String = "en"): TalkPreparedSocket? {
+        val expected = "$owner|$scopeName|discover|$voice|$responseLanguage"
         val sock = preparedDiscover ?: return null
         if (preparedKey != expected) {
             clearPrepared()

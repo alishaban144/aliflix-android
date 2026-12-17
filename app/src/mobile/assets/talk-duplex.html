@@ -10,11 +10,88 @@
     let remoteEvents;
     let stopped = false;
     const transcriptSources = new Map();
+    const activeModelTranscripts = new Set();
+    let isSpeaking = false;
+    let lastModelAudioAt = 0;
+    let clearSpeakingTimer = null;
+    let statsTimer = null;
+    let prevAudioEnergy = null;
+    let prevAudioDuration = null;
+    let lastSentLevel = -1;
     const audio = document.querySelector('audio');
+
+    function setSpeaking(next) {
+        const normalized = !!next;
+        if (normalized === isSpeaking) return;
+        isSpeaking = normalized;
+        try { AliflixDuplex.speaking(normalized); } catch {}
+    }
+
+    function setLevel(next) {
+        const clamped = Math.max(0, Math.min(1, Number.isFinite(next) ? next : 0));
+        if (clamped === 0 && lastSentLevel === 0) return;
+        if (clamped !== 0 && Math.abs(clamped - lastSentLevel) < 0.025) return;
+        lastSentLevel = clamped;
+        try { AliflixDuplex.level(clamped); } catch {}
+    }
+
+    function clearSpeakingState(resetLevel = false) {
+        activeModelTranscripts.clear();
+        if (clearSpeakingTimer !== null) {
+            clearTimeout(clearSpeakingTimer);
+            clearSpeakingTimer = null;
+        }
+        setSpeaking(false);
+        if (resetLevel) setLevel(0);
+    }
+
+    function startStats() {
+        if (stopped || statsTimer !== null) return;
+        statsTimer = setInterval(async () => {
+            if (stopped || !peer || peer.connectionState !== 'connected') return;
+            try {
+                const rows = [...(await peer.getStats()).values()];
+                const inbound = rows.find(row => row.type === 'inbound-rtp' && row.kind === 'audio');
+                if (!inbound) return;
+                let rms = 0;
+                if (typeof inbound.audioLevel === 'number') {
+                    rms = inbound.audioLevel;
+                } else if (typeof inbound.totalAudioEnergy === 'number' && typeof inbound.totalSamplesDuration === 'number') {
+                    if (prevAudioEnergy !== null && prevAudioDuration !== null && inbound.totalSamplesDuration > prevAudioDuration) {
+                        const deltaEnergy = Math.max(0, inbound.totalAudioEnergy - prevAudioEnergy);
+                        const deltaDuration = inbound.totalSamplesDuration - prevAudioDuration;
+                        rms = Math.sqrt(deltaEnergy / deltaDuration);
+                    }
+                    prevAudioEnergy = inbound.totalAudioEnergy;
+                    prevAudioDuration = inbound.totalSamplesDuration;
+                }
+                const now = Date.now();
+                setLevel(rms >= 0.008 ? Math.min(1, rms * 4.5) : 0);
+                if (rms >= 0.018) {
+                    lastModelAudioAt = now;
+                    if (clearSpeakingTimer !== null) {
+                        clearTimeout(clearSpeakingTimer);
+                        clearSpeakingTimer = null;
+                    }
+                    setSpeaking(true);
+                } else if (isSpeaking && ((activeModelTranscripts.size === 0 && now - lastModelAudioAt >= 450) || (now - lastModelAudioAt >= 1800))) {
+                    clearSpeakingState(false);
+                }
+            } catch {}
+        }, 80);
+    }
 
     function stop(complete = true) {
         if (stopped) return;
         stopped = true;
+        if (statsTimer !== null) {
+            clearInterval(statsTimer);
+            statsTimer = null;
+        }
+        clearSpeakingState(true);
+        prevAudioEnergy = null;
+        prevAudioDuration = null;
+        try { AliflixDuplex.level(0); } catch {}
         try { AliflixDuplex.speaking(false); } catch {}
         mic?.getTracks().forEach(track => track.stop());
         peer?.getSenders().forEach(sender => sender.track?.stop());
@@ -59,6 +136,7 @@
                 }
             };
             peer.onconnectionstatechange = () => {
+                if (peer.connectionState === 'connected') startStats();
                 if (peer.connectionState === 'failed') fail('network');
                 if (peer.connectionState === 'disconnected') {
                     setTimeout(() => {
@@ -68,7 +146,12 @@
             };
             function watchChannel(channel) {
                 channel.binaryType = 'arraybuffer';
-                channel.onopen = () => { if (!stopped) AliflixDuplex.status('connected'); };
+                channel.onopen = () => {
+                    if (!stopped) {
+                        startStats();
+                        AliflixDuplex.status('connected');
+                    }
+                };
                 channel.onclose = () => {
                     if (events?.readyState !== 'open' && remoteEvents?.readyState !== 'open') fail('network');
                 };
@@ -84,16 +167,24 @@
                 const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
                 switch (event.event_type) {
                     case 'output.audio.start':
-                        AliflixDuplex.speaking(true);
                         break;
                     case 'output.audio.stop':
-                        AliflixDuplex.speaking(false);
+                        clearSpeakingState(true);
                         break;
                     case 'interaction.status_update':
-                        if (event.status === 'idle') AliflixDuplex.speaking(false);
+                        if (event.status === 'idle') clearSpeakingState(true);
                         break;
                     case 'output.transcript.start':
-                        if (event.source === 'user') AliflixDuplex.speaking(false);
+                        if (event.source === 'user') clearSpeakingState(false);
+                        else if (event.source === 'model') {
+                            if (id) activeModelTranscripts.add(id);
+                            if (clearSpeakingTimer !== null) {
+                                clearTimeout(clearSpeakingTimer);
+                                clearSpeakingTimer = null;
+                            }
+                            if (!isSpeaking) lastModelAudioAt = Date.now();
+                            setSpeaking(true);
+                        }
                         if (id && ['user', 'model'].includes(event.source)) {
                             if (transcriptSources.size >= 24) transcriptSources.delete(transcriptSources.keys().next().value);
                             transcriptSources.set(id, event.source);
@@ -101,10 +192,28 @@
                         break;
                     case 'output.transcript.delta':
                         const source = event.source ?? transcriptSources.get(id);
-                        if (source === 'model') AliflixDuplex.speaking(true);
-                        else if (source === 'user') AliflixDuplex.speaking(false);
+                        if (source === 'model') {
+                            if (id) activeModelTranscripts.add(id);
+                            if (clearSpeakingTimer !== null) {
+                                clearTimeout(clearSpeakingTimer);
+                                clearSpeakingTimer = null;
+                            }
+                            if (!isSpeaking) lastModelAudioAt = Date.now();
+                            setSpeaking(true);
+                        } else if (source === 'user') clearSpeakingState(false);
                         break;
-                    case 'output.transcript.stop': transcriptSources.delete(id); break;
+                    case 'output.transcript.stop':
+                        transcriptSources.delete(id);
+                        if (activeModelTranscripts.delete(id) && activeModelTranscripts.size === 0) {
+                            if (clearSpeakingTimer !== null) clearTimeout(clearSpeakingTimer);
+                            clearSpeakingTimer = setTimeout(() => {
+                                clearSpeakingTimer = null;
+                                if (!stopped && activeModelTranscripts.size === 0 && Date.now() - lastModelAudioAt >= 320) {
+                                    setSpeaking(false);
+                                }
+                            }, 360);
+                        }
+                        break;
                     case 'interaction.requires_reconnection': fail('network'); break;
                     case 'interaction.completed': fail('ended'); break;
                     case 'interaction.cancelled': case 'error': fail('service'); break;
