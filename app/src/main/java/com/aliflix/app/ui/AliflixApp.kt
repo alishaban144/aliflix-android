@@ -518,7 +518,6 @@ private fun AliflixAppContent(
     val playbackPreferences by viewModel.playbackPreferences.collectAsState()
     val ramoflixConfig = playbackPreferences.ramoflixConfig
     val moviepireBaseUrl = playbackPreferences.moviepireBaseUrl
-    val dorabyBaseUrl = playbackPreferences.dorabyBaseUrl
     val activity = LocalActivity.current as ComponentActivity
     val updateManagerLazy = remember(activity) { lazy(LazyThreadSafetyMode.NONE) { AppUpdateManager(activity) } }
     val updateScope = rememberCoroutineScope()
@@ -1534,13 +1533,11 @@ private fun AliflixAppContent(
 
         urlDialogProvider?.let { provider ->
             val currentUrl = when (provider) {
-                MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                 MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> provider.defaultBaseUrl
                 PlaybackProviderId.MIRURO -> provider.defaultBaseUrl
-                PlaybackProviderId.ANIKURO -> provider.defaultBaseUrl
                 PlaybackProviderId.RAMOFLIX -> ramoflixConfig.baseUrl
                 PlaybackProviderId.MOVIEPIRE -> moviepireBaseUrl
-                PlaybackProviderId.DORABY -> dorabyBaseUrl
             }
             MobileProviderUrlDialog(
                 providerName = provider.displayName,
@@ -1549,25 +1546,21 @@ private fun AliflixAppContent(
                 defaultUrl = provider.defaultBaseUrl,
                 onSave = { newUrl ->
                     when (provider) {
-                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                         MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit
                         PlaybackProviderId.MIRURO -> Unit
-                        PlaybackProviderId.ANIKURO -> Unit
                         PlaybackProviderId.RAMOFLIX -> viewModel.updateRamoflixUrl(newUrl)
                         PlaybackProviderId.MOVIEPIRE -> viewModel.updateMoviepireUrl(newUrl)
-                        PlaybackProviderId.DORABY -> viewModel.updateDorabyUrl(newUrl)
                     }
                     urlDialogProvider = null
                 },
                 onReset = {
                     when (provider) {
-                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                         MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit
                         PlaybackProviderId.MIRURO -> Unit
-                        PlaybackProviderId.ANIKURO -> Unit
                         PlaybackProviderId.RAMOFLIX -> viewModel.resetRamoflixUrl()
                         PlaybackProviderId.MOVIEPIRE -> viewModel.resetMoviepireUrl()
-                        PlaybackProviderId.DORABY -> viewModel.resetDorabyUrl()
                     }
                     urlDialogProvider = null
                 },

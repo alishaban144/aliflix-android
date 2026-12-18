@@ -73,40 +73,72 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
                 }
                 selection.media.copy(imdbId=identity)
             } else selection.media
-            val base=selection.source.baseUrl.trimEnd('/')
-            val titleKey="aniworld:${selection.media.key}"
-            val titleUrl=titles[titleKey] ?: run {
-                val raw=SerienstreamHttp.post("$base/ajax/search",base,"keyword=${encoded(selection.media.title)}")
-                val results=JSONArray(raw)
-                if(results.length()==0) throw ProviderItemUnavailable(selection.source.identity)
-                val candidates=(0 until results.length()).mapNotNull { index -> ownedSiteUrl(
-                    results.getJSONObject(index).optString("link"),base,Regex("/anime/stream/[^/]+")) }.distinct().take(10)
-                firstSuccessful(candidates.map { url -> suspend {
-                    require(aniworldTitleMatches(page(url),identified)) { "AniWorld title identity mismatch" };url
-                } },parallelism=2).also { titles[titleKey]=it }
+            val base = selection.source.baseUrl.trimEnd('/')
+            val titleKey = "aniworld:${selection.media.key}"
+            val slug = java.text.Normalizer.normalize(selection.media.title.lowercase(java.util.Locale.ROOT), java.text.Normalizer.Form.NFKD)
+                .replace(Regex("\\p{M}"), "").replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            val index = titles[titleKey]?.let { cachedUrl ->
+                try {
+                    page(cachedUrl).also { require(aniworldTitleMatches(it, identified)) { "AniWorld title changed" } }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    titles.remove(titleKey, cachedUrl)
+                    throw error
+                }
+            } ?: run {
+                val direct = "$base/anime/$slug"
+                val directPage = try {
+                    if (slug.isNotBlank()) page(direct).takeIf { aniworldTitleMatches(it, identified) } else null
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                if (directPage != null) {
+                    return@run directPage.also { titles[titleKey] = it.location() }
+                }
+
+                val candidates = linkedSetOf<String>()
+                val searchPage = runCatching { page("$base/suche?term=${encoded(selection.media.title)}", base) }.getOrNull()
+                currentCoroutineContext().ensureActive()
+                if (searchPage != null) {
+                    candidates += aniworldSearchCandidates(searchPage, base)
+                }
+                if (candidates.isEmpty()) {
+                    val raw = runCatching { SerienstreamHttp.post("$base/ajax/search", base, "keyword=${encoded(selection.media.title)}") }.getOrNull()
+                    currentCoroutineContext().ensureActive()
+                    if (raw != null && raw.trimStart().startsWith("[")) {
+                        val results = JSONArray(raw)
+                        for (index in 0 until results.length()) {
+                            ownedSiteUrl(results.getJSONObject(index).optString("link"), base, Regex("/anime/(?:stream/)?[^/]+"))
+                                ?.let(candidates::add)
+                        }
+                    }
+                }
+                if (candidates.isEmpty()) throw ProviderItemUnavailable(selection.source.identity)
+                firstSuccessful(candidates.take(10).map { url -> suspend {
+                    page(url).also { require(aniworldTitleMatches(it, identified)) { "AniWorld title identity mismatch" } }
+                } }, parallelism = 2).also { titles[titleKey] = it.location() }
             }
-            val index=try { page(titleUrl).also { require(aniworldTitleMatches(it,identified)) { "AniWorld title changed" } } }
-                catch(cancelled:CancellationException) { throw cancelled }
-                catch(error:Exception) { titles.remove(titleKey,titleUrl);throw error }
-            val repository=MobileEpisodeRepository(activity,RecommendationAiClient(com.aliflix.app.BuildConfig.RECOMMENDATION_AI_BASE_URL))
-            val seasons=repository.seasons(selection.media.id).filter { it.number>0 }
-            val requestedSeason=selection.seasonNumber ?: 1
-            require(seasons.any { it.number==requestedSeason && (selection.episodeNumber ?: 1) in 1..it.episodeCount }) { "Unknown catalogue episode" }
-            var remaining=seasons.filter { it.number<requestedSeason }.sumOf { it.episodeCount }+(selection.episodeNumber ?: 1)
-            require(remaining>0)
-            val siteSeasons=index.select("a[href]").mapNotNull { ownedSiteUrl(it.absUrl("href"),base,
-                Regex("/anime/stream/[^/]+/staffel-[1-9][0-9]*")) }.distinct().sortedBy { it.substringAfterLast("staffel-").toInt() }
-            var episodePage:Document?=null
+            val repository = MobileEpisodeRepository(activity, RecommendationAiClient(com.aliflix.app.BuildConfig.RECOMMENDATION_AI_BASE_URL))
+            val seasons = repository.seasons(selection.media.id).filter { it.number > 0 }
+            val requestedSeason = selection.seasonNumber ?: 1
+            require(seasons.any { it.number == requestedSeason && (selection.episodeNumber ?: 1) in 1..it.episodeCount }) { "Unknown catalogue episode" }
+            var remaining = seasons.filter { it.number < requestedSeason }.sumOf { it.episodeCount } + (selection.episodeNumber ?: 1)
+            require(remaining > 0)
+            val siteSeasons = index.select("a[href]").mapNotNull { ownedSiteUrl(it.absUrl("href"), base,
+                Regex("/anime/(?:stream/)?[^/]+/staffel-[1-9][0-9]*")) }.distinct().sortedBy { it.substringAfterLast("staffel-").toInt() }
+            var episodePage: Document? = null
             for (seasonUrl in siteSeasons.take(80)) {
                 currentCoroutineContext().ensureActive()
-                val season=page(seasonUrl)
-                val episodes=season.select("a[href]").mapNotNull { ownedSiteUrl(it.absUrl("href"),base,
-                    Regex(Regex.escape(URI(seasonUrl).path)+"/episode-[1-9][0-9]*")) }.distinct()
+                val season = page(seasonUrl)
+                val episodes = season.select("a[href]").mapNotNull { ownedSiteUrl(it.absUrl("href"), base,
+                    Regex(Regex.escape(URI(seasonUrl).path) + "/episode-[1-9][0-9]*")) }.distinct()
                     .sortedBy { it.substringAfterLast("episode-").toInt() }
-                if (remaining<=episodes.size) { episodePage=page(episodes[remaining-1]);break }
-                remaining-=episodes.size
+                if (remaining <= episodes.size) { episodePage = page(episodes[remaining - 1]); break }
+                remaining -= episodes.size
             }
-            val document=episodePage ?: error("AniWorld episode mapping could not be verified")
+            val document = episodePage ?: error("AniWorld episode mapping could not be verified")
             document to aniworldPlaybackLinks(document)
         }
     }
@@ -122,7 +154,8 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
         val eligible=links.filter { it.label !in excluded && (!strict || it.label==preferred) &&
             (audio==null || it.language==audio) }
         val ordered=eligible.sortedWith(compareBy<SitePlaybackLink> { if(it.label==preferred) 0 else 1 }
-            .thenBy { if(it.language==desired || it.language.substringBefore('-')==desired) 0 else 1 })
+            .thenBy { if(it.language==desired || it.language.substringBefore('-')==desired) 0 else 1 }
+            .thenBy { if(it.server.equals("VOE", true)) 0 else 1 })
         require(ordered.isNotEmpty()) { "Selected site audio/host unavailable" }
         // Race host mirrors within a bounded budget; an unresponsive first host cannot hide a working second.
         val winner=firstSuccessful(ordered.mapIndexed { index,link -> suspend {
@@ -135,9 +168,11 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
                 val request=withTimeout(if (link.server == "Byse") 18_000L else 8_000L) {
                 val action=if(link.token.isNotBlank()) {
                     val csrf=document.selectFirst("meta[name=csrf-token]")?.attr("content") ?: error("Missing site session")
-                    val result=JSONObject(SerienstreamHttp.post("https://filmo.to/n",document.location(),
+                    val docUri = URI(document.location())
+                    val docOrigin = "${docUri.scheme}://${docUri.rawAuthority}"
+                    val result=JSONObject(SerienstreamHttp.post("$docOrigin/n",document.location(),
                         JSONObject().put("p",link.token).toString(),json=true,csrf=csrf))
-                    "https://filmo.to/n/${encoded(result.getString("x"))}"
+                    "$docOrigin/n/${encoded(result.getString("x"))}"
                 } else link.url
                 val target=if (link.server.equals("Byse", true) && link.token.isNotBlank()) {
                     val playerPage = page(action, document.location())
@@ -216,16 +251,46 @@ internal fun filmoPlaybackLinks(page:Document):List<SitePlaybackLink> = page.sel
         if(name !in setOf("VOE", "Byse")) null else SitePlaybackLink(name,language,page.location(),token,variant)
     }
 }.distinctBy { it.label }
+internal fun aniworldSearchCandidates(page: Document, base: String): List<String> =
+    page.select("a.show-cover[href], .show-cover[href], a[href^=/anime/]").mapNotNull { anchor ->
+        ownedSiteUrl(anchor.absUrl("href").ifBlank { anchor.attr("href") }, base, Regex("/anime/(?:stream/)?[^/]+"))
+    }.distinct()
+
 internal fun aniworldTitleMatches(page:Document,media:Media):Boolean {
-    val imdb=page.select("a[data-imdb]").map { it.attr("data-imdb") }.filter { it.matches(Regex("tt[0-9]+")) }
+    val imdb=(page.select("a[data-imdb]").map { it.attr("data-imdb") } +
+        page.select("a[href*=imdb.com/title/]").mapNotNull { Regex("tt[0-9]+").find(it.attr("href"))?.value })
+        .filter { it.matches(Regex("tt[0-9]+")) }.distinct()
     if(!media.imdbId.isNullOrBlank() && imdb.isNotEmpty()) return media.imdbId in imdb
     val title=page.selectFirst("h1") ?: return false
     return (listOf(title.text())+title.attr("data-alternativeTitles").split(',')).any { siteTitle(it)==siteTitle(media.title) } &&
-        page.select("a[href*=/jahr/]").any { it.text()==media.year.take(4) }
+        page.select("a[href*=/jahr/]").any { it.text().trim()==media.year.take(4) }
 }
-internal fun aniworldPlaybackLinks(page:Document):List<SitePlaybackLink> = page.select(".hosterSiteVideo li[data-link-target]").mapNotNull { link ->
-    val name=link.selectFirst("h4")?.text().orEmpty()
-    val audio=when(link.attr("data-lang-key")) { "1"->"de";"2"->"ja-en";"3"->"ja-de";else->return@mapNotNull null }
-    val url=ownedSiteUrl(link.attr("data-link-target"),page.location(),Regex("/redirect/[0-9]+")) ?: return@mapNotNull null
-    if(name !in setOf("VOE","Doodstream","Filemoon","Vidmoly")) null else SitePlaybackLink(name,audio,url)
-}.distinctBy { it.label }
+internal fun aniworldPlaybackLinks(page:Document):List<SitePlaybackLink> {
+    val supportedHosts = setOf("VOE","Doodstream","Filemoon","Vidmoly")
+    val modern = page.select("#episode-links [data-play-url]").mapNotNull { button ->
+        val name = button.attr("data-provider-name").trim()
+        if (name !in supportedHosts) return@mapNotNull null
+        val audio = when (button.attr("data-track-key").lowercase().trim()) {
+            "de" -> "de"
+            "ja+en" -> "ja-en"
+            "ja+de" -> "ja-de"
+            else -> when (button.attr("data-language-id").trim()) {
+                "1" -> "de"
+                "2" -> "ja-en"
+                "3" -> "ja-de"
+                else -> return@mapNotNull null
+            }
+        }
+        val url = ownedSiteUrl(button.absUrl("data-play-url").ifBlank { button.attr("data-play-url") }, page.location(), Regex("/r")) ?: return@mapNotNull null
+        SitePlaybackLink(name, audio, url)
+    }
+    if (modern.isNotEmpty()) {
+        return modern.distinctBy { it.label }.sortedBy { if (it.server.equals("VOE", true)) 0 else 1 }
+    }
+    return page.select(".hosterSiteVideo li[data-link-target]").mapNotNull { link ->
+        val name=link.selectFirst("h4")?.text().orEmpty()
+        val audio=when(link.attr("data-lang-key")) { "1"->"de";"2"->"ja-en";"3"->"ja-de";else->return@mapNotNull null }
+        val url=ownedSiteUrl(link.attr("data-link-target"),page.location(),Regex("/redirect/[0-9]+")) ?: return@mapNotNull null
+        if(name !in supportedHosts) null else SitePlaybackLink(name,audio,url)
+    }.distinctBy { it.label }
+}

@@ -1310,6 +1310,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (germanWarmKey == key && germanWarmup?.isActive == true) return
         germanWarmup?.cancel(); germanPrepared = null; germanWarmKey = key; germanEdition = "Preparing"
         germanWarmup = lifecycleScope.launch {
+            if (NetworkPlaybackProfile.current(this@NativePlayerActivity).deferBackgroundWarmups) {
+                var waitedMs = 0L
+                while (isActive && waitedMs < 12_000L) {
+                    val p = controller
+                    if (p != null && p.isPlaying && (p.bufferedPosition - p.currentPosition) >= 8_000L) break
+                    delay(400L)
+                    waitedMs += 400L
+                }
+            }
             val candidate = current.copy(source = com.aliflix.app.model.PlaybackSource(MobilePlaybackProvider.SERIENSTREAM))
             var attempts = 0
             while (isActive && selection?.let { com.aliflix.app.data.playbackProgressKey(it) } == key) {
@@ -1543,12 +1552,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             com.aliflix.app.model.PlaybackProviderId.CINEJOY ->
                 CineJoyNativeCatalog.fetchServers().map(CineJoyNativeCatalog::serverLabel)
             com.aliflix.app.model.MobilePlaybackProvider.MOVY,
+            com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
             com.aliflix.app.model.MobilePlaybackProvider.FLIXER -> listOf(provider.displayName)
             com.aliflix.app.model.PlaybackProviderId.MOVIEPIRE,
+            com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
             com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES -> preferredNativeEmbeds(probe).map { it.first }
-            com.aliflix.app.model.PlaybackProviderId.MIRURO,
-            com.aliflix.app.model.PlaybackProviderId.ANIKURO,
-            -> listOf(provider.displayName)
+            com.aliflix.app.model.PlaybackProviderId.MIRURO -> listOf(provider.displayName)
             else -> FmovieNativeCatalog().embeds(probe).map { it.first }
         }
     }
@@ -1693,6 +1702,16 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         companionCaptions.clear()
         companionDiscovery = lifecycleScope.launch {
             fun ownsPlayback() = selection?.key == current.key && NativePlaybackService.activeStreamUrl == base.url
+            if (NetworkPlaybackProfile.current(this@NativePlayerActivity).deferBackgroundWarmups) {
+                var waitedMs = 0L
+                while (isActive && ownsPlayback() && waitedMs < 12_000L) {
+                    val p = controller
+                    if (p != null && p.isPlaying && (p.bufferedPosition - p.currentPosition) >= 8_000L) break
+                    delay(400L)
+                    waitedMs += 400L
+                }
+                if (!ownsPlayback()) return@launch
+            }
             launch {
                 val captions = FlixerSubtitleRepository.tracks(current)
                 if (ownsPlayback()) publishCompanionCaptions(captions)
@@ -2174,21 +2193,25 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         warmed ?: racePlaybackSources(batch) { candidate ->
                             val adapter = NativeStreamResolver(this@NativePlayerActivity, progress, resolverHost)
                             var server = ""
+                            val attemptStartedAt = android.os.SystemClock.elapsedRealtime()
+                            val isSlow = NetworkPlaybackProfile.current(this@NativePlayerActivity).tier == NetworkTier.SLOW
                             val excluded = excludedBySource.getOrPut(candidate.source.identity) { mutableSetOf() }
                             val savedServer = if (candidate.source == savedRoute?.selection?.source) savedRoute.server else if (candidate.source.identity.name == savedProvider) history.getString("$seriesKey:server", null) else null
                             try {
-                                val budget: Long = when (candidate.source.identity) {
+                                val baseBudget: Long = when (candidate.source.identity) {
                                     com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD -> 60_000
                                     MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> 36_000
                                     com.aliflix.app.model.PlaybackProviderId.MIRURO -> 45_000
-                                    com.aliflix.app.model.PlaybackProviderId.ANIKURO -> 60_000
                                     com.aliflix.app.model.PlaybackProviderId.CINEJOY,
                                     com.aliflix.app.model.MobilePlaybackProvider.FLIXER,
+                                    com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
+                                    com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
                                     com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES,
                                     com.aliflix.app.model.MobilePlaybackProvider.MOVY -> 35_000
-                                    else -> 16_000
+                                    else -> 20_000
                                 }
-                                val request = withTimeout(if (refreshPass) minOf(budget, 12_000L) else budget) {
+                                val budget = if (isSlow) (baseBudget * 4 / 3) else baseBudget
+                                val request = withTimeout(if (refreshPass) minOf(budget, 15_000L) else budget) {
                                     adapter.resolve(candidate, resume, excluded, strictPreferredServer = pinned || (candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.CINEJOY && cineJoyRetryServer != null),
                                         validateSingle = true,
                                         parallelism = if (batch.size > 1) 1 else 2,
@@ -2200,9 +2223,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         preferredServer = (if (candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.CINEJOY) cineJoyRetryServer else null) ?: (if (candidate.source == startingSource) preferredServer?.takeUnless { it in excluded } else null) ?: savedServer?.takeUnless { it in excluded },
                                         onServers = { names -> if (names.isNotEmpty()) resolvedServerNames[serverCatalogueKey(candidate)] = (resolvedServerNames[serverCatalogueKey(candidate)].orEmpty() + names).distinct() }) { server = it }
                                 }
+                                ProviderHealthTracker.recordSuccess(
+                                    candidate.source.identity,
+                                    server,
+                                    android.os.SystemClock.elapsedRealtime() - attemptStartedAt,
+                                )
                                 Triple(candidate, server, request)
                             } catch (error: Exception) {
                                 ensureActive()
+                                ProviderHealthTracker.recordFailure(candidate.source.identity, server = "", error = error)
                                 if (error is SerienstreamVerificationRequired) {
                                     providerVerification = error
                                     throw error
@@ -2260,6 +2289,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         return@launch
                     } catch (error: Exception) {
                         ensureActive()
+                        ProviderHealthTracker.recordFailure(candidate.source.identity, server, error)
                         android.util.Log.w("AliflixPlayback", "Native preparation failed for $server", error)
                         if (!pinned && !refreshPass && refreshablePlaybackFailure(error, resolvedStream = true)) {
                             refreshable.add(candidate.source.identity)
@@ -2443,7 +2473,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
     }
 
-    private suspend fun awaitNativeReady(url: String, attempt: String, expectsAudio: Boolean = false) = withTimeout(30_000) {
+    private suspend fun awaitNativeReady(url: String, attempt: String, expectsAudio: Boolean = false) = withTimeout(
+        if (NetworkPlaybackProfile.current(this).tier == NetworkTier.SLOW) 45_000 else 30_000,
+    ) {
         while (true) {
             ensureActive()
             if (nativeAttemptMatches(attempt, NativePlaybackService.activeRequestId, url, NativePlaybackService.activeStreamUrl)) {

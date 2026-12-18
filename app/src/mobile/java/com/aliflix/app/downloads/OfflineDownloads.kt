@@ -68,6 +68,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
     val preferredTier get() = readDownloadQualityTier(preferences)
 
     init {
+        NetworkPlaybackProfile.ensureInitialized(context)
         manager.maxParallelDownloads = 2
         manager.minRetryCount = 12
         manager.requirements = Requirements(Requirements.NETWORK)
@@ -245,16 +246,34 @@ internal class OfflineDownloads private constructor(val context: Context) {
 internal class DownloadStorageException : IOException("Download storage limit reached")
 
 internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Factory {
+    val config = NetworkPlaybackProfile.current()
+    val referer = request.referer.trim()
     val headers = buildMap {
-        if (request.referer.isNotBlank()) {
-            put("Referer", request.referer)
-            val uri = Uri.parse(request.referer)
-            put("Origin", "${uri.scheme}://${uri.authority}")
+        if (referer.isNotBlank()) {
+            put("Referer", referer)
+            val uri = Uri.parse(referer)
+            if (!uri.scheme.isNullOrBlank() && !uri.authority.isNullOrBlank()) {
+                put("Origin", "${uri.scheme}://${uri.authority}")
+            }
         }
     }
     val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
-        .setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000).setDefaultRequestProperties(headers)
-    return ResolvingDataSource.Factory(http) { spec ->
+        .setConnectTimeoutMs(config.httpConnectTimeoutMs.coerceAtLeast(10_000))
+        .setReadTimeoutMs(config.httpReadTimeoutMs.coerceAtLeast(15_000))
+        .setAllowCrossProtocolRedirects(true)
+        .setTransferListener(NetworkPlaybackProfile.transferListener())
+        .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
+    val scoped = ResolvingDataSource.Factory(http) { spec ->
         request.resolveStreamSpec(spec)
+    }
+    val compat = DataSource.Factory {
+        HlsPlaylistCompatDataSource(scoped.createDataSource())
+    }
+    if (referer != CineJoyNativeCatalog.REFERER) return compat
+    val fragments = DataSource.Factory {
+        CineJoyFragmentDataSource(compat.createDataSource(), request.url)
+    }
+    return DataSource.Factory {
+        CineJoyAudioPlaylistDataSource(fragments.createDataSource(), request.url, fragments)
     }
 }

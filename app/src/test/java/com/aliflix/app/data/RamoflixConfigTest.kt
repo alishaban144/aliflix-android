@@ -8,7 +8,7 @@ class RamoflixConfigTest {
     @Test
     fun defaultUrlBuildsRamoflixSearch() {
         assertEquals(
-            "https://ramoflix.net/?s=Inception",
+            "https://ramoflix.org/?s=Inception",
             RamoflixConfig().buildWatchUrl("Inception"),
         )
     }

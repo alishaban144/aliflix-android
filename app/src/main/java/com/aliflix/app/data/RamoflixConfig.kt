@@ -18,7 +18,12 @@ data class RamoflixConfig(
     }
 
     companion object {
-        const val DEFAULT_URL = "https://ramoflix.net/"
+        const val DEFAULT_URL = "https://ramoflix.org/"
+
+        fun isLegacyRamoflixUrl(value: String?): Boolean = runCatching {
+            val host = URI(value?.trim().orEmpty()).host?.lowercase()?.removePrefix("www.")
+            host == "ramoflix.net"
+        }.getOrDefault(false)
 
         fun normalizeBaseUrl(value: String): String? {
             val trimmed = value.trim()

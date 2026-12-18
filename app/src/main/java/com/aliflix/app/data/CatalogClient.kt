@@ -1929,7 +1929,7 @@ class CatalogClient(
     )
 
     private companion object {
-        const val SITE_URL = "https://ramoflix.net"
+        const val SITE_URL = "https://ramoflix.org"
         const val TMDB_SITE_URL = "https://www.themoviedb.org"
         const val IMDB_SUGGESTION_URL =
             "https://v3.sg.media-imdb.com/suggestion/x"

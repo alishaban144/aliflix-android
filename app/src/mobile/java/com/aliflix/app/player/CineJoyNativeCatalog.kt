@@ -35,7 +35,7 @@ internal object CineJoyNativeCatalog {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
     /** Live order from /servers; used when the catalogue is unreachable. */
-    val FALLBACK_SERVERS = listOf("Lisbon", "Nebula", "Scout", "Riga", "Solara", "Athens")
+    val FALLBACK_SERVERS = listOf("Light", "Lisbon", "Nebula", "Sirius", "Polaris")
 
     fun serverLabel(server: String): String = "CineJoy / $server"
 
@@ -221,7 +221,17 @@ internal object CineJoyNativeCatalog {
         // seek reconnect cannot drift onto a server with different audio.
         val live = if (strictPreferredServer) listOfNotNull(preferred)
             else runCatching { fetchServers(userAgent) }.getOrDefault(FALLBACK_SERVERS)
-        val orderedServers = (listOfNotNull(preferred) + live.sortedBy { if (it == "Lisbon") 0 else 1 }).distinct()
+        val baseOrdered = (listOfNotNull(preferred) + live.sortedBy {
+            when (it) {
+                "Lisbon", "Light" -> 0
+                else -> 1
+            }
+        }).distinct()
+        val orderedServers = if (preferred != null || strictPreferredServer) baseOrdered
+        else {
+            val rankedLabels = ProviderHealthTracker.rankServers(com.aliflix.app.model.PlaybackProviderId.CINEJOY, baseOrdered.map(::serverLabel))
+            rankedLabels.mapNotNull(::serverFromLabel)
+        }
         val labels = orderedServers.map(::serverLabel)
         if (labels.isNotEmpty()) withContext(Dispatchers.Main.immediate) { onServers(labels) }
         val candidates = orderedServers.filter { serverLabel(it) !in excluded }

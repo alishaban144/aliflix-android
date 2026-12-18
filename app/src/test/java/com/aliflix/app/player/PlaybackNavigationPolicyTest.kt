@@ -8,10 +8,12 @@ class PlaybackNavigationPolicyTest {
     @Test
     fun allowsApprovedPlaybackHosts() {
         listOf(
-            "https://ramoflix.net/inception/",
+            "https://ramoflix.org/inception/",
             "https://moviepire.ru/watch/1275779",
             "https://moviepire.ru/watch/66732?s=2&e=3",
-            "https://doraby.com/movie/1083381",
+            "https://arrowtv.net/watch/movie/1083381",
+            "https://atlantic.bz/embed/movie/1083381",
+            "https://7movies.la/movie/27205/watch",
             "https://67movies.nl/watch/movie/27205",
             "https://player.vidlove.cc/embed/tv/66732/2/3",
             "https://www.345movie.nl/watch/movie/27205",
@@ -58,6 +60,8 @@ class PlaybackNavigationPolicyTest {
             "https://popcornmovies.io/watch",
             "https://toustream.xyz/watch",
             "https://bcine.ru/movie/1083381",
+            "https://doraby.com/movie/1083381",
+            "https://anikuro.to/watch",
         ).forEach { url ->
             assertFalse(url, PlaybackNavigationPolicy.isAllowedTopLevel(url))
         }
@@ -76,7 +80,7 @@ class PlaybackNavigationPolicyTest {
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("https://nontongo.win.example/ad"))
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("https://67movies.nl.evil.test/watch"))
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("https://player.vidlove.cc.evil.test/embed"))
-        assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("http://ramoflix.net/watch"))
+        assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("http://ramoflix.org/watch"))
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("http://67movies.nl/watch"))
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("http://player.vidlove.cc/embed"))
         assertFalse(PlaybackNavigationPolicy.isAllowedTopLevel("http://345movie.nl/watch"))

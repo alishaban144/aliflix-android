@@ -748,11 +748,6 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
     fun setAutoDisplaySubtitles(enabled: Boolean) =
         playbackProviderRepository.setAutoDisplaySubtitles(enabled)
 
-    fun updateDorabyUrl(newUrl: String) =
-        playbackProviderRepository.updateDorabyUrl(newUrl)
-
-    fun resetDorabyUrl() = playbackProviderRepository.resetDorabyUrl()
-
     init {
         viewModelScope.launch {
             com.aliflix.app.ui.launch.AliflixLaunchGate.awaitLaunchComplete()

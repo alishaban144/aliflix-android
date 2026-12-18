@@ -39,8 +39,8 @@ class NativeProviderPlaybackTest {
         )
         val provider = InstrumentationRegistry.getArguments().getString("liveProvider")
         val forceFallback = InstrumentationRegistry.getArguments().getString("liveFallback") == "true"
-        val cases = if (provider in setOf("ramoflix", "doraby")) (if (timingTitles) selections else selections + selections.last().copy(seasonNumber = 2, episodeNumber = 3, episodeTitle = "Bit by a Dead Bee"))
-            .map { it.copy(source = if (provider == "doraby") PlaybackSource.doraby() else PlaybackSource.ramoflix()) } else selections
+        val cases = if (provider == "ramoflix") (if (timingTitles) selections else selections + selections.last().copy(seasonNumber = 2, episodeNumber = 3, episodeTitle = "Bit by a Dead Bee"))
+            .map { it.copy(source = PlaybackSource.ramoflix()) } else selections
         cases.forEachIndexed { index, original ->
             val selection = if (forceFallback) original.copy(source = original.source.copy(baseUrl = "https://unavailable.aliflix.invalid")) else original
             if (forceFallback) (context.applicationContext as com.aliflix.app.AliflixApplication).playbackProgressStore

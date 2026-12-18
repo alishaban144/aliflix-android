@@ -5,10 +5,12 @@ import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.MobilePlaybackProvider
 import com.aliflix.app.model.PlaybackPreferences
 import com.aliflix.app.model.PlaybackSelection
+import com.aliflix.app.model.PlaybackSource
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
@@ -74,5 +76,21 @@ class IndianPlaybackCatalogueTest {
         }
         assertEquals(media, winner.media)
         assertEquals(MobilePlaybackProvider.FLIXER, winner.source.identity)
+    }
+
+    @Test fun cinegoAcceptsVidsrcShAndRejectsUnapprovedEmbeds() {
+        val doc = Jsoup.parse(
+            """<div class="sv-item" data-id="https://vidsrc.sh/embed/movie/123" data-srv="Vidsrc"></div>
+               <div class="sv-item" data-id="https://megacloudx.net/e/456" data-srv="MegaCloud"></div>
+               <div class="sv-item" data-id="https://untrusted.example/e/789" data-srv="Bad"></div>""",
+            "https://cinego.ws/movie/test/",
+        )
+        val links = IndianPlaybackCatalogue.parseCinegoServers(doc)
+        assertEquals(listOf("https://vidsrc.sh/embed/movie/123", "https://megacloudx.net/e/456"), links.map { it.url })
+
+        val englishMovie = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource(MobilePlaybackProvider.FLIXER))
+        val fallbacks = playbackSourceFallbacks(englishMovie, PlaybackPreferences()).map { it.source.identity }
+        assertTrue(MobilePlaybackProvider.HIMOVIES in fallbacks)
+        assertTrue(MobilePlaybackProvider.CINEGO in fallbacks)
     }
 }

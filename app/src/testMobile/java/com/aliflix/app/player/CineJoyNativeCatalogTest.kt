@@ -85,8 +85,8 @@ class CineJoyNativeCatalogTest {
         val variant = JSONObject().put("url", "https://cdn.example/video/video_1080p.m3u8")
             .put("mimeType", "application/x-mpegURL").put("manifestKind", "variant")
         assertFalse(shouldAwaitHlsMaster(master, 0))
-        assertTrue(shouldAwaitHlsMaster(variant, 7999))
-        assertFalse(shouldAwaitHlsMaster(variant, 8000))
+        assertTrue(shouldAwaitHlsMaster(variant, 1999))
+        assertFalse(shouldAwaitHlsMaster(variant, 2000))
         assertTrue(shouldReplaceNativeStream(variant, master))
         assertFalse(shouldReplaceNativeStream(master, variant))
     }

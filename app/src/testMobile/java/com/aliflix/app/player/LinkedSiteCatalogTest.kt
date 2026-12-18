@@ -79,6 +79,45 @@ class LinkedSiteCatalogTest {
             assertEquals(PlaybackProviderId.CINEJOY,preferences.sourceFor(media,PlaybackProviderId.CINEJOY).identity)
         }
     }
+    @Test fun redesignedAniworldParsesSearchCandidatesImdbLinksAndModernEpisodeLinks() {
+        val searchHtml = Jsoup.parse(
+            """<div class="search-results">
+                <a class="show-cover" href="/anime/black-clover">Black Clover</a>
+                <a href="/anime/black-clover">Black Clover</a>
+                <a href="https://evil.example/anime/black-clover">Untrusted</a>
+            </div>""",
+            "https://aniworld.to/suche?term=Black+Clover",
+        )
+        assertEquals(
+            listOf("https://aniworld.to/anime/black-clover"),
+            aniworldSearchCandidates(searchHtml, "https://aniworld.to"),
+        )
+        val episodeHtml = Jsoup.parse(
+            """<a href="https://www.imdb.com/title/tt7441658/">IMDb</a>
+            <div id="episode-links">
+                <button data-provider-name="Filemoon" data-track-key="de" data-play-url="/r?t=fm1"></button>
+                <button data-provider-name="VOE" data-track-key="ja+en" data-play-url="/r?t=voe2"></button>
+                <button data-provider-name="Doodstream" data-language-id="3" data-play-url="/r?t=dood3"></button>
+                <button data-provider-name="VOE" data-track-key="de" data-play-url="https://attacker.example/r?t=bad"></button>
+            </div>""",
+            "https://aniworld.to/anime/black-clover/staffel-1/episode-1",
+        )
+        val media = Media(73223, MediaType.TV, "Black Clover", imdbId = "tt7441658")
+        assertTrue(aniworldTitleMatches(episodeHtml, media))
+        assertFalse(aniworldTitleMatches(episodeHtml, media.copy(imdbId = "tt0000001")))
+        val links = aniworldPlaybackLinks(episodeHtml)
+        assertEquals(listOf("VOE", "Filemoon", "Doodstream"), links.map { it.server })
+        assertEquals(listOf("ja-en", "de", "ja-de"), links.map { it.language })
+        assertEquals(
+            listOf(
+                "https://aniworld.to/r?t=voe2",
+                "https://aniworld.to/r?t=fm1",
+                "https://aniworld.to/r?t=dood3",
+            ),
+            links.map { it.url },
+        )
+    }
+
     @Test fun nativeEpisodeHandoffKeepsVerifiedImdbMetadata() {
         val episode=Episode(3,7,"An episode",imdbId="tt1234567",imdbRating=8.7,imdbVoteCount=1234,imdbRatingState=RatingSourceState.VERIFIED)
         val selection=PlaybackSelection(Media(2,MediaType.TV,"Series"),3,7,availableEpisodes=listOf(episode))

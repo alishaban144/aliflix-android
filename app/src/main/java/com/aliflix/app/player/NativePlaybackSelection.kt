@@ -32,7 +32,10 @@ internal fun nativeSelection(raw: String): PlaybackSelection = JSONObject(raw).l
                 imdbVoteCount=it.optInt("imdbVoteCount").takeIf { _->it.has("imdbVoteCount") && !it.isNull("imdbVoteCount") },
                 imdbRatingState=runCatching { RatingSourceState.valueOf(it.optString("imdbRatingState")) }.getOrNull())
         } },
-        source = PlaybackSource(PlaybackProvider.valueOf(json.getString("provider")), json.getString("baseUrl")))
+        source = PlaybackSource(
+            PlaybackProvider.fromStoredValue(json.getString("provider")) ?: defaultGeneralPlaybackProvider(),
+            json.getString("baseUrl"),
+        ))
 }
 
 // Installed by the mobile room client. Other form factors retain their original launch behavior.
@@ -64,23 +67,36 @@ internal fun nativeServerRank(label: String): Int = listOf("Vid", "Mist", "Misti
 internal fun orderedNativeServers(servers: List<MoviepireServerOption>): List<MoviepireServerOption> =
     servers.distinctBy { it.key }.sortedBy { nativeServerRank(it.label) }
 
-/** Same public embeds used by Moviepire, avoiding catalogue/bootstrap round trips. */
+/** Same public embeds used by Moviepire/7Movies/ArrowTV, avoiding catalogue/bootstrap round trips. */
 internal fun preferredNativeEmbeds(selection: PlaybackSelection): List<Pair<String, String>> {
     val route = if (selection.media.type == MediaType.TV) "tv/${selection.media.id}/${selection.seasonNumber ?: 1}/${selection.episodeNumber ?: 1}"
         else "movie/${selection.media.id}"
+    if (selection.source.identity == MobilePlaybackProvider.ARROWTV) {
+        return listOf(
+            "Cinezo" to "https://player.cinezo.live/embed/$route",
+            "VidCine" to "https://player.vidcine.net/embed/$route",
+            "VidQueen" to "https://vidqueen.st/embed/$route",
+            "Direct" to checkNotNull(selection.entryUrl),
+        )
+    }
     if (selection.source.identity == MobilePlaybackProvider.SEVEN_MOVIES) {
         return listOf(
             "Direct" to checkNotNull(selection.entryUrl),
-            "Vidbolt" to "https://vidbolt.xyz/$route?autoPlay=true",
             "Cinezo" to "https://player.cinezo.live/embed/$route?autoplay=true",
-            "Vidstuck" to "https://vidstuck.xyz/embed/$route?autoplay=true&back=false&branding=7Movies",
-            "Bingr" to "https://bingr.one/watch/$route",
+            "Atlantic" to "https://atlantic.st/embed/$route",
+            "VidQueen" to "https://player.vidqueen.st/embed/$route",
+            "Streamrip" to "https://streamrip.fun/$route",
         )
     }
     if (!selection.source.identity.usesMoviepire) return emptyList()
-    return listOf("Vid" to "https://embed.wplay.me/embed/$route", "Mist" to "https://play.xpass.top/e/$route",
-        "Mistify" to "https://vaplayer.ru/embed/$route", "Flix" to "https://vidbolt.xyz/$route",
-        "Peach" to "https://peachify.top/embed/$route")
+    return listOf(
+        "Vid" to "https://embed.wplay.me/embed/$route",
+        "Mist" to "https://play.xpass.top/e/$route",
+        "Mistify" to "https://vaplayer.ru/embed/$route",
+        "Peach" to "https://peachify.net/embed/$route",
+        "Cine" to "https://cinesrc.st/embed/$route",
+        "Nero" to "https://vidfast.pro/$route",
+    )
 }
 
 /** Runs only in the temporary resolver, on approved origins; destroyed after handoff. */
@@ -107,7 +123,7 @@ internal fun nativePreparationScript(): String = """
       // Flix has an idle cover before mounting its video; other controls toggle playback.
       if (isHost('vidbolt.xyz')) selectors.unshift('.embed-idle__play-btn');
       // Peach uses an icon-only overlay with no accessible label; target that play cover only.
-      if (isHost('peachify.top')) selectors.unshift('div.bg-black\\/30.visible > button.pointer-events-auto');
+      if (isHost('peachify.top') || isHost('peachify.net')) selectors.unshift('div.bg-black\\/30.visible > button.pointer-events-auto');
       const prepare = () => {
         if (isHost('flixer.gd')) {
           document.querySelectorAll('[role="presentation"]:has(> [aria-labelledby="support-notice-title"]), [class^="fixed z-[60]"]:has(> div.relative > button)').forEach(node => node.remove());

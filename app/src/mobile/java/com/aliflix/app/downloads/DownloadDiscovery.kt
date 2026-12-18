@@ -53,6 +53,7 @@ internal suspend fun <T> discoverDownloadOptions(
     providers: List<T>, attempt: suspend (T) -> PreparedDownload,
     onUpdate: (DownloadDiscovery) -> Unit = {}, budgetMs: Long = 55_000,
     alternates: (T) -> List<T> = { emptyList() }, stopAtFirst: Boolean = false,
+    parallelism: Int = 4,
 ): DownloadDiscovery {
     val options = linkedMapOf<DownloadOptionId, DownloadOption>()
     withTimeoutOrNull(budgetMs) {
@@ -76,7 +77,7 @@ internal suspend fun <T> discoverDownloadOptions(
             try {
                 while (queue.isNotEmpty() || active > 0) {
                     jobs.removeAll { it.isCompleted }
-                    while (active < 4 && queue.isNotEmpty()) start(queue.removeFirst())
+                    while (active < parallelism.coerceAtLeast(1) && queue.isNotEmpty()) start(queue.removeFirst())
                     val (provider, source) = results.receive()
                     active--
                     val before = options.size

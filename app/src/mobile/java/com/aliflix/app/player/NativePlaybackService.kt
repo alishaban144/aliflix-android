@@ -126,6 +126,8 @@ class NativePlaybackService : MediaSessionService() {
     private lateinit var localPlayer: ExoPlayer
     private lateinit var player: Player
     private val httpFactory = DefaultHttpDataSource.Factory()
+        .setAllowCrossProtocolRedirects(true)
+        .setTransferListener(NetworkPlaybackProfile.transferListener())
     private var relay: CastStreamRelay? = null
     private var request: NativePlaybackRequest? = null
     private var companionAudio: NativePlaybackRequest? = null
@@ -214,7 +216,11 @@ class NativePlaybackService : MediaSessionService() {
             val current = request
             current?.resolveStreamSpec(spec) ?: spec
         }
+        val bandwidthMeter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(NetworkPlaybackProfile.current(this).initialBitrateEstimateBps)
+            .build()
         localPlayer = ExoPlayer.Builder(this)
+            .setBandwidthMeter(bandwidthMeter)
             .setRenderersFactory(SpeechCaptureRenderers(this, speechCapture).setEnableDecoderFallback(true))
             .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(30_000, 60_000, 250, 1_000).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory {
@@ -234,7 +240,8 @@ class NativePlaybackService : MediaSessionService() {
                     if (current?.referer == CineJoyNativeCatalog.REFERER)
                         CineJoyAudioPlaylistDataSource(source, current.url, fragments) else source
                 }
-                val upstream = StartupStreamCache.factory(this, DefaultDataSource.Factory(this, playlists)).createDataSource()
+                val rawUpstream = StartupStreamCache.factory(this, DefaultDataSource.Factory(this, playlists)).createDataSource()
+                    val upstream = HlsPlaylistCompatDataSource(rawUpstream)
                     val current = request
                     if (current != null && current.referer == CineJoyNativeCatalog.REFERER)
                         CineJoyManifestDataSource(upstream, current,
@@ -488,7 +495,11 @@ class NativePlaybackService : MediaSessionService() {
             PlaybackSelection(Media.fromJson(json.getJSONObject("media")),
                 seasonNumber = json.optInt("season", 1), episodeNumber = json.optInt("episode", 1),
                 episodeTitle = json.optString("episodeTitle").takeIf { it.isNotBlank() },
-                source = PlaybackSource(PlaybackProvider.valueOf(json.getString("provider")), json.getString("baseUrl")))
+                source = PlaybackSource(
+                    PlaybackProvider.fromStoredValue(json.getString("provider"))
+                        ?: com.aliflix.app.model.defaultGeneralPlaybackProvider(),
+                    json.getString("baseUrl"),
+                ))
         }.getOrNull()
         val headers = buildMap {
             if (next.referer.isNotBlank()) {
@@ -500,8 +511,12 @@ class NativePlaybackService : MediaSessionService() {
                 }
             }
         }
+        val networkConfig = NetworkPlaybackProfile.current(this)
         // Cookie forwarding for segmented streams is handled per origin by the relay.
-        httpFactory.setUserAgent(next.userAgent).setDefaultRequestProperties(headers)
+        httpFactory.setUserAgent(next.userAgent)
+            .setConnectTimeoutMs(networkConfig.httpConnectTimeoutMs)
+            .setReadTimeoutMs(networkConfig.httpReadTimeoutMs)
+            .setDefaultRequestProperties(headers)
         val saved = if (next.offlineDownloadId.isNotBlank()) com.aliflix.app.downloads.OfflineDownloads.get(this).manager.downloadIndex.getDownload(next.offlineDownloadId) else null
         require(next.offlineDownloadId.isBlank() || saved?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) { "Download unavailable" }
         val artworkUri = selection?.media?.backdropUrl?.let(android.net.Uri::parse)

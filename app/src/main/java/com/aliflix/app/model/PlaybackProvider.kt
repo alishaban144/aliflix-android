@@ -32,7 +32,9 @@ enum class MobilePlaybackProvider(
     SERIENSTREAM("Serienstream", "https://serienstream.to/"),
     FILMO("Filmo", "https://filmo.to/"),
     ANIWORLD("AniWorld", "https://aniworld.to/"),
-    SEVEN_MOVIES("7Movies", "https://7movies.ac/"),
+    ARROWTV("ArrowTV", "https://arrowtv.net/"),
+    ATLANTIC("Atlantic", "https://atlantic.bz/"),
+    SEVEN_MOVIES("7Movies", "https://7movies.la/"),
     MOVY("Movy", "https://www.movy.sx/"),
     HIMOVIES("HiMovies", "https://himovies.bz/"),
     CINEGO("CineGo", "https://cinego.ws/");
@@ -72,11 +74,6 @@ enum class PlaybackProviderId(
         defaultBaseUrl = RamoflixConfig.DEFAULT_URL,
         supportsGeneralPlayback = true,
     ),
-    DORABY(
-        displayName = "Doraby",
-        defaultBaseUrl = "https://doraby.com/",
-        supportsGeneralPlayback = true,
-    ),
     MOVIEPIRE(
         displayName = "Moviepire",
         defaultBaseUrl = "https://moviepire.ru/",
@@ -86,11 +83,6 @@ enum class PlaybackProviderId(
         displayName = "Miruro",
         defaultBaseUrl = "https://www.miruro.tv/",
         supportsGeneralPlayback = false,
-    ),
-    ANIKURO(
-        displayName = "AniKuro",
-        defaultBaseUrl = "https://anikuro.to/",
-        supportsGeneralPlayback = false,
     );
 
     override val usesMoviepire: Boolean
@@ -98,7 +90,7 @@ enum class PlaybackProviderId(
 
     /** Anime-only sources resolved by a native catalogue and raced against each other. */
     override val isAnimeNative: Boolean
-        get() = this == MIRURO || this == ANIKURO
+        get() = this == MIRURO
 
     override fun isAvailableFor(media: Media): Boolean =
         (supportsGeneralPlayback) || (isAnimeNative && media.isJapaneseAnime)
@@ -116,10 +108,6 @@ enum class PlaybackProviderId(
                     (
                         provider == MOVIEPIRE &&
                             value.equals("bcine", ignoreCase = true)
-                        ) ||
-                    (
-                        provider == DORABY &&
-                            value.equals("doraby", ignoreCase = true)
                         ) ||
                     (
                         provider == MOVIEPIRE &&
@@ -215,7 +203,13 @@ data class PlaybackSource(
     ): String? = when (identity) {
         MobilePlaybackProvider.SERIENSTREAM -> baseUrl.trimEnd('/') + "/suche?term=" + java.net.URLEncoder.encode(media.title, "UTF-8")
         MobilePlaybackProvider.FILMO -> baseUrl.trimEnd('/') + "/search?q=" + java.net.URLEncoder.encode(media.title, "UTF-8")
-        MobilePlaybackProvider.ANIWORLD -> baseUrl.trimEnd('/') + "/animes"
+        MobilePlaybackProvider.ANIWORLD -> baseUrl.trimEnd('/') + "/suche?term=" + java.net.URLEncoder.encode(media.title, "UTF-8")
+        MobilePlaybackProvider.ARROWTV -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
+            "/watch/tv/${media.id}?season=${seasonNumber ?: 1}&episode=${episodeNumber ?: 1}"
+        } else "/watch/movie/${media.id}"
+        MobilePlaybackProvider.ATLANTIC -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
+            "/embed/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
+        } else "/embed/movie/${media.id}"
         MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> baseUrl
         PlaybackProviderId.CINEJOY -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
             "/watch/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
@@ -231,7 +225,6 @@ data class PlaybackSource(
         } else "/movie/${media.id}?play=true"
         // The native adapter maps TMDB identity and episode numbering before requesting a stream.
         PlaybackProviderId.MIRURO -> baseUrl
-        PlaybackProviderId.ANIKURO -> baseUrl
         PlaybackProviderId.RAMOFLIX ->
             RamoflixConfig(baseUrl).buildWatchUrl(media.title)
 
@@ -246,15 +239,6 @@ data class PlaybackSource(
             }
             "$base$route"
         }
-
-        PlaybackProviderId.DORABY -> {
-            val base = baseUrl.trimEnd('/')
-            val slug = media.title.lowercase()
-                .replace(Regex("[^a-z0-9\\s-]"), "")
-                .trim()
-                .replace(Regex("\\s+"), "-")
-            "$base/$slug/"
-        }
     }
 
     companion object {
@@ -264,17 +248,12 @@ data class PlaybackSource(
         fun moviepire(
             baseUrl: String = PlaybackProviderId.MOVIEPIRE.defaultBaseUrl,
         ) = PlaybackSource(PlaybackProviderId.MOVIEPIRE, baseUrl)
-
-        fun doraby(
-            baseUrl: String = PlaybackProviderId.DORABY.defaultBaseUrl,
-        ) = PlaybackSource(PlaybackProviderId.DORABY, baseUrl)
     }
 }
 
 data class PlaybackPreferences(
     val generalProvider: PlaybackProvider = PlaybackProviderId.RAMOFLIX,
     val ramoflixConfig: RamoflixConfig = RamoflixConfig(),
-    val dorabyBaseUrl: String = PlaybackProviderId.DORABY.defaultBaseUrl,
     val moviepireBaseUrl: String = PlaybackProviderId.MOVIEPIRE.defaultBaseUrl,
     val preferredSubtitleLanguage: SubtitleLanguage = SubtitleLanguage.ENGLISH,
     val autoDisplaySubtitles: Boolean = false,
@@ -307,14 +286,14 @@ data class PlaybackPreferences(
             MobilePlaybackProvider.SERIENSTREAM -> PlaybackSource(MobilePlaybackProvider.SERIENSTREAM)
             MobilePlaybackProvider.FILMO -> PlaybackSource(MobilePlaybackProvider.FILMO)
             MobilePlaybackProvider.ANIWORLD -> PlaybackSource(MobilePlaybackProvider.ANIWORLD)
+            MobilePlaybackProvider.ARROWTV -> PlaybackSource(MobilePlaybackProvider.ARROWTV)
+            MobilePlaybackProvider.ATLANTIC -> PlaybackSource(MobilePlaybackProvider.ATLANTIC)
             MobilePlaybackProvider.SEVEN_MOVIES -> PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES)
             MobilePlaybackProvider.MOVY -> PlaybackSource(MobilePlaybackProvider.MOVY)
             MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> PlaybackSource(provider)
             PlaybackProviderId.RAMOFLIX -> PlaybackSource.ramoflix(ramoflixConfig)
             PlaybackProviderId.MOVIEPIRE -> PlaybackSource.moviepire(moviepireBaseUrl)
-            PlaybackProviderId.DORABY -> PlaybackSource.doraby(dorabyBaseUrl)
             PlaybackProviderId.MIRURO -> PlaybackSource(PlaybackProviderId.MIRURO)
-            PlaybackProviderId.ANIKURO -> PlaybackSource(PlaybackProviderId.ANIKURO)
         }
     }
 }

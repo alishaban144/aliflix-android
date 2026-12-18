@@ -124,7 +124,7 @@ internal fun shouldAwaitHlsMaster(stream: JSONObject, ageMs: Long): Boolean =
     (stream.optString("mimeType").contains("mpegurl", ignoreCase = true) ||
         stream.optString("url").contains(".m3u8", ignoreCase = true)) &&
         !stream.optString("manifestKind").equals("master", ignoreCase = true) &&
-        ageMs in 0 until 8_000L
+        ageMs in 0 until 2_000L
 
 /** Never let later video/progress reports demote an already-discovered master playlist. */
 internal fun shouldReplaceNativeStream(previous: JSONObject?, candidate: JSONObject): Boolean {
@@ -198,7 +198,7 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
     (() => {
       if (window.__aliflixStreamDiscovery) return;
       window.__aliflixStreamDiscovery = true;
-      let master = null, variant = null, reportedUrl = '', reportedRank = 0, releaseHint = '';
+      let master = null, variant = null, variantAt = 0, reportedUrl = '', reportedRank = 0, releaseHint = '';
       const startedAt = Date.now();
       const isHls = url => /\.m3u8(?:[?#]|$)/i.test(String(url || ''));
       const hasReleaseTags = text => /(?:2160p|1440p|1080p|720p|480p|webrip|web-?dl|bluray|bdrip|remux|x264|x265|hevc|10bit|ddp|dd\+|dts|atmos|galaxy|tigx|tgx|psa|mgb|rem-)/i.test(String(text || ''));
@@ -251,8 +251,9 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
         if (isMaster) {
           master = url;
           reportStream(url, 'application/x-mpegURL', 3);
-        } else if (!variant) {
+        } else if (!master && url !== variant) {
           variant = url;
+          variantAt = Date.now();
         }
       };
       const inspectJsonHints = text => {
@@ -312,10 +313,10 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
           return;
         }
         const candidate = window.__aliflixNativeStream(document.querySelector('video'));
-        // A progressive file is complete. For HLS, wait for the master/alternate audio:
-        // a child media playlist frequently carries a single preselected language, and
-        // handing it off discards every other track (e.g. Dark S1E1 German on CineJoy).
-        if (candidate && (candidate.mimeType === 'video/mp4' || $reportVariantsImmediately || Date.now() - startedAt >= 8000)) {
+        // A progressive file is complete. For HLS, allow a brief window for a multivariant
+        // master with alternate audio renditions before accepting a single-variant playlist.
+        const variantReady = variantAt > 0 && Date.now() - variantAt >= 1800;
+        if (candidate && (candidate.mimeType === 'video/mp4' || $reportVariantsImmediately || variantReady || Date.now() - startedAt >= 4000)) {
           reportStream(candidate.url, candidate.mimeType, candidate.manifestKind === 'variant' ? 2 : 1);
         }
         if (Date.now() - startedAt > 60000) window.clearInterval(watcher);

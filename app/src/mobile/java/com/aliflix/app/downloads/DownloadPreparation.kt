@@ -43,11 +43,26 @@ internal data class PreparedDownload(val selection: PlaybackSelection, val playb
     fun audioTracksFor(quality: DownloadQuality) = owner(quality).audioTracks.filter { it.groupId == quality.audioGroupId }
 }
 
-internal fun downloadProviderOrder(selection: PlaybackSelection): List<PlaybackProvider> =
-    (listOf(if (selection.media.isJapaneseAnime && selection.media.type==MediaType.TV) MobilePlaybackProvider.ANIWORLD
-        else if (selection.media.type==MediaType.TV) MobilePlaybackProvider.SERIENSTREAM else MobilePlaybackProvider.FILMO,
-        selection.source.identity) + mobileGeneralPlaybackProviders() + listOf(PlaybackProviderId.MIRURO,PlaybackProviderId.ANIKURO))
-        .filter { it.isAvailableFor(selection.media) }.distinct()
+internal fun downloadProviderOrder(selection: PlaybackSelection): List<PlaybackProvider> {
+    val specialist = if (selection.media.isJapaneseAnime && selection.media.type == MediaType.TV) MobilePlaybackProvider.ANIWORLD
+        else if (selection.media.type == MediaType.TV) MobilePlaybackProvider.SERIENSTREAM
+        else MobilePlaybackProvider.FILMO
+    val base = (listOf(specialist, selection.source.identity) + mobileGeneralPlaybackProviders() + listOf(PlaybackProviderId.MIRURO))
+        .filter { it.isAvailableFor(selection.media) }
+        .distinct()
+    val config = NetworkPlaybackProfile.current()
+    val health = ProviderHealthTracker.store
+    if (!health.hasRecordedHistory() && config.tier != NetworkTier.SLOW) return base
+    val head = base.take(2)
+    val rest = base.drop(2).sortedWith(
+        compareBy<PlaybackProvider>(
+            { if (health.isInCooldown(it)) 1 else 0 },
+            { if (config.tier == NetworkTier.SLOW) it.resolutionTier().ordinal else 0 },
+            { health.snapshot(it)?.ewmaMs?.takeIf { ms -> ms > 0L } ?: 2_500L },
+        ),
+    )
+    return head + rest
+}
 
 internal fun downloadStreamKeys(quality: DownloadQuality, tracks: List<DownloadAudioTrack>, audioIndex: Int?): List<StreamKey> {
     if (audioIndex == null) return quality.keys
@@ -81,6 +96,7 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     allowVerification: Boolean = true, browseSources: Boolean = false, failedRoute: DownloadOptionId? = null): PreparedDownload {
     val progress = (activity.application as AliflixApplication).playbackProgressStore
     val prefs = PlaybackProviderRepository(activity).preferences.value
+    val networkConfig = NetworkPlaybackProfile.current(activity)
     val providers = downloadProviderOrder(selection)
     val alternateRoutes = mutableMapOf<DownloadProbeRoute, List<DownloadProbeRoute>>()
     var requiredVerification: SerienstreamVerificationRequired? = null
@@ -92,6 +108,7 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
         var server = route.server.orEmpty()
         var listedServers = emptyList<String>()
         try {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
             val request = NativeStreamResolver(activity, progress, host).use {
                 it.resolve(candidate, 0, excluded, preferredServer = route.server,
                     strictPreferredServer = route.server != null, allowVerification = allowVerification && !browseSources,
@@ -107,12 +124,17 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
             val useful = inspected.qualities.filter { quality -> requiredAudio == "Default" ||
                 inspected.audioTracksFor(quality).let { tracks -> if (requiredAudio == "All tracks") tracks.isNotEmpty() else tracks.any { it.label == requiredAudio } } }
             require(useful.isNotEmpty()) { "Selected audio unavailable" }
+            ProviderHealthTracker.recordSuccess(provider, server, android.os.SystemClock.elapsedRealtime() - startedAt)
             return inspected.copy(qualities = useful)
         } catch (verification: SerienstreamVerificationRequired) {
             val session = DownloadSession.get(activity)
             session.verifications[session.key(candidate, language)] = candidate to verification
             requiredVerification = verification
             throw verification
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            ProviderHealthTracker.recordFailure(provider, route.server.orEmpty(), error)
+            throw error
         } finally {
             if (route.server == null) {
                 alternateRoutes[route] = listedServers.filter { it.isNotBlank() && it != server && it !in excluded }.distinct()
@@ -137,9 +159,17 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     val routes = (if (raceProviders) providers else providers.drop(1)).map { DownloadProbeRoute(it) }
     val discovery = discoverDownloadOptions(routes, { route ->
         sourceProbeSlots.withPermit {
-            withTimeout(if (route.provider == MobilePlaybackProvider.SERIENSTREAM) 38_000 else 25_000) { attempt(route) }
+            val routeBudget = when {
+                route.provider == MobilePlaybackProvider.SERIENSTREAM && networkConfig.tier == NetworkTier.SLOW -> 45_000L
+                route.provider == MobilePlaybackProvider.SERIENSTREAM -> 38_000L
+                networkConfig.tier == NetworkTier.SLOW -> 32_000L
+                else -> 25_000L
+            }
+            withTimeout(routeBudget) { attempt(route) }
         }
-    }, onUpdate, alternates = { alternateRoutes[it].orEmpty() }, stopAtFirst = !browseSources)
+    }, onUpdate, budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
+        alternates = { alternateRoutes[it].orEmpty() }, stopAtFirst = !browseSources,
+        parallelism = networkConfig.downloadDiscoveryParallelism)
     if (discovery.options.isEmpty()) {
         requiredVerification?.let { throw it }
     }

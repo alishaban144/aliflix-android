@@ -86,9 +86,18 @@ class WebPlayerController(
         val view = webView ?: return null
         val url = stream.optString("url")
         if (!isNativeStreamUrl(url)) return null
+        val rawReferer = stream.optString("referer")
+        val requestReferer = if (selection.source.identity == MobilePlaybackProvider.FLIXER) {
+            runCatching { URI(rawReferer) }.getOrNull()
+                ?.takeIf { !it.scheme.isNullOrBlank() && !it.rawAuthority.isNullOrBlank() }
+                ?.let { "${it.scheme}://${it.rawAuthority}/" }
+                ?: rawReferer
+        } else {
+            rawReferer
+        }
         if (selection.source.identity != MobilePlaybackProvider.FLIXER && shouldAwaitHlsMaster(stream, SystemClock.elapsedRealtime() - nativeStreamReceivedAt)) return null
         return NativePlaybackRequest(url, stream.optString("mimeType", "video/mp4"),
-            stream.optString("referer"), view.settings.userAgentString,
+            requestReferer, view.settings.userAgentString,
             CookieManager.getInstance().getCookie(url).orEmpty(),
             selection.media.title, positionMs, true, selectionJson = selection.nativeJson(),
             detectedReleaseName = stream.optString("releaseHint").takeIf {
@@ -1029,6 +1038,10 @@ class WebPlayerController(
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 offscreenPreRaster = true
+                if (nativePreparation) {
+                    loadsImagesAutomatically = false
+                    blockNetworkImage = true
+                }
                 userAgentString = browserCompatibleUserAgent(userAgentString.orEmpty())
             }
             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -1174,18 +1187,22 @@ class WebPlayerController(
                     view: WebView?,
                     request: WebResourceRequest?,
                 ): WebResourceResponse? {
-                    if (
-                        (isMobileMoviepireSelection() || nativePreparation) &&
-                        request != null &&
-                        PlaybackNavigationPolicy.isBlockedMoviepireResource(
-                            request.url.toString(),
-                        )
-                    ) {
-                        return WebResourceResponse(
-                            "text/plain",
-                            "UTF-8",
-                            ByteArrayInputStream(ByteArray(0)),
-                        )
+                    if (request != null) {
+                        val targetUrl = request.url.toString()
+                        val blockedByShield = (isMobileMoviepireSelection() || nativePreparation) &&
+                            PlaybackNavigationPolicy.isBlockedMoviepireResource(targetUrl)
+                        val skippedForPrep = nativePreparation &&
+                            PlaybackNavigationPolicy.isNonEssentialNativePreparationRequest(
+                                targetUrl,
+                                request.requestHeaders.orEmpty(),
+                            )
+                        if (blockedByShield || skippedForPrep) {
+                            return WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                ByteArrayInputStream(ByteArray(0)),
+                            )
+                        }
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -1456,15 +1473,14 @@ class WebPlayerController(
         when (selection.source.identity) {
             PlaybackProviderId.CINEJOY -> Unit // Exact TMDB movie/episode route, native HLS discovery.
             MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.SEVEN_MOVIES,
+            MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC,
             MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit // Native mobile catalogues and exact TMDB routes.
             PlaybackProviderId.RAMOFLIX -> alignRamoflixContent(view, selection)
             PlaybackProviderId.MOVIEPIRE -> {
                 installMobileMoviepireAdShield(view, selection)
                 discoverMoviepireServers(view, selection)
             }
-            PlaybackProviderId.DORABY -> { /* Doraby webpage loads directly */ }
             PlaybackProviderId.MIRURO -> Unit // Resolved by the mobile native catalogue.
-            PlaybackProviderId.ANIKURO -> Unit // Resolved by the mobile native catalogue.
         }
     }
 

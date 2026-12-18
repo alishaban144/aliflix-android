@@ -72,6 +72,15 @@ internal fun claimDetailPreload(selection: PlaybackSelection) {
                 .getDownload(playbackProgressKey(selection))
             if (caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
                 offline?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) return@repeatOnLifecycle
+            val config = NetworkPlaybackProfile.current(activity)
+            val ranked = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))
+            val candidates = if (config.detailPreloadAllowWebView) {
+                ranked.take(config.detailPreloadMaxSources)
+            } else {
+                ranked.filter { it.source.identity.resolutionTier() == ProviderResolutionTier.LIGHTWEIGHT_HTTP }
+                    .take(config.detailPreloadMaxSources)
+            }
+            if (candidates.isEmpty()) return@repeatOnLifecycle
             val progress = PlaybackProgressStore(activity)
             val position = mobileSavedResumeMs(progress.progressFor(selection))
             val parent = activity.findViewById<ViewGroup>(android.R.id.content)
@@ -87,16 +96,24 @@ internal fun claimDetailPreload(selection: PlaybackSelection) {
             DetailPreloadStore.current?.cancel()
             session.result = scope.async {
                 try {
-                    withTimeoutOrNull(30_000) {
-                        racePlaybackSources(initialPlaybackRace(playbackSourceFallbacks(selection, preferences))) { candidate ->
+                    withTimeoutOrNull(if (config.tier == NetworkTier.SLOW) 45_000L else 30_000L) {
+                        racePlaybackSources(candidates) { candidate ->
                             val adapter = NativeStreamResolver(activity, progress, host)
+                            val startedAt = SystemClock.elapsedRealtime()
+                            var server = candidate.source.identity.displayName
                             try {
-                                var server = candidate.source.identity.displayName
-                                val request = withTimeout(resolveBudgetMillis(candidate.source.identity)) {
+                                val baseBudget = resolveBudgetMillis(candidate.source.identity)
+                                val budget = if (config.tier == NetworkTier.SLOW) maxOf(baseBudget, 35_000L) else baseBudget
+                                val request = withTimeout(budget) {
                                     adapter.resolve(candidate, position, emptySet(), parallelism = 1,
                                         automaticMovieAudio = true, allowVerification = false) { server = it }
                                 }
+                                ProviderHealthTracker.recordSuccess(candidate.source.identity, server, SystemClock.elapsedRealtime() - startedAt)
                                 DetailPreloadStore.Entry(candidate, server, request)
+                            } catch (error: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                ProviderHealthTracker.recordFailure(candidate.source.identity, error = error)
+                                throw error
                             } finally { adapter.close() }
                         }
                     }

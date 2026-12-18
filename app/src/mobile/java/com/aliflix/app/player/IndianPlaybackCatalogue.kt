@@ -16,7 +16,7 @@ import java.util.Locale
 internal object IndianPlaybackCatalogue {
     private val playerHosts = setOf(
         "moviesapi.to", "megacloudx.net", "vidfast.vc", "vidfast.pro", "vixsrc.to",
-        "vidsrcme.ru", "vidsrc.cc", "primesrc.me", "player.vidlove.cc",
+        "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "primesrc.me", "player.vidlove.cc",
     )
     private val hiMoviesId = Regex("[A-Za-z0-9]{3,40}")
     private val yearPattern = Regex("(?:18|19|20)[0-9]{2}")
@@ -123,7 +123,7 @@ internal object IndianPlaybackCatalogue {
             val id = item.attr("data-id").takeIf(hiMoviesId::matches) ?: return@mapNotNull null
             val name = item.text().trim().takeIf { it.length in 1..40 } ?: return@mapNotNull null
             SitePlaybackLink(name, "", "$base/ajax/episode/sources/$id", token = referer)
-        }.distinctBy { it.server }.sortedBy { !it.server.equals("MegaCloud", true) }
+        }.distinctBy { it.server }.sortedBy { !it.server.contains("MegaCloud", true) }
 
     internal fun parseCinegoServers(document: Document): List<SitePlaybackLink> =
         document.select(".sv-item[data-id][data-srv]").mapNotNull { item ->

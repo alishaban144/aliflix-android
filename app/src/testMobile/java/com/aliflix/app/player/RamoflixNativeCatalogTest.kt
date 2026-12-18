@@ -31,8 +31,22 @@ class RamoflixNativeCatalogTest {
     @Test fun searchIgnoresNavigationAdvertisingAndDuplicatePostLinks() {
         val page = Jsoup.parse("""<a href="/category/movies/">Fight Club</a><div class="filmlist"><div class="item">
             <a href="/fight-club/">Poster</a><a href="/fight-club/">Fight Club</a>
-            <a href="https://ramoflix.net.attacker.test/wrong/">Fight Club</a></div></div>""", "https://ramoflix.net/")
-        assertEquals(listOf("https://ramoflix.net/fight-club/"), fmovieTitleLinks(page, movie))
+            <a href="https://ramoflix.org.attacker.test/wrong/">Fight Club</a></div></div>""", "https://ramoflix.org/")
+        assertEquals(listOf("https://ramoflix.org/fight-club/"), fmovieTitleLinks(page, movie))
+    }
+
+    @Test fun searchesSelectedCatalogueMirrorWithoutSubstitutingAnotherOrigin() {
+        val selection = movie.copy(
+            media = movie.media.copy(title = "Amélie & Friends"),
+            source = PlaybackSource.ramoflix(com.aliflix.app.data.RamoflixConfig("https://ramo-mirror.example/")),
+        )
+        assertEquals("https://ramo-mirror.example/?s=Am%C3%A9lie+%26+Friends", fmovieSearchUrl(selection))
+        val page = Jsoup.parse(
+            """<div class="filmlist"><div class="item"><a href="/different-canonical-slug/">Amélie</a>
+            <a href="https://other.example/wrong/">Other source</a><a href="https://ramo-mirror.example.attacker.test/wrong/">Ad</a></div></div>""",
+            selection.source.baseUrl,
+        )
+        assertEquals(listOf("https://ramo-mirror.example/different-canonical-slug/"), fmovieTitleLinks(page, selection))
     }
 
     @Test fun nativeHandoffPreservesRamoflixEpisodeAndResumeIdentity() {
@@ -41,5 +55,11 @@ class RamoflixNativeCatalogTest {
         assertEquals(PlaybackProviderId.RAMOFLIX, restored.source.identity)
         assertEquals(2, restored.seasonNumber)
         assertEquals(3, restored.episodeNumber)
+    }
+
+    @Test fun permitsRamoflixAdvertisedEmbedOriginWithoutTrustingLookalikes() {
+        val origins = nativePlaybackOriginRules("ramoflix.org")
+        assertTrue(origins.contains("https://vidfast.pro"))
+        assertFalse(origins.contains("https://vidfast.pro.attacker.test"))
     }
 }

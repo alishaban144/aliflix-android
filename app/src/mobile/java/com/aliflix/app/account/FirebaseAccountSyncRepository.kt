@@ -647,7 +647,7 @@ class FirebaseAccountSyncRepository(
             generalProvider = playback.effectiveGeneralProvider.name,
             ramoflixUrl = playback.ramoflixConfig.baseUrl,
             moviepireUrl = playback.moviepireBaseUrl,
-            dorabyUrl = playback.dorabyBaseUrl,
+            dorabyUrl = LEGACY_DORABY_URL,
             askAliflixEnabled = recommendationStore.enabled.value,
             recommendationAiModel = recommendationStore.aiModel.value.workerValue,
             updatedAtMillis = maxOf(
@@ -662,17 +662,15 @@ class FirebaseAccountSyncRepository(
     }
 
     private fun applySettingsSnapshot(settings: AccountSettingsSnapshot) {
+        val normalizedRamoflix = RamoflixConfig.normalizeBaseUrl(settings.ramoflixUrl)
+            ?.takeUnless(RamoflixConfig::isLegacyRamoflixUrl)
+            ?: RamoflixConfig.DEFAULT_URL
         val playback = PlaybackPreferences(
             generalProvider = PlaybackProvider.fromStoredValue(settings.generalProvider)
                 ?: defaultGeneralPlaybackProvider(),
-            ramoflixConfig = RamoflixConfig(
-                RamoflixConfig.normalizeBaseUrl(settings.ramoflixUrl)
-                    ?: RamoflixConfig.DEFAULT_URL,
-            ),
+            ramoflixConfig = RamoflixConfig(normalizedRamoflix),
             moviepireBaseUrl = RamoflixConfig.normalizeBaseUrl(settings.moviepireUrl)
                 ?: PlaybackProviderId.MOVIEPIRE.defaultBaseUrl,
-            dorabyBaseUrl = RamoflixConfig.normalizeBaseUrl(settings.dorabyUrl)
-                ?: PlaybackProviderId.DORABY.defaultBaseUrl,
             preferredSubtitleLanguage = SubtitleLanguage.fromCode(
                 settings.preferredSubtitleLanguage,
             ),
@@ -894,6 +892,8 @@ class FirebaseAccountSyncRepository(
     }
 }
 
+private const val LEGACY_DORABY_URL = "https://doraby.com/"
+
 private fun QuerySnapshot.toMediaList(): List<Media> = documents.mapNotNull(DocumentSnapshot::toMedia)
 
 private fun QuerySnapshot.tombstones():Map<String,Long> = documents.filter { it.getBoolean("deleted")==true }.associate { it.id to (it.getLong("updatedAtMillis")?:0L) }
@@ -943,8 +943,7 @@ private fun DocumentSnapshot.toSettingsSnapshot(): AccountSettingsSnapshot = Acc
     ramoflixUrl = getString("customRamoflixUrl") ?: RamoflixConfig.DEFAULT_URL,
     moviepireUrl = getString("customMoviepireUrl")
         ?: PlaybackProviderId.MOVIEPIRE.defaultBaseUrl,
-    dorabyUrl = getString("customDorabyUrl")
-        ?: PlaybackProviderId.DORABY.defaultBaseUrl,
+    dorabyUrl = getString("customDorabyUrl") ?: LEGACY_DORABY_URL,
     askAliflixEnabled = getBoolean("askAliflixEnabled") ?: true,
     recommendationAiModel = getString("recommendationAiModel")
         ?: RecommendationAiModel.GEMINI_4_LIVE.workerValue,

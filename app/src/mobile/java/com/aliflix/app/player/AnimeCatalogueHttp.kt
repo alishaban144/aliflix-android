@@ -32,8 +32,11 @@ internal object AnimeCatalogueHttp {
         }
     }
     private suspend fun request(url: String, userAgent: String, referer: String): Response = suspendCancellableCoroutine { continuation ->
+        val config = NetworkPlaybackProfile.current()
+        val startedNs = System.nanoTime()
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000; readTimeout = 8000
+            connectTimeout = config.httpConnectTimeoutMs
+            readTimeout = config.httpReadTimeoutMs.coerceAtLeast(8_000)
             setRequestProperty("Accept", "*/*")
             setRequestProperty("Referer", referer)
             setRequestProperty("User-Agent", userAgent)
@@ -42,7 +45,9 @@ internal object AnimeCatalogueHttp {
             try {
                 if (!continuation.isActive) return@submit
                 val status = connection.responseCode
+                NetworkPlaybackProfile.recordRtt((System.nanoTime() - startedNs) / 1_000_000L)
                 if (status !in 200..299) throw AnimeCatalogueHttpException(status)
+                val bodyStartNs = System.nanoTime()
                 val output = java.io.ByteArrayOutputStream()
                 connection.inputStream.use { input ->
                     val chunk = ByteArray(8192)
@@ -52,7 +57,9 @@ internal object AnimeCatalogueHttp {
                         output.write(chunk, 0, count)
                     }
                 }
-                continuation.resume(Response(output.toByteArray(), connection.contentType.orEmpty(), connection.url.toString()))
+                val bytes = output.toByteArray()
+                NetworkPlaybackProfile.recordTransfer(bytes.size.toLong(), (System.nanoTime() - bodyStartNs) / 1_000_000L)
+                continuation.resume(Response(bytes, connection.contentType.orEmpty(), connection.url.toString()))
             } catch (error: Exception) { if (continuation.isActive) continuation.resumeWithException(error) }
             finally { connection.disconnect() }
         }

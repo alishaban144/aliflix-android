@@ -13,7 +13,7 @@ class MediaTest {
         val item = Media(id = 27205, type = MediaType.MOVIE, title = "Inception")
 
         assertEquals(
-            "https://ramoflix.net/?s=Inception",
+            "https://ramoflix.org/?s=Inception",
             PlaybackSelection(item).entryUrl,
         )
     }
@@ -62,7 +62,7 @@ class MediaTest {
         )
 
         assertNotEquals(ramoflix.key, moviepire.key)
-        assertEquals("movie:27205:via:ramoflix@ramoflix.net", ramoflix.key)
+        assertEquals("movie:27205:via:ramoflix@ramoflix.org", ramoflix.key)
         assertEquals("movie:27205:via:moviepire@moviepire.ru", moviepire.key)
     }
 
@@ -134,8 +134,9 @@ class MediaTest {
                 PlaybackProviderId.CINEJOY,
                 PlaybackProviderId.MOVIEPIRE,
                 PlaybackProviderId.RAMOFLIX,
-                PlaybackProviderId.DORABY,
                 MobilePlaybackProvider.FILMO,
+                MobilePlaybackProvider.ARROWTV,
+                MobilePlaybackProvider.ATLANTIC,
                 MobilePlaybackProvider.SEVEN_MOVIES,
                 MobilePlaybackProvider.MOVY,
                 MobilePlaybackProvider.HIMOVIES,
@@ -250,28 +251,25 @@ class MediaTest {
     }
 
     @Test
-    fun dorabyBuildsMovieAndTvWatchUrl() {
+    fun arrowTvAndAtlanticBuildExactWatchUrls() {
         val movie = Media(id = 1083381, type = MediaType.MOVIE, title = "Descendants: Wicked Wonderland")
-        val movieSelection = PlaybackSelection(
-            media = movie,
-            source = PlaybackSource.doraby(),
-        )
-
         val tv = Media(id = 66732, type = MediaType.TV, title = "Stranger Things")
-        val tvSelection = PlaybackSelection(
-            media = tv,
-            seasonNumber = 2,
-            episodeNumber = 3,
-            source = PlaybackSource.doraby(),
-        )
 
         assertEquals(
-            "https://doraby.com/descendants-wicked-wonderland/",
-            movieSelection.entryUrl,
+            "https://arrowtv.net/watch/movie/1083381",
+            PlaybackSelection(media = movie, source = PlaybackSource(MobilePlaybackProvider.ARROWTV)).entryUrl,
         )
         assertEquals(
-            "https://doraby.com/stranger-things/",
-            tvSelection.entryUrl,
+            "https://arrowtv.net/watch/tv/66732?season=2&episode=3",
+            PlaybackSelection(media = tv, seasonNumber = 2, episodeNumber = 3, source = PlaybackSource(MobilePlaybackProvider.ARROWTV)).entryUrl,
+        )
+        assertEquals(
+            "https://atlantic.bz/embed/movie/1083381",
+            PlaybackSelection(media = movie, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC)).entryUrl,
+        )
+        assertEquals(
+            "https://atlantic.bz/embed/tv/66732/2/3",
+            PlaybackSelection(media = tv, seasonNumber = 2, episodeNumber = 3, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC)).entryUrl,
         )
     }
 }

@@ -10,7 +10,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY)
+internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(
+    MobilePlaybackProvider.FLIXER,
+    MobilePlaybackProvider.MOVY,
+    MobilePlaybackProvider.ATLANTIC,
+)
 
 /** Only retry faults that a fresh connection or manifest can change. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -52,10 +56,23 @@ internal fun NativePlaybackRequest.withMovieStartupAudio(selection: PlaybackSele
 /** Keep content/progress identity while trying every available provider automatically. */
 internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: PlaybackPreferences): List<PlaybackSelection> {
     val indian = if (selection.media.isIndianTitle) listOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO) else emptyList()
-    return listOf(selection) + (indian + listOf(MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FILMO, MobilePlaybackProvider.FLIXER, PlaybackProviderId.MIRURO,
-        PlaybackProviderId.ANIKURO, PlaybackProviderId.MOVIEPIRE, PlaybackProviderId.CINEJOY,
-        PlaybackProviderId.RAMOFLIX, PlaybackProviderId.DORABY,
-        MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY))
+    return listOf(selection) + (indian + listOf(
+        MobilePlaybackProvider.ANIWORLD,
+        MobilePlaybackProvider.SERIENSTREAM,
+        MobilePlaybackProvider.FILMO,
+        MobilePlaybackProvider.FLIXER,
+        PlaybackProviderId.MIRURO,
+        PlaybackProviderId.MOVIEPIRE,
+        PlaybackProviderId.CINEJOY,
+        MobilePlaybackProvider.ARROWTV,
+        MobilePlaybackProvider.ATLANTIC,
+        PlaybackProviderId.RAMOFLIX,
+        MobilePlaybackProvider.SEVEN_MOVIES,
+        MobilePlaybackProvider.MOVY,
+        MobilePlaybackProvider.HIMOVIES,
+        MobilePlaybackProvider.CINEGO,
+    ))
+        .distinct()
         .filter { it.isAvailableFor(selection.media) && it != selection.source.identity }
         .map { selection.copy(source = preferences.sourceFor(selection.media, it)) }
 }
@@ -63,7 +80,7 @@ internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: 
 /** Priority controls launch order; an unavailable priority must never serialize fallback. */
 internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<PlaybackSelection> {
     val anime = candidates.filter { it.source.identity.isAnimeNative }
-    return when {
+    val ordered = when {
         candidates.firstOrNull()?.media?.let { it.type == MediaType.TV && it.isJapaneseAnime } == true && anime.isNotEmpty() ->
             anime + candidates.filterNot { it.source.identity.isAnimeNative }
         candidates.firstOrNull()?.media?.isIndianTitle == true -> candidates.sortedBy {
@@ -78,11 +95,14 @@ internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<Play
                 PlaybackProviderId.CINEJOY -> 1
                 MobilePlaybackProvider.SEVEN_MOVIES -> 2
                 PlaybackProviderId.MOVIEPIRE -> 3
-                else -> 4
+                MobilePlaybackProvider.ARROWTV -> 4
+                MobilePlaybackProvider.ATLANTIC -> 5
+                else -> 6
             }
         }
         else -> candidates
     }
+    return ProviderHealthTracker.rankCandidates(ordered, NetworkPlaybackProfile.current().tier)
 }
 
 internal fun alternativePlaybackSources(
@@ -131,7 +151,11 @@ internal fun verifyNativeDuration(durationMs: Long, expected: LongRange?) {
 }
 
 /** Give the chosen catalogue a brief head start, with bounded concurrent alternatives. */
-internal suspend fun <T : Any> racePlaybackSources(candidates: List<PlaybackSelection>, attempt: suspend (PlaybackSelection) -> T): T = coroutineScope {
+internal suspend fun <T : Any> racePlaybackSources(
+    candidates: List<PlaybackSelection>,
+    attempt: suspend (PlaybackSelection) -> T,
+): T = coroutineScope {
+    val config = NetworkPlaybackProfile.current()
     val indianCatalogue = candidates.firstOrNull()?.source?.identity?.isIndianCatalogue == true
     val filmoFirst = candidates.firstOrNull()
         ?.takeIf { it.source.identity == MobilePlaybackProvider.FILMO }
@@ -142,20 +166,26 @@ internal suspend fun <T : Any> racePlaybackSources(candidates: List<PlaybackSele
             filmoPriority?.complete(Unit)
         }
     }
-    try { firstSuccessful(candidates.mapIndexed { index, candidate -> suspend {
-        if (index == 0) {
-            try {
-                attempt(candidate)
-            } catch (error: Exception) {
-                filmoPriority?.complete(Unit)
-                throw error
+    try {
+        firstSuccessful(candidates.mapIndexed { index, candidate ->
+            suspend {
+                if (index == 0) {
+                    try {
+                        attempt(candidate)
+                    } catch (error: Exception) {
+                        filmoPriority?.complete(Unit)
+                        throw error
+                    }
+                } else {
+                    if (indianCatalogue && (candidate.source.identity.isIndianCatalogue ||
+                            candidate.source.identity == MobilePlaybackProvider.FLIXER ||
+                            candidate.source.identity == PlaybackProviderId.MOVIEPIRE)) delay(250)
+                    else if (filmoPriority == null) delay(config.staggerDelayMs)
+                    attempt(candidate).also { filmoPriority?.await() }
+                }
             }
-        } else {
-            if (indianCatalogue && (candidate.source.identity.isIndianCatalogue ||
-                    candidate.source.identity == MobilePlaybackProvider.FLIXER ||
-                    candidate.source.identity == PlaybackProviderId.MOVIEPIRE)) delay(250)
-            else if (filmoPriority == null) delay(900)
-            attempt(candidate).also { filmoPriority?.await() }
-        }
-    } }, parallelism = 4) } finally { priorityDeadline?.cancel() }
+        }, parallelism = config.maxRaceParallelism)
+    } finally {
+        priorityDeadline?.cancel()
+    }
 }

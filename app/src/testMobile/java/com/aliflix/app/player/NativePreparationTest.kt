@@ -14,7 +14,7 @@ class NativePreparationTest {
     }
     @Test fun preferredProvidersReceiveTheExactMovieOrEpisodeRoute() {
         val movie = PlaybackSelection(Media(550, MediaType.MOVIE, "Movie"), source = PlaybackSource(PlaybackProviderId.MOVIEPIRE, "https://moviepire.ru"))
-        assertEquals(listOf("Vid", "Mist", "Mistify", "Flix", "Peach"), preferredNativeEmbeds(movie).map { it.first })
+        assertEquals(listOf("Vid", "Mist", "Mistify", "Peach", "Cine", "Nero"), preferredNativeEmbeds(movie).map { it.first })
         assertTrue(preferredNativeEmbeds(movie).all { it.second.endsWith("/movie/550") })
         val episode = movie.copy(media = Media(1396, MediaType.TV, "Series"), seasonNumber = 2, episodeNumber = 3)
         assertTrue(preferredNativeEmbeds(episode).all { it.second.endsWith("/tv/1396/2/3") })

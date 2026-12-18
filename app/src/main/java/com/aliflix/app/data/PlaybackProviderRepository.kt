@@ -32,11 +32,10 @@ class PlaybackProviderRepository(private val context: Context) {
     )
     val mutations: SharedFlow<Unit> = _mutations
 
-    val hasExplicitValues: Boolean
+        val hasExplicitValues: Boolean
         get() = _updatedAtMillis.value > 0L || listOf(
             KEY_CUSTOM_RAMOFLIX_URL,
             KEY_CUSTOM_MOVIEPIRE_URL,
-            KEY_CUSTOM_DORABY_URL,
             KEY_GENERAL_PROVIDER_ID,
             KEY_PREFERRED_SUBTITLE_LANGUAGE,
             KEY_AUTO_DISPLAY_SUBTITLES,
@@ -63,21 +62,6 @@ class PlaybackProviderRepository(private val context: Context) {
         prefs.edit { remove(KEY_CUSTOM_RAMOFLIX_URL) }
         _preferences.value = _preferences.value.copy(
             ramoflixConfig = RamoflixConfig(),
-        )
-        recordLocalChange()
-    }
-
-    fun updateDorabyUrl(newUrl: String) {
-        val normalized = RamoflixConfig.normalizeBaseUrl(newUrl) ?: return
-        prefs.edit { putString(KEY_CUSTOM_DORABY_URL, normalized) }
-        _preferences.value = _preferences.value.copy(dorabyBaseUrl = normalized)
-        recordLocalChange()
-    }
-
-    fun resetDorabyUrl() {
-        prefs.edit { remove(KEY_CUSTOM_DORABY_URL) }
-        _preferences.value = _preferences.value.copy(
-            dorabyBaseUrl = PlaybackProviderId.DORABY.defaultBaseUrl,
         )
         recordLocalChange()
     }
@@ -130,12 +114,12 @@ class PlaybackProviderRepository(private val context: Context) {
             putString(KEY_GENERAL_PROVIDER_ID, provider.name)
             putString(KEY_CUSTOM_RAMOFLIX_URL, value.ramoflixConfig.baseUrl)
             putString(KEY_CUSTOM_MOVIEPIRE_URL, value.moviepireBaseUrl)
-            putString(KEY_CUSTOM_DORABY_URL, value.dorabyBaseUrl)
             putString(KEY_PREFERRED_SUBTITLE_LANGUAGE, value.preferredSubtitleLanguage.code)
             putBoolean(KEY_AUTO_DISPLAY_SUBTITLES, value.autoDisplaySubtitles)
             putLong(KEY_UPDATED_AT_MILLIS, _updatedAtMillis.value)
             remove(KEY_LEGACY_ACTIVE_SOURCE_ID)
             remove(KEY_LEGACY_CUSTOM_BCINE_URL)
+            remove(KEY_CUSTOM_DORABY_URL)
         }
     }
 
@@ -155,10 +139,13 @@ class PlaybackProviderRepository(private val context: Context) {
             }
         }
         val savedRamoflixUrl = prefs.getString(KEY_CUSTOM_RAMOFLIX_URL, null)
-        val normalizedRamoflixUrl =
-            savedRamoflixUrl?.let(RamoflixConfig::normalizeBaseUrl)
+        val normalizedRamoflixUrl = savedRamoflixUrl?.let(RamoflixConfig::normalizeBaseUrl)?.let {
+            if (RamoflixConfig.isLegacyRamoflixUrl(it)) RamoflixConfig.DEFAULT_URL else it
+        }
         if (savedRamoflixUrl != null && normalizedRamoflixUrl == null) {
             prefs.edit { remove(KEY_CUSTOM_RAMOFLIX_URL) }
+        } else if (normalizedRamoflixUrl == RamoflixConfig.DEFAULT_URL && RamoflixConfig.isLegacyRamoflixUrl(savedRamoflixUrl)) {
+            prefs.edit { putString(KEY_CUSTOM_RAMOFLIX_URL, RamoflixConfig.DEFAULT_URL) }
         }
         val savedMoviepireUrl = prefs.getString(KEY_CUSTOM_MOVIEPIRE_URL, null)
         val normalizedMoviepireUrl =
@@ -169,10 +156,7 @@ class PlaybackProviderRepository(private val context: Context) {
         if (prefs.contains(KEY_LEGACY_CUSTOM_BCINE_URL)) {
             prefs.edit { remove(KEY_LEGACY_CUSTOM_BCINE_URL) }
         }
-        val savedDorabyUrl = prefs.getString(KEY_CUSTOM_DORABY_URL, null)
-        val normalizedDorabyUrl =
-            savedDorabyUrl?.let(RamoflixConfig::normalizeBaseUrl)
-        if (savedDorabyUrl != null && normalizedDorabyUrl == null) {
+        if (prefs.contains(KEY_CUSTOM_DORABY_URL)) {
             prefs.edit { remove(KEY_CUSTOM_DORABY_URL) }
         }
         val storedProvider = prefs.getString(KEY_GENERAL_PROVIDER_ID, null)
@@ -193,8 +177,6 @@ class PlaybackProviderRepository(private val context: Context) {
             ),
             moviepireBaseUrl = normalizedMoviepireUrl
                 ?: PlaybackProviderId.MOVIEPIRE.defaultBaseUrl,
-            dorabyBaseUrl = normalizedDorabyUrl
-                ?: PlaybackProviderId.DORABY.defaultBaseUrl,
             preferredSubtitleLanguage = SubtitleLanguage.fromCode(
                 prefs.getString(KEY_PREFERRED_SUBTITLE_LANGUAGE, null),
             ),

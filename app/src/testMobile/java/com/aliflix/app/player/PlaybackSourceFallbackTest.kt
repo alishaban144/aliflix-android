@@ -57,7 +57,7 @@ class PlaybackSourceFallbackTest {
             assertEquals(firstProvider, candidates.first().source.identity)
             assertTrue(candidates.none { it.source.identity == active.identity })
             assertTrue(candidates.all { it.copy(source = active) == current && it.source.identity.isAvailableFor(current.media) })
-            if (current.media == anime) assertTrue(candidates.take(3).all { it.source.identity.isAnimeNative })
+            if (current.media == anime) assertTrue(candidates.take(2).all { it.source.identity.isAnimeNative })
         }
     }
 
@@ -66,16 +66,16 @@ class PlaybackSourceFallbackTest {
         val preferences = PlaybackPreferences(generalProvider = MobilePlaybackProvider.FLIXER)
         assertEquals(MobilePlaybackProvider.ANIWORLD, preferences.sourceFor(anime).identity)
         val old = PlaybackSelection(anime, 1, 243, source = PlaybackSource(MobilePlaybackProvider.FLIXER))
-        assertEquals(listOf(MobilePlaybackProvider.ANIWORLD, PlaybackProviderId.MIRURO, PlaybackProviderId.ANIKURO),
-            initialPlaybackRace(playbackSourceFallbacks(old, preferences)).take(3).map { it.source.identity })
+        assertEquals(listOf(MobilePlaybackProvider.ANIWORLD, PlaybackProviderId.MIRURO),
+            initialPlaybackRace(playbackSourceFallbacks(old, preferences)).take(2).map { it.source.identity })
         assertEquals(PlaybackProviderId.CINEJOY, preferences.sourceFor(anime, PlaybackProviderId.CINEJOY).identity)
         assertEquals(MobilePlaybackProvider.SERIENSTREAM, preferences.sourceFor(anime.copy(originalLanguage = "en")).identity)
         assertEquals(MobilePlaybackProvider.SERIENSTREAM, preferences.sourceFor(anime.copy(genres = listOf("Drama"))).identity)
     }
     @Test fun otherSourcesFallBackWithoutChangingEpisodeIdentity() {
-        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.DORABY, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY)
+        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO)
         for (provider in (PlaybackProviderId.entries + MobilePlaybackProvider.entries)) {
-            val preferences = PlaybackPreferences(dorabyBaseUrl = "https://doraby.example", moviepireBaseUrl = "https://moviepire.example")
+            val preferences = PlaybackPreferences(moviepireBaseUrl = "https://moviepire.example")
             val episode = PlaybackSelection(Media(1396, MediaType.TV, "Breaking Bad"), 2, 3, "Bit by a Dead Bee",
                 source = PlaybackSource(provider, "https://selected.example"))
             val choices = playbackSourceFallbacks(episode, preferences)
@@ -91,11 +91,11 @@ class PlaybackSourceFallbackTest {
                 assertEquals(playbackProgressKey(episode), playbackProgressKey(it))
                 assertEquals("tv:1396:s2:e3", playbackProgressKey(it))
             }
-            choices.drop(1).filter { it.source.identity == PlaybackProviderId.DORABY }.forEach { assertEquals("https://doraby.example", it.source.baseUrl) }
+            choices.drop(1).filter { it.source.identity == PlaybackProviderId.MOVIEPIRE }.forEach { assertEquals("https://moviepire.example", it.source.baseUrl) }
         }
     }
     @Test fun moviesShareProgressAcrossSourcesAndMirrors() {
-        val movie = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource.doraby())
+        val movie = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource.ramoflix())
         assertEquals(setOf("movie:550"), playbackSourceFallbacks(movie, PlaybackPreferences()).map(::playbackProgressKey).toSet())
     }
     @Test fun cinejoyGetsALongerStartupBudgetThanOtherSources() {
@@ -104,22 +104,22 @@ class PlaybackSourceFallbackTest {
         assertTrue(resolveBudgetMillis(PlaybackProviderId.CINEJOY) > resolveBudgetMillis(PlaybackProviderId.MOVIEPIRE))
         // Every other provider keeps the established window.
         assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.RAMOFLIX))
-        assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.DORABY))
+        assertEquals(30_000, resolveBudgetMillis(MobilePlaybackProvider.ARROWTV))
         assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.MOVIEPIRE))
         assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.MIRURO))
-        assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.ANIKURO))
+        assertEquals(30_000, resolveBudgetMillis(MobilePlaybackProvider.ATLANTIC))
     }
     @Test fun japaneseAnimeRacesBothAnimeNativeSourcesBeforeGeneralMirrors() {
         val anime = Media(21, MediaType.TV, "One Piece", genres = listOf("Animation"), originalLanguage = "ja")
         assertTrue(PlaybackProviderId.MIRURO.isAvailableFor(anime))
-        assertTrue(PlaybackProviderId.ANIKURO.isAvailableFor(anime))
-        assertFalse(PlaybackProviderId.ANIKURO.isAvailableFor(Media(550, MediaType.MOVIE, "Fight Club", originalLanguage = "en")))
-        val selection = PlaybackSelection(anime, 1, 243, "Episode 243", source = PlaybackSource(PlaybackProviderId.ANIKURO))
+        assertTrue(MobilePlaybackProvider.ANIWORLD.isAvailableFor(anime))
+        assertFalse(PlaybackProviderId.MIRURO.isAvailableFor(Media(550, MediaType.MOVIE, "Fight Club", originalLanguage = "en")))
+        val selection = PlaybackSelection(anime, 1, 243, "Episode 243", source = PlaybackSource(PlaybackProviderId.MIRURO))
         val choices = playbackSourceFallbacks(selection, PlaybackPreferences())
-        assertEquals(PlaybackProviderId.ANIKURO, choices.first().source.identity)
+        assertEquals(PlaybackProviderId.MIRURO, choices.first().source.identity)
         assertTrue(choices.any { it.source.identity == MobilePlaybackProvider.FLIXER })
-        assertEquals(listOf(PlaybackProviderId.ANIKURO, MobilePlaybackProvider.ANIWORLD, PlaybackProviderId.MIRURO), initialPlaybackRace(choices).take(3).map { it.source.identity })
-        assertEquals("https://anikuro.to/", choices.first().source.buildEntryUrl(anime))
+        assertEquals(listOf(PlaybackProviderId.MIRURO, MobilePlaybackProvider.ANIWORLD), initialPlaybackRace(choices).take(2).map { it.source.identity })
+        assertEquals("https://www.miruro.tv/", choices.first().source.buildEntryUrl(anime))
         choices.forEach {
             assertEquals(anime, it.media)
             assertEquals("tv:21:s1:e243", playbackProgressKey(it))
@@ -138,7 +138,7 @@ class PlaybackSourceFallbackTest {
     @Test fun newSourcesPreserveExactEpisodeRoutes() {
         val series = Media(615, MediaType.TV, "Futurama")
         assertEquals("https://www.movy.sx/tv/615/2/3?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(series, 2, 3))
-        assertEquals("https://7movies.ac/tv/615/watch?season=2&episode=3", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(series, 2, 3))
+        assertEquals("https://7movies.la/tv/615/watch?season=2&episode=3", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(series, 2, 3))
         val episode = PlaybackSelection(series, 2, 3, source = PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES))
         val embeds = preferredNativeEmbeds(episode)
         assertEquals(5, embeds.size)
@@ -147,7 +147,7 @@ class PlaybackSourceFallbackTest {
         assertTrue(embeds.map { it.second }.distinct().size == embeds.size)
         val movie = Media(550, MediaType.MOVIE, "Fight Club")
         assertEquals("https://www.movy.sx/movie/550?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(movie))
-        assertEquals("https://7movies.ac/movie/550/watch", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(movie))
+        assertEquals("https://7movies.la/movie/550/watch", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(movie))
     }
 
     @Test fun mobileSourcesSurviveNativeHandoffAndPreferenceRestore() {
@@ -233,6 +233,6 @@ class PlaybackSourceFallbackTest {
                 candidate.source.identity
             }
         }
-        assertNotEquals(MobilePlaybackProvider.FILMO, winner)
+        assertNotEquals(MobilePlaybackProvider.FILMO, winner); val baseLegacy = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource(MobilePlaybackProvider.FLIXER)); listOf("DORABY", "ANIKURO").forEach { assertEquals(defaultGeneralPlaybackProvider(), nativeSelection(org.json.JSONObject(baseLegacy.nativeJson()).put("provider", it).toString()).source.identity) }
     }
 }

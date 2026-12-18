@@ -4,12 +4,19 @@ import java.net.URI
 
 object PlaybackNavigationPolicy {
     internal val defaultApprovedPlaybackHosts = setOf(
+        "ramoflix.org",
         "ramoflix.net",
         "moviepire.ru",
-        "doraby.com",
         "moviepire.net",
         "moviepire.com",
         "player.vidlove.cc",
+        "arrowtv.net",
+        "atlantic.bz",
+        "atlantic.st",
+        "pal.hls.lol",
+        "miruro.tv",
+        "strm.cx",
+        "keeply.top",
         "345movie.nl",
         "456movie.nl",
         "67movie.nl",
@@ -17,6 +24,8 @@ object PlaybackNavigationPolicy {
         "67movie.org",
         "67movies.org",
         "67movies.net",
+        "7movies.la",
+        "7movies.ac",
         "player.videasy.net",
         "player.videasy.to",
         "vidlink.pro",
@@ -79,6 +88,31 @@ object PlaybackNavigationPolicy {
         "hebamicmopeds.com",
         "histats.com",
         "sbx-2dl.pages.dev",
+        // Advertising/tag hosts observed across Moviepire, 7Movies, and Ramoflix.
+        "llvpn.com",
+        "penlikejalapa.com",
+        "czernik.org",
+        "aqle3.com",
+        "psychonassoil.com",
+        "bumickyhastler.com",
+        "reefspt.com",
+    )
+
+    private val nativePrepTelemetryHosts = setOf(
+        "cloudflareinsights.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "sentry.io",
+        "clarity.ms",
+        "hotjar.com",
+        "mc.yandex.ru",
+    )
+
+    private val nativePrepAssetHosts = setOf(
+        "image.tmdb.org",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "flagcdn.com",
     )
 
     /**
@@ -130,7 +164,50 @@ object PlaybackNavigationPolicy {
         "vidplus.to",
         "superflixapi.buzz",
         "uembed.xyz",
-    ) + (setOf("wplay.me", "nextgencloudfabric.com", "vidbolt.xyz", "vidfast.vc", "player.cinezo.live", "vidstuck.xyz", "bingr.one", "embed.vidrift.net"))
+    ) + setOf(
+        "wplay.me",
+        "nextgencloudfabric.com",
+        "vidbolt.xyz",
+        "vidfast.vc",
+        "player.cinezo.live",
+        "vidstuck.xyz",
+        "bingr.one",
+        "embed.vidrift.net",
+        "braflix.dev",
+        "vidsrc.party",
+        "vidstuck.cc",
+        "vidvault.tech",
+        "vidrock.to",
+        "peachify.net",
+        "vidcore.io",
+        "zxcstream.cc",
+        "vsembed.ru",
+        "vidy.st",
+        "vidprime.top",
+        "viduki.net",
+        "vidsrc.sh",
+        "frembed.cv",
+        "zenix.icu",
+        "framextv.fun",
+        "player.way2movies.xyz",
+        "cinemaos.me",
+        "superflixapi.boats",
+        "player.vidcine.net",
+        "vidqueen.st",
+        "player.vidqueen.st",
+        "streamrip.fun",
+        "atlantic.bz",
+        "atlantic.st",
+        "pal.hls.lol",
+        "arrowtv.net",
+        "ramoflix.org",
+        "furniturebeast.nl",
+        "7movies.la",
+        "megacloudx.net",
+        "miruro.tv",
+        "strm.cx",
+        "keeply.top",
+    )
 
     fun isAllowedTopLevel(url: String, customHosts: Set<String> = emptySet()): Boolean = runCatching {
         val uri = URI(url)
@@ -200,6 +277,27 @@ object PlaybackNavigationPolicy {
             else -> true
         }
     }.getOrDefault(true)
+
+    /**
+     * Filters decorative assets and telemetry during headless native stream discovery without
+     * blocking video manifests, scripts, XHR/fetch requests, or disguised media segments.
+     */
+    fun isNonEssentialNativePreparationRequest(
+        url: String,
+        requestHeaders: Map<String, String> = emptyMap(),
+    ): Boolean = runCatching {
+        if (isBlockedMoviepireResource(url)) return true
+        val uri = URI(url)
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.cleanHost() ?: return false
+        if (host.matchesAnySuffix(nativePrepTelemetryHosts)) return true
+        if (host.matchesAnySuffix(nativePrepAssetHosts)) return true
+        val fetchDest = requestHeaders.entries
+            .firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+            ?.value?.trim()?.lowercase()
+        fetchDest in setOf("image", "font", "manifest")
+    }.getOrDefault(false)
 
     private fun URI.cleanHost(): String? = host?.lowercase()?.removePrefix("www.")
 
