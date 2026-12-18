@@ -53,8 +53,11 @@ class Mobile168UiTest {
         compose.onNodeWithText("Filmo").assertDoesNotExist()
         capture("streaming-sources-collapsed.png")
         compose.onNodeWithText("Streaming sources").performScrollTo().performClick()
-        for(name in listOf("Flixer","Serienstream","Filmo","AniWorld","CineJoy","Miruro","AniKuro")) {
+        for(name in listOf("Flixer","Serienstream","Filmo","AniWorld","CineJoy","ArrowTV","Atlantic","Miruro")) {
             compose.onNodeWithText(name).performScrollTo().assertIsDisplayed().assertHasNoClickAction()
+        }
+        for(removed in listOf("AniKuro","Doraby")) {
+            compose.onNodeWithText(removed).assertDoesNotExist()
         }
         compose.runOnIdle { assertEquals(0,selections) }
         capture("streaming-sources-readonly.png")
