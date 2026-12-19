@@ -197,6 +197,62 @@ internal data class DuplexFallbackCommand(
     val args: JSONObject,
 )
 
+private fun resolveDuplexOrdinalCard(rawTarget: String, candidates: List<TalkTitleCard>): TalkTitleCard? {
+    val clean = rawTarget.lowercase(Locale.ROOT)
+        .replace(Regex("^(?:the\\s+)?"), "")
+        .replace(Regex("\\s+(?:one|movie|film|show|series|title|card|pick|result)[?.!,]*$"), "")
+        .trim()
+    val index = when (clean) {
+        "first", "1st", "number one", "number 1" -> 0
+        "second", "2nd", "number two", "number 2" -> 1
+        "third", "3rd", "number three", "number 3" -> 2
+        "fourth", "4th", "number four", "number 4" -> 3
+        "fifth", "5th", "number five", "number 5" -> 4
+        else -> return null
+    }
+    return candidates.getOrNull(index)
+}
+
+private fun resolveDuplexScreenName(rawTarget: String): String? = when (
+    rawTarget.lowercase(Locale.ROOT)
+        .replace(Regex("^(?:my|the)\\s+"), "")
+        .replace(Regex("\\s+(?:screen|page|tab|section|view)[?.!,]*$"), "")
+        .trimEnd('.', '?', '!', ',', ' ')
+        .trim()
+) {
+    "home" -> "home"
+    "discover", "browse" -> "discover"
+    "ask", "ask aliflix" -> "ask"
+    "my list", "list", "watchlist" -> "my_list"
+    "favorites", "favorite", "likes", "liked" -> "favorites"
+    "history", "watch history", "recently watched" -> "history"
+    "downloads", "download", "offline" -> "downloads"
+    "settings", "preferences" -> "settings"
+    "account", "profile" -> "account"
+    "voices", "voice", "talk voices" -> "talk_voices"
+    "privacy", "talk privacy" -> "talk_privacy"
+    "recent chats", "chats" -> "recent_chats"
+    "agent tasks", "tasks" -> "agent_tasks"
+    else -> null
+}
+
+private fun isGenericDuplexTarget(raw: String): Boolean {
+    val clean = raw.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+    if (clean.isEmpty()) return true
+    if (clean in setOf(
+            "it", "that", "this", "them", "they", "again", "playback", "something", "anything",
+            "the movie", "the film", "the show", "the series", "the episode", "the video", "one", "a movie", "a show",
+            "me", "up", "now", "here", "there", "more", "options", "picks", "recommendations", "titles",
+            "for", "of", "to", "the", "a", "an", "in", "on", "at", "by", "with", "about", "from",
+            "page", "pages", "detail", "details", "info", "title",
+            "detail page", "details page", "title page", "info page", "movie page", "show page",
+            "page for", "page of", "detail page for", "details page for", "title page for", "info page for",
+            "movie page for", "show page for", "for you page",
+        )
+    ) return true
+    return Regex("^(?:the\\s+)?(?:(?:detail|details|title|info|movie|show|series)\\s+)?pages?(?:\\s+(?:for|of))?$").matches(clean)
+}
+
 internal fun duplexFallbackIntent(
     userText: String,
     hasActivePlayer: Boolean,
@@ -218,23 +274,137 @@ internal fun duplexFallbackIntent(
             if (Regex("\\b(replay (that|the scene|last)|rewind)\\b").containsMatchIn(lower)) {
                 return DuplexFallbackCommand("player_control", JSONObject().put("action", "replay_scene"))
             }
+            val seekMatch = Regex("\\b(skip|jump|go|fast[\\s-]?forward|forward|back|rewind)\\s+(?:(forward|ahead|back|backward)\\s+)?(\\d{1,3})\\s*(seconds?|secs?|minutes?|mins?)\\b", RegexOption.IGNORE_CASE).find(lower)
+            if (seekMatch != null) {
+                val backward = seekMatch.groupValues[1].contains("back") || seekMatch.groupValues[1].contains("rewind") || seekMatch.groupValues[2].contains("back")
+                val amount = seekMatch.groupValues[3].toDoubleOrNull() ?: 0.0
+                val seconds = if (seekMatch.groupValues[4].startsWith("min")) amount * 60.0 else amount
+                if (seconds > 0.0) {
+                    return DuplexFallbackCommand("player_control", JSONObject().put("action", "seek").put("numberValue", if (backward) -seconds else seconds))
+                }
+            }
+            val subMatch = Regex("\\b(?:turn on|switch|change|set)\\s+(?:the\\s+)?subtitles?\\s+(?:to\\s+)?(english|arabic|german|french|spanish|italian|portuguese|turkish|japanese|korean|off)\\b|\\b(?:turn on|enable|show)\\s+(english|arabic|german|french|spanish|italian|portuguese|turkish|japanese|korean)\\s+subtitles?\\b", RegexOption.IGNORE_CASE).find(lower)
+            if (subMatch != null) {
+                val lang = subMatch.groupValues[1].ifBlank { subMatch.groupValues[2] }.lowercase(Locale.ROOT)
+                return DuplexFallbackCommand("player_control", JSONObject().put("action", "subtitle_language").put("stringValue", lang))
+            }
+            val audioMatch = Regex("\\b(?:switch|change|set)\\s+(?:the\\s+)?audio\\s+(?:to\\s+)?(english|arabic|german|french|spanish|italian|portuguese|turkish|japanese|korean)\\b", RegexOption.IGNORE_CASE).find(lower)
+            if (audioMatch != null) {
+                val lang = audioMatch.groupValues[1].lowercase(Locale.ROOT)
+                return DuplexFallbackCommand("player_control", JSONObject().put("action", "audio_language").put("stringValue", lang))
+            }
+        }
+    }
+
+    val saveMatch = Regex(
+        "^(?:please\\s+|can you\\s+|could you\\s+)?(?:save|add)\\s+(.+?)\\s+to\\s+(?:my\\s+)?(my list|list|watchlist|favorites?|liked)\\s*[?.!,]*$",
+        RegexOption.IGNORE_CASE,
+    ).find(trimmed)
+    if (saveMatch != null) {
+        val rawTarget = saveMatch.groupValues[1].trim().trimEnd('.', '?', '!', ',', ' ')
+        val isFav = saveMatch.groupValues[2].lowercase(Locale.ROOT).startsWith("fav") || saveMatch.groupValues[2].lowercase(Locale.ROOT).startsWith("lik")
+        val action = if (isFav) "favorite" else "save"
+        if (rawTarget.length in 2..60 && !isGenericDuplexTarget(rawTarget)) {
+            val matched = resolveDuplexOrdinalCard(rawTarget, candidates)
+                ?: candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
+                ?: TalkTitleMatcher.matchBestCard(rawTarget, candidates)
+            if (matched != null) {
+                return DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject().put("action", action).put("title", matched.title).put("tmdbId", matched.id).put("kind", matched.type.routeName),
+                )
+            }
+            return DuplexFallbackCommand("app_control", JSONObject().put("action", action).put("title", rawTarget))
+        }
+    }
+
+    val directLibMatch = Regex(
+        "^(?:please\\s+|can you\\s+|could you\\s+)?(save|favorite|bookmark|download)\\s+(.+)$",
+        RegexOption.IGNORE_CASE,
+    ).find(trimmed)
+    if (directLibMatch != null) {
+        val verb = directLibMatch.groupValues[1].lowercase(Locale.ROOT)
+        val rawTarget = directLibMatch.groupValues[2].trim()
+            .replace(Regex("(?:\\s+(?:movie|film|show|series|for me|please))+[?.!,]*$", RegexOption.IGNORE_CASE), "")
+            .trimEnd('.', '?', '!', ',', ' ')
+        val action = when (verb) {
+            "favorite" -> "favorite"
+            "download" -> "download"
+            else -> "save"
+        }
+        if (rawTarget.length in 2..60 && !isGenericDuplexTarget(rawTarget) && resolveDuplexScreenName(rawTarget) == null) {
+            val matched = resolveDuplexOrdinalCard(rawTarget, candidates)
+                ?: candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
+                ?: TalkTitleMatcher.matchBestCard(rawTarget, candidates)
+            return if (matched != null) {
+                DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject().put("action", action).put("title", matched.title).put("tmdbId", matched.id).put("kind", matched.type.routeName),
+                )
+            } else {
+                DuplexFallbackCommand("app_control", JSONObject().put("action", action).put("title", rawTarget))
+            }
+        }
+    }
+
+    val playTitleMatch = Regex(
+        "^(?:please\\s+|can you\\s+|could you\\s+)?(?:play|start|watch)\\s+(.+)$",
+        RegexOption.IGNORE_CASE,
+    ).find(trimmed)
+    if (playTitleMatch != null) {
+        val rawTarget = playTitleMatch.groupValues[1]
+            .trim()
+            .replace(
+                Regex("(?:\\s+(?:movie|film|show|series|for me|please|right now|now))+[?.!,]*$", RegexOption.IGNORE_CASE),
+                "",
+            )
+            .trimEnd('.', '?', '!', ',', ' ')
+        if (rawTarget.length in 2..60 && !isGenericDuplexTarget(rawTarget) && (!hasActivePlayer || candidates.any { it.title.equals(rawTarget, ignoreCase = true) })) {
+            val matched = resolveDuplexOrdinalCard(playTitleMatch.groupValues[1].trim(), candidates)
+                ?: candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
+                ?: TalkTitleMatcher.matchBestCard(rawTarget, candidates)
+            if (matched != null) {
+                return DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject()
+                        .put("action", "play")
+                        .put("title", matched.title)
+                        .put("tmdbId", matched.id)
+                        .put("kind", matched.type.routeName),
+                )
+            }
+            if (!hasActivePlayer && resolveDuplexScreenName(rawTarget) == null && !Regex("(?i)\\b(something|anything|good|movie|show|thriller|horror|comedy|drama|sci[\\s-]?fi)\\b").containsMatchIn(rawTarget)) {
+                return DuplexFallbackCommand("app_control", JSONObject().put("action", "play").put("title", rawTarget))
+            }
         }
     }
 
     val openMatch = Regex(
-        "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|go to|take me to|show me the page for|open the page for)\\s+(.+)$",
+        "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|go to|take me to|show me|pull up)\\s+(?:the\\s+)?(?:(?:detail|details|title|info|movie|show|series)\\s+)?(?:pages?\\s+for\\s+)?(.+)$",
         RegexOption.IGNORE_CASE,
     ).find(trimmed)
     if (openMatch != null) {
         val rawTarget = openMatch.groupValues[1]
             .trim()
+            .replace(Regex("^(?:the\\s+)?(?:(?:detail|details|title|info)\\s+)?pages?\\s+(?:of|for)\\s+", RegexOption.IGNORE_CASE), "")
             .replace(
-                Regex("(?:\\s+(?:detail\\s+page|details\\s+page|title\\s+page|page|details|movie|film|show|series|for me|please))+[?.!,]*$", RegexOption.IGNORE_CASE),
+                Regex("(?:['’]s)?(?:\\s+(?:detail\\s+page|details\\s+page|title\\s+page|page|details|movie|film|show|series|for me|please))+[?.!,]*$", RegexOption.IGNORE_CASE),
                 "",
             )
             .trimEnd('.', '?', '!', ',', ' ')
-        if (rawTarget.length >= 2) {
-            val matched = candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
+            .removeSuffix("'s")
+            .removeSuffix("’s")
+            .trim()
+        if (rawTarget.length in 2..60 && !isGenericDuplexTarget(rawTarget)) {
+            val screen = resolveDuplexScreenName(rawTarget)
+            if (screen != null) {
+                return DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject().put("action", "open_screen").put("screen", screen),
+                )
+            }
+            val matched = resolveDuplexOrdinalCard(rawTarget, candidates)
+                ?: candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
                 ?: TalkTitleMatcher.matchBestCard(rawTarget, candidates)
             if (matched != null) {
                 return DuplexFallbackCommand(
@@ -246,15 +416,23 @@ internal fun duplexFallbackIntent(
                         .put("kind", matched.type.routeName),
                 )
             }
+            val looksLikeDiscovery = Regex("(?i)\\b(something|anything|similar|like|best|top|dark|good|great|funny|scary|psychological|movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|one|two|three|four|five|six|seven|eight|nine|ten|\\d+)\\b").containsMatchIn(rawTarget)
+            if (!isGenericDuplexTarget(rawTarget) && !looksLikeDiscovery && rawTarget.split(Regex("\\s+")).size <= 5) {
+                return DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject().put("action", "open_title").put("title", rawTarget),
+                )
+            }
         }
     }
 
-    val blockedDiscovery = Regex("\\b(favorites?|my list|watchlist|watched|history|earlier|what did|who said|logogram|scene|pause|resume|open)\\b")
+    val blockedDiscovery = Regex("\\b(favorites?|my list|watchlist|watched|history|earlier|what did|who said|logogram|scene|pause|resume|open|tell me about|explain|plot|ending|who directed|who stars|runtime)\\b")
     if (!blockedDiscovery.containsMatchIn(lower)) {
         val explicitDiscovery =
-            Regex("\\b(recommend|suggest|give me|find me|show me)\\b.*\\b(movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|mystery|action|romance|something to watch|like\\s+\\w+)\\b")
+            Regex("\\b(recommend|suggest|give me|find me|show me)\\b.*\\b(dark|psychological|movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|mystery|action|romance|something to watch|like\\s+\\w+)\\b")
                 .containsMatchIn(lower) ||
-                Regex("\\b(movies?|films?|shows?|series)\\s+(like|similar to)\\b").containsMatchIn(lower)
+                Regex("\\b(movies?|films?|shows?|series|something|picks?|titles?)\\s+(like|similar to)\\b").containsMatchIn(lower) ||
+                Regex("^(?:(?:a\\s+few|some|any|one|two|three|four|five|six|seven|eight|nine|ten|good|great|best|top|dark|light|funny|scary|smart|weird|surreal|psychological|mind[\\s-]?bending|slow|fast|classic|new|recent|korean|japanese|french|german|arabic|sci[\\s-]?fi|horror|mystery|crime|action|romance|drama|comedy|thriller|documentary|anime|\\d{1,2})\\s+){1,5}(?:movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies))[?.!,]*$").containsMatchIn(lower)
         if (explicitDiscovery) {
             val mediaType = if (Regex("\\b(tv|show|shows|series|anime|sitcom|season|episode|kdrama)\\b").containsMatchIn(lower)) "tv" else "movie"
             return DuplexFallbackCommand(

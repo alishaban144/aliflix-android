@@ -308,9 +308,86 @@ class TalkDuplexContractTest {
         assertEquals("recommendations", recTv?.toolName)
         assertEquals("tv", recTv?.args?.optString("mediaType"))
 
+        val recSplit = duplexFallbackIntent("five dark psychological thrillers", hasActivePlayer = false, candidates = candidates)
+        assertEquals("recommendations", recSplit?.toolName)
+        assertEquals("movie", recSplit?.args?.optString("mediaType"))
+
+        val playArrival = duplexFallbackIntent("Play Arrival", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", playArrival?.toolName)
+        assertEquals("play", playArrival?.args?.optString("action"))
+        assertEquals(329865, playArrival?.args?.optInt("tmdbId"))
+
+        val openPossessive = duplexFallbackIntent("Open Arrival's page", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openPossessive?.toolName)
+        assertEquals("open_title", openPossessive?.args?.optString("action"))
+        assertEquals(329865, openPossessive?.args?.optInt("tmdbId"))
+
+        val openDetailFor = duplexFallbackIntent("Open the detail page for Arrival.", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openDetailFor?.toolName)
+        assertEquals("open_title", openDetailFor?.args?.optString("action"))
+        assertEquals(329865, openDetailFor?.args?.optInt("tmdbId"))
+
+        val openDetailsFor = duplexFallbackIntent("Open the details page for Ex Machina", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openDetailsFor?.toolName)
+        assertEquals("open_title", openDetailsFor?.args?.optString("action"))
+        assertEquals(264660, openDetailsFor?.args?.optInt("tmdbId"))
+
+        val openSecond = duplexFallbackIntent("Open the second one", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openSecond?.toolName)
+        assertEquals("open_title", openSecond?.args?.optString("action"))
+        assertEquals("Ex Machina", openSecond?.args?.optString("title"))
+
+        val playFirst = duplexFallbackIntent("Play the first one", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", playFirst?.toolName)
+        assertEquals("play", playFirst?.args?.optString("action"))
+        assertEquals("Arrival", playFirst?.args?.optString("title"))
+
+        val recTruncated = duplexFallbackIntent("Give me five psychological", hasActivePlayer = false, candidates = candidates)
+        assertEquals("recommendations", recTruncated?.toolName)
+        assertEquals("movie", recTruncated?.args?.optString("mediaType"))
+
+        val openUnlisted = duplexFallbackIntent("Open Inception", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openUnlisted?.toolName)
+        assertEquals("open_title", openUnlisted?.args?.optString("action"))
+        assertEquals("Inception", openUnlisted?.args?.optString("title"))
+
+        val openDownloads = duplexFallbackIntent("Open Downloads", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", openDownloads?.toolName)
+        assertEquals("open_screen", openDownloads?.args?.optString("action"))
+        assertEquals("downloads", openDownloads?.args?.optString("screen"))
+
+        val saveArrival = duplexFallbackIntent("Save Arrival to my list", hasActivePlayer = false, candidates = candidates)
+        assertEquals("app_control", saveArrival?.toolName)
+        assertEquals("save", saveArrival?.args?.optString("action"))
+        assertEquals("Arrival", saveArrival?.args?.optString("title"))
+
+        assertNull(duplexFallbackIntent("Open the detail page for", hasActivePlayer = false, candidates = candidates))
+        assertNull(duplexFallbackIntent("Open the page for", hasActivePlayer = false, candidates = candidates))
+        assertNull(duplexFallbackIntent("Open page", hasActivePlayer = false, candidates = candidates))
+        assertNull(duplexFallbackIntent("Open for", hasActivePlayer = false, candidates = candidates))
         assertNull(duplexFallbackIntent("What is in my favorites?", hasActivePlayer = false, candidates = candidates))
         assertNull(duplexFallbackIntent("What did Louise say earlier?", hasActivePlayer = true, candidates = candidates))
         assertNull(duplexFallbackIntent("Hello there", hasActivePlayer = false, candidates = candidates))
         assertNull(duplexFallbackIntent("Tell me about Arrival", hasActivePlayer = false, candidates = candidates))
+    }
+
+    @Test
+    fun spokenCommaSeparatedListsExtractAllFiveTitlesWithoutMarkup() {
+        val spoken = "So, I've got Shutter Island, Perfect Blue, Se7en, The Menu, and Nocturnal Animals up there."
+        assertEquals(
+            listOf("Shutter Island", "Perfect Blue", "Se7en", "The Menu", "Nocturnal Animals"),
+            talkAnswerTitleNames(spoken, emptyList()),
+        )
+        val recommended = "I'd recommend Prisoners, Nocturnal Animals, The Killing of a Sacred Deer, Saint Maud, and Oldboy."
+        assertEquals(
+            listOf("Prisoners", "Nocturnal Animals", "The Killing of a Sacred Deer", "Saint Maud", "Oldboy"),
+            talkAnswerTitleNames(recommended, emptyList()),
+        )
+        val arrival = TalkTitleCard(329865, MediaType.MOVIE, "Arrival", "2016", "/arr.jpg")
+        val pageOpenNames = talkAnswerTitleNames("And there it is, the page for Arrival is open now.", listOf(arrival))
+        assertFalse("Unexpected bogus page candidate in $pageOpenNames", pageOpenNames.any { it.equals("Page", ignoreCase = true) || it.equals("For You Page", ignoreCase = true) })
+        assertTrue("Expected Arrival to stay recognized in $pageOpenNames", pageOpenNames.contains("Arrival"))
+        val uiWordList = talkAnswerTitleNames("Watch History, Favorites, and For You Page are ready.", emptyList())
+        assertTrue("Expected generic UI words to be rejected, got $uiWordList", uiWordList.isEmpty())
     }
 }

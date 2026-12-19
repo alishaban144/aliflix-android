@@ -749,12 +749,20 @@ class FirebaseAccountSyncRepository(
         return replayLibraryChange(uid,collection,id,raw)
     }
     private fun overlayLibraryOutbox(uid:String,collection:String,remote:List<Media>):List<Media> {
-        val items=remote.associateBy { it.key }.toMutableMap()
+        val deletedIds = mutableSetOf<String>()
+        val pendingAdds = mutableListOf<Pair<Long, Media>>()
         libraryOutbox.all.filterKeys { it.startsWith("$uid/$collection/") }.forEach { (key,raw) -> runCatching {
             val json=org.json.JSONObject(raw as String);val id=key.substringAfterLast('/')
-            if(json.optBoolean("deleted"))items.remove(id) else items[id]=Media.fromJson(json.getJSONObject("media"))
+            if(json.optBoolean("deleted"))deletedIds.add(id)
+            else pendingAdds.add(json.optLong("time") to Media.fromJson(json.getJSONObject("media")))
         } }
-        return items.values.toList()
+        val sortedPending = pendingAdds
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .distinctBy { it.key }
+        val pendingIds = sortedPending.mapTo(mutableSetOf()) { it.key }
+        val remainingRemote = remote.filterNot { it.key in deletedIds || it.key in pendingIds }
+        return sortedPending + remainingRemote
     }
     private fun writeLibraryChange(uid:String,collection:String,media:Media,added:Boolean,metadataOnly:Boolean):Task<*> {
         val document=userDocument(uid).collection(collection).document(media.key)
@@ -774,7 +782,10 @@ class FirebaseAccountSyncRepository(
             val remote=transaction.get(document)
             val version=maxOf(remote.getLong("updatedAtMillis")?:0,remote.getLong("lastPlayedAtMillis")?:0)
             if(remote.exists()&&(json.optBoolean("seed")||version>time||(version==time&&(remote.getBoolean("deleted")==true)==json.getBoolean("deleted"))))remote else {
-                val data=if(json.getBoolean("deleted"))deletionDocument() else mediaDocument(Media.fromJson(json.getJSONObject("media")))
+                val data=if(json.getBoolean("deleted"))deletionDocument() else {
+                    val existingAddedAt = remote.takeIf { it.exists() && it.getBoolean("deleted") != true }?.getLong("addedAtMillis")
+                    mediaDocument(Media.fromJson(json.getJSONObject("media"))) + mapOf("addedAtMillis" to (existingAddedAt ?: time))
+                }
                 transaction.set(document,data+mapOf("updatedAtMillis" to time));null
             }
         }
@@ -894,7 +905,15 @@ class FirebaseAccountSyncRepository(
 
 private const val LEGACY_DORABY_URL = "https://doraby.com/"
 
-private fun QuerySnapshot.toMediaList(): List<Media> = documents.mapNotNull(DocumentSnapshot::toMedia)
+private fun QuerySnapshot.toMediaList(): List<Media> = documents.mapNotNull { document ->
+    val media = document.toMedia() ?: return@mapNotNull null
+    val timestamp = document.getLong("addedAtMillis")
+        ?: document.getLong("updatedAtMillis")
+        ?: document.getTimestamp("updatedAt")?.toDate()?.time
+        ?: 0L
+    timestamp to media
+}.sortedWith(compareByDescending<Pair<Long, Media>> { it.first }.thenBy { it.second.key })
+    .map { it.second }
 
 private fun QuerySnapshot.tombstones():Map<String,Long> = documents.filter { it.getBoolean("deleted")==true }.associate { it.id to (it.getLong("updatedAtMillis")?:0L) }
 private fun QuerySnapshot.toRecentList(excludePending: Boolean = false): List<RecentMediaEntry> = documents.mapNotNull { document ->

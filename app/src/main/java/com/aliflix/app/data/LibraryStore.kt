@@ -26,7 +26,10 @@ class LibraryStore(context: Context) {
     private val preferences =
         context.getSharedPreferences("aliflix_library", Context.MODE_PRIVATE)
 
-    private val _myList = MutableStateFlow(read("my_list"))
+    private val myListAddedAt = mutableMapOf<String, Long>()
+    private val likesAddedAt = mutableMapOf<String, Long>()
+
+    private val _myList = MutableStateFlow(read("my_list", myListAddedAt))
     val myList: StateFlow<List<Media>> = _myList.asStateFlow()
 
     private val initialRecentEntries = readRecent()
@@ -35,7 +38,7 @@ class LibraryStore(context: Context) {
     private val _recentEntries = MutableStateFlow(initialRecentEntries)
     val recentEntries: StateFlow<List<RecentMediaEntry>> = _recentEntries.asStateFlow()
 
-    private val _likes = MutableStateFlow(read("liked_titles"))
+    private val _likes = MutableStateFlow(read("liked_titles", likesAddedAt))
     val likes: StateFlow<List<Media>> = _likes.asStateFlow()
 
     private val _mutations = MutableSharedFlow<LibraryMutation>(
@@ -48,9 +51,15 @@ class LibraryStore(context: Context) {
         val current = _myList.value.toMutableList()
         val index = current.indexOfFirst { it.key == item.key }
         val added = index < 0
-        if (index >= 0) current.removeAt(index) else current.add(0, item)
+        if (index >= 0) {
+            current.removeAt(index)
+            myListAddedAt.remove(item.key)
+        } else {
+            myListAddedAt[item.key] = maxOf(System.currentTimeMillis(), (myListAddedAt.values.maxOrNull() ?: 0L) + 1L)
+            current.add(0, item)
+        }
         _myList.value = current
-        write("my_list", current)
+        write("my_list", current, myListAddedAt)
         _mutations.tryEmit(LibraryMutation.MyListChanged(item, added))
     }
 
@@ -60,9 +69,15 @@ class LibraryStore(context: Context) {
         val current = _likes.value.toMutableList()
         val index = current.indexOfFirst { it.key == item.key }
         val added = index < 0
-        if (index >= 0) current.removeAt(index) else current.add(0, item)
+        if (index >= 0) {
+            current.removeAt(index)
+            likesAddedAt.remove(item.key)
+        } else {
+            likesAddedAt[item.key] = maxOf(System.currentTimeMillis(), (likesAddedAt.values.maxOrNull() ?: 0L) + 1L)
+            current.add(0, item)
+        }
         _likes.value = current
-        write("liked_titles", current)
+        write("liked_titles", current, likesAddedAt)
         _mutations.tryEmit(LibraryMutation.FavoriteChanged(item, added))
     }
 
@@ -92,7 +107,7 @@ class LibraryStore(context: Context) {
         }
         if (updatedList != _myList.value) {
             _myList.value = updatedList
-            write("my_list", updatedList)
+            write("my_list", updatedList, myListAddedAt)
             _mutations.tryEmit(LibraryMutation.MyListChanged(item, added = true, metadataOnly=true))
         }
 
@@ -110,7 +125,7 @@ class LibraryStore(context: Context) {
         }
         if (updatedLikes != _likes.value) {
             _likes.value = updatedLikes
-            write("liked_titles", updatedLikes)
+            write("liked_titles", updatedLikes, likesAddedAt)
             _mutations.tryEmit(LibraryMutation.FavoriteChanged(item, added = true, metadataOnly=true))
         }
     }
@@ -127,11 +142,17 @@ class LibraryStore(context: Context) {
         val favorites = snapshot.favorites.distinctBy(Media::key)
         if (_myList.value != myList) {
             _myList.value = myList
-            write("my_list", myList)
+            val base = System.currentTimeMillis()
+            myListAddedAt.clear()
+            myList.forEachIndexed { index, media -> myListAddedAt[media.key] = (base - index).coerceAtLeast(1L) }
+            write("my_list", myList, myListAddedAt)
         }
         if (_likes.value != favorites) {
             _likes.value = favorites
-            write("liked_titles", favorites)
+            val base = System.currentTimeMillis()
+            likesAddedAt.clear()
+            favorites.forEachIndexed { index, media -> likesAddedAt[media.key] = (base - index).coerceAtLeast(1L) }
+            write("liked_titles", favorites, likesAddedAt)
         }
         applyRecent(
             snapshot.recent
@@ -141,16 +162,35 @@ class LibraryStore(context: Context) {
         )
     }
 
-    private fun read(key: String): List<Media> = runCatching {
+    private fun read(key: String, addedMap: MutableMap<String, Long>): List<Media> = runCatching {
         val array = JSONArray(preferences.getString(key, "[]"))
-        (0 until array.length()).mapNotNull { index ->
-            runCatching { Media.fromJson(array.getJSONObject(index)) }.getOrNull()
+        val baseKey = "${key}_added_migration_base"
+        val migrationBase = preferences.getLong(baseKey, System.currentTimeMillis()).also { base ->
+            if (!preferences.contains(baseKey)) {
+                preferences.edit { putLong(baseKey, base) }
+            }
         }
+        addedMap.clear()
+        val entries = (0 until array.length()).mapNotNull { index ->
+            val json = array.optJSONObject(index) ?: return@mapNotNull null
+            runCatching {
+                val media = Media.fromJson(json)
+                val ts = json.optLong(ADDED_AT_KEY).takeIf { it > 0L } ?: (migrationBase - index)
+                Triple(media, ts, index)
+            }.getOrNull()
+        }.sortedWith(compareByDescending<Triple<Media, Long, Int>> { it.second }.thenBy { it.third })
+        entries.forEach { (media, ts, _) -> addedMap.putIfAbsent(media.key, ts) }
+        entries.map { it.first }.distinctBy(Media::key)
     }.getOrDefault(emptyList())
 
-    private fun write(key: String, items: List<Media>) {
+    private fun write(key: String, items: List<Media>, addedMap: Map<String, Long>) {
         val array = JSONArray()
-        items.forEach { array.put(it.toJson()) }
+        items.forEach { item ->
+            val json = item.toJson()
+            val ts = addedMap[item.key]
+            if (ts != null && ts > 0L) json.put(ADDED_AT_KEY, ts)
+            array.put(json)
+        }
         preferences.edit {
             putString(key, array.toString())
         }
@@ -194,5 +234,6 @@ class LibraryStore(context: Context) {
 
     private companion object {
         const val RECENT_TIMESTAMP_KEY = "_lastPlayedAtMillis"
+        const val ADDED_AT_KEY = "_addedAtMillis"
     }
 }

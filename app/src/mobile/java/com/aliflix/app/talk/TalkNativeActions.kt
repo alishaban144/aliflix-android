@@ -36,6 +36,8 @@ internal class TalkNativeActions(private val context:Context,private val catalog
         if(action=="execute_task"||action=="play")return task(args)
         if(action=="player_state" && TalkPlayerConnection.current()!=null)
             return TalkNativeResult(TalkPlayerConnection.current()!!.talkCommand(args))
+        if(action in talkPlayerCommands && action!="player_state" && TalkPlayerConnection.current()!=null)
+            return TalkNativeResult(TalkPlayerConnection.current()!!.talkCommand(args))
         if(action in talkPlayerCommands && action!="player_state")
             return task(JSONObject().put("commands",JSONArray().put(args)).put("_talkCallId",args.optString("_talkCallId")))
         if(action=="download_work")return TalkNativeResult(JSONObject().put("status","current").put("jobs",JSONArray(TalkDownloadWork.get(context).jobs.value.map{it.json()})))
@@ -88,6 +90,7 @@ internal class TalkNativeActions(private val context:Context,private val catalog
             steps.lastOrNull{it.optString("action") in setOf("play","pause","resume") }?.optString("action")=="play")
             steps.add(JSONObject().put("action","resume"))
         if(steps.none{it.optString("action")=="play"}&&steps.any{it.optString("action") in talkPlayerCommands}&&
+            TalkPlayerConnection.current()==null&&
             com.aliflix.app.player.NativePlaybackService.activeRequestId==null)
             return TalkNativeResult(JSONObject().put("status","no_active_playback").put("instruction","No active playback exists. Ask which title to play; do not invent a player or report task completion."))
         val identities=mutableListOf<TalkTitleCard>()

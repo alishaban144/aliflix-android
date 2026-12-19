@@ -483,7 +483,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
       if(narrowed?.length){
        finalResult={results:narrowed,cached:true};
       } else {
-       const simple=chat&&!anchors?.length&&simpleTalkDiscoveryGenres(prepared.query)!==null;
+       const simple=!anchors?.length&&simpleTalkDiscoveryGenres(prepared.query)!==null;
        const backup=simple?catalogue().catch(()=>[]):undefined;
        let emittedTier=0;
        let lastPartialCount=0;
@@ -533,7 +533,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
        let delay:ReturnType<typeof setTimeout>|undefined;
        try {
         const available=backup&&await Promise.race([streamPromise.then(()=>undefined,()=>undefined),
-         Promise.all([backup,new Promise<void>(resolve=>{delay=setTimeout(resolve,5000);})]).then(([results])=>results)]);
+         Promise.all([backup,new Promise<void>(resolve=>{delay=setTimeout(resolve,chat?5000:1600);})]).then(([results])=>emittedTier===0?results:undefined)]);
         if(available?.length){
          retained=true;
          this.ctx.waitUntil(service.cancel(session,id).catch(()=>undefined));

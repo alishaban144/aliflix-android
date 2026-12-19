@@ -757,6 +757,14 @@ private fun GenreOrganizedList(
     }
     var mediaFilter by rememberSaveable(emptyTitle) { mutableStateOf("All") }
     var sortMode by rememberSaveable(emptyTitle) { mutableStateOf("Default") }
+    var previousFilterSort by remember(emptyTitle) { mutableStateOf(mediaFilter to sortMode) }
+    LaunchedEffect(mediaFilter, sortMode) {
+        val next = mediaFilter to sortMode
+        if (next != previousFilterSort) {
+            previousFilterSort = next
+            gridState.scrollToItem(0)
+        }
+    }
     val filteredItems = remember(items, mediaFilter, sortMode) {
         val typed = when (mediaFilter) {
             "Movies" -> items.filter { it.type == MediaType.MOVIE }
@@ -885,7 +893,12 @@ private fun LibraryFilterBar(
             AliflixChip(
                 selected = active,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
-                modifier = Modifier.clickable { onSelectType(option) },
+                modifier = Modifier
+                    .clip(AliflixCorners.Card)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onSelectType(option) },
             ) {
                 Text(
                     text = option,
@@ -899,7 +912,13 @@ private fun LibraryFilterBar(
         AliflixChip(
             selected = sortMode != "Default",
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
-            modifier = Modifier.clickable(onClick = onCycleSort),
+            modifier = Modifier
+                .clip(AliflixCorners.Card)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onCycleSort,
+                ),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Icon(Icons.Rounded.Sort, null, tint = AliflixAccentSecondary, modifier = Modifier.size(13.dp))
@@ -933,10 +952,7 @@ private fun GroupedGenreList(
                     ?: "Other discoveries"
             }
             .entries
-            .sortedWith(
-                compareByDescending<Map.Entry<String, List<Media>>> { it.value.size }
-                    .thenBy { it.key },
-            )
+            .toList()
     }
     LazyVerticalGrid(
         state = gridState,

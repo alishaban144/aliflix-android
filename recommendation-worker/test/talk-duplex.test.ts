@@ -37,9 +37,16 @@ it('keeps duplex negotiation on one project and retries capacity without splitti
    expect(request).toMatchObject({ model: 'gemini-live-duplex-1', store: false, input_mode: 'silent' });
    return slot < 3 ? new Response(null, { status: 429 }) : Response.json({ id: `interaction-${slot}` });
   }
-  expect(String(url)).toMatch(new RegExp(`/interaction-${slot}:webrtc$`));
+  if (String(url).endsWith('/auth_tokens')) {
+   expect(String(url)).toMatch(new RegExp(`/interaction-${slot}/auth_tokens$`));
+   return Response.json({ auth_token: `auth_tokens/test-token-${slot}` });
+  }
+  const rtcMatch = String(url).match(/\/interaction-(\d+):webrtc$/);
+  expect(rtcMatch).not.toBeNull();
+  const rtcSlot = Number(rtcMatch![1]);
   expect(request).toEqual({ offer_sdp: offer });
-  if (slot === 3) return new Response(null, { status: 503 });
+  expect(key).toBe(`auth_tokens/test-token-${rtcSlot}`);
+  if (rtcSlot === 3) return new Response(null, { status: 503 });
   return Response.json({ answer_sdp: answer });
  });
  const request = DuplexOfferSchema.parse({ offer, viewing: { title: 'Arrival', position: 240 } });
@@ -48,8 +55,12 @@ it('keeps duplex negotiation on one project and retries capacity without splitti
   answer: answer.replace('candidate: ', 'candidate:aliflix1 '),
   keySlot: 'hydrogen-b',
  });
- expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('x-goog-api-key')))
-  .toEqual([keys[0], keys[1], keys[2], keys[3], keys[3], keys[4], keys[4]]);
+ expect(fetcher.mock.calls.map(([url, init]) => `${String(url).endsWith('/interactions') ? 'create' : String(url).endsWith('/auth_tokens') ? 'tok' : 'rtc'}:${new Headers(init?.headers).get('x-goog-api-key')}`))
+  .toEqual([
+   `create:${keys[0]}`, `create:${keys[1]}`, `create:${keys[2]}`,
+   `create:${keys[3]}`, `tok:${keys[3]}`, `rtc:auth_tokens/test-token-3`,
+   `create:${keys[4]}`, `tok:${keys[4]}`, `rtc:auth_tokens/test-token-4`,
+  ]);
 });
 
 it('fails over across auth, key-error 400, network, and provider errors and skips cooling keys on new calls', async () => {
@@ -67,20 +78,28 @@ it('fails over across auth, key-error 400, network, and provider errors and skip
    if (slot > 3 && slot < 7) return new Response(null, {status: 429});
    return Response.json({ id: `interaction-${slot}` });
   }
-  if (slot === 3) return new Response(null, { status: 503 });
+  if (String(url).endsWith('/auth_tokens')) {
+   return Response.json({ auth_token: `auth_tokens/test-token-${slot}` });
+  }
+  if (String(url).endsWith('/interaction-3:webrtc')) return new Response(null, { status: 503 });
   return Response.json({ answer_sdp: answer });
  });
  const request = DuplexOfferSchema.parse({ offer });
  const first = await answerDuplexOffer(bindings, request);
  expect(first.keySlot).toBe('project-8');
- expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('x-goog-api-key')))
-  .toEqual([keys[0], keys[1], keys[2], keys[3], keys[3], keys[4], keys[5], keys[6], keys[7], keys[7]]);
+ expect(fetcher.mock.calls.map(([url, init]) => `${String(url).endsWith('/interactions') ? 'create' : String(url).endsWith('/auth_tokens') ? 'tok' : 'rtc'}:${new Headers(init?.headers).get('x-goog-api-key')}`))
+  .toEqual([
+   `create:${keys[0]}`, `create:${keys[1]}`, `create:${keys[2]}`,
+   `create:${keys[3]}`, `tok:${keys[3]}`, `rtc:auth_tokens/test-token-3`,
+   `create:${keys[4]}`, `create:${keys[5]}`, `create:${keys[6]}`,
+   `create:${keys[7]}`, `tok:${keys[7]}`, `rtc:auth_tokens/test-token-7`,
+  ]);
 
  fetcher.mockClear();
  const second = await answerDuplexOffer(bindings, request);
  expect(second.keySlot).toBe('project-8');
- expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('x-goog-api-key')))
-  .toEqual([keys[7], keys[7]]);
+ expect(fetcher.mock.calls.map(([url, init]) => `${String(url).endsWith('/interactions') ? 'create' : String(url).endsWith('/auth_tokens') ? 'tok' : 'rtc'}:${new Headers(init?.headers).get('x-goog-api-key')}`))
+  .toEqual([`create:${keys[7]}`, `tok:${keys[7]}`, `rtc:auth_tokens/test-token-7`]);
 });
 
 it('spreads calls across healthy keys and keeps one key per call', async () => {
@@ -91,8 +110,15 @@ it('spreads calls across healthy keys and keeps one key per call', async () => {
  let currentPair: string[] = [];
  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
   const key = new Headers(init?.headers).get('x-goog-api-key')!;
-  currentPair.push(key);
-  if (String(url).endsWith('/interactions')) return Response.json({ id: 'interaction-ok' });
+  if (String(url).endsWith('/interactions')) {
+   currentPair.push(key);
+   return Response.json({ id: 'interaction-ok' });
+  }
+  if (String(url).endsWith('/auth_tokens')) {
+   currentPair.push(key);
+   return Response.json({ auth_token: 'auth_tokens/spread-tok' });
+  }
+  expect(key).toBe('auth_tokens/spread-tok');
   callsByKey.push(currentPair);
   currentPair = [];
   return Response.json({ answer_sdp: answer });
@@ -119,6 +145,9 @@ it('TalkSession.duplex rotates across all eight keys without exposing slots or s
    if (String(url).endsWith('/interactions')) {
     usedInSession.push(key);
     return Response.json({ id: `id-${usedInSession.length}` });
+   }
+   if (String(url).endsWith('/auth_tokens')) {
+    return Response.json({ auth_token: 'auth_tokens/rotate-tok' });
    }
    return Response.json({ answer_sdp: answer });
   });
@@ -148,10 +177,11 @@ it('does not spend a second interaction for an invalid SDP', async () => {
  const { bindings } = poolEnv();
  const fetcher = vi.spyOn(globalThis, 'fetch')
   .mockResolvedValueOnce(Response.json({id:'invalid-offer'}))
+  .mockResolvedValueOnce(Response.json({auth_token:'auth_tokens/invalid-offer-tok'}))
   .mockResolvedValueOnce(Response.json({error:{code:400,status:'INVALID_ARGUMENT'}},{status:400}));
  await expect(answerDuplexOffer(bindings, DuplexOfferSchema.parse({offer:'v=0'+'x'.repeat(64)})))
   .rejects.toThrow('LIVE_UNAVAILABLE');
- expect(fetcher).toHaveBeenCalledTimes(2);
+ expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
 it('sends lowercase Interactions function tools, silent userSnapshot seed, and provisions live session for tool routes', async () => {
@@ -164,6 +194,9 @@ it('sends lowercase Interactions function tools, silent userSnapshot seed, and p
    if (String(url).endsWith('/interactions')) {
     capturedBody = JSON.parse(String(init?.body));
     return Response.json({ id: 'interaction-cap' });
+   }
+   if (String(url).endsWith('/auth_tokens')) {
+    return Response.json({ auth_token: 'auth_tokens/cap-tok' });
    }
    return Response.json({ answer_sdp: answer });
   });
@@ -190,16 +223,9 @@ it('sends lowercase Interactions function tools, silent userSnapshot seed, and p
   expect(capturedBody?.system_instruction).toContain('Severance');
   expect(capturedBody?.system_instruction).toContain('Sci-fi picks');
   expect(capturedBody?.system_instruction).not.toContain('no ability to see their screen');
-  expect(capturedBody?.system_instruction).toContain('DIRECT TOOL EXECUTION');
+  expect(capturedBody?.system_instruction).toContain('automatically renders poster cards');
   expect(capturedBody?.generation_config?.thinking_level).toBe('low');
-  const tools = capturedBody?.tools as Array<{ type: string; name: string; description?: string; parameters: { type: string; properties?: Record<string, any> } }>;
-  expect(tools.map(t => t.name)).toEqual(expect.arrayContaining([
-   'recommendations', 'show_title_cards', 'app_control', 'viewing_context', 'title_facts', 'film_knowledge', 'web_research', 'aliflix_app', 'remember_recommendations',
-  ]));
-  expect(tools.every(t => t.type === 'function' && t.parameters.type === 'object')).toBe(true);
-  expect(tools.find(t => t.name === 'recommendations')?.description).toContain('SILENTLY');
-  const appControlActions = tools.find(t => t.name === 'app_control')?.parameters?.properties?.action?.enum as string[];
-  expect(appControlActions).not.toContain('scene_recall');
+  expect(capturedBody?.tools).toEqual([{ type: 'google_search' }]);
   // Provisioned live:<session> allows existing tool routes (e.g. viewing/knowledge/recommendations) to authorize.
   const storedLive = state.storage.sql.exec<{ value: string }>('SELECT value FROM memory WHERE key=?', 'live:' + result.session).toArray();
   expect(storedLive.length).toBe(1);
@@ -214,6 +240,9 @@ it('explicitly embeds empty favorites [] in Duplex system_instruction so empty l
   if (String(url).endsWith('/interactions')) {
    capturedBody = JSON.parse(String(init?.body));
    return Response.json({ id: 'interaction-empty-favs' });
+  }
+  if (String(url).endsWith('/auth_tokens')) {
+   return Response.json({ auth_token: 'auth_tokens/empty-tok' });
   }
   return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
  });
@@ -233,6 +262,9 @@ it('exposes scene_recall and scene_story in Duplex app_control when an active pl
    capturedBody = JSON.parse(String(init?.body));
    return Response.json({ id: 'interaction-player' });
   }
+  if (String(url).endsWith('/auth_tokens')) {
+   return Response.json({ auth_token: 'auth_tokens/player-tok' });
+  }
   return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
  });
  await answerDuplexOffer(bindings, DuplexOfferSchema.parse({
@@ -245,11 +277,8 @@ it('exposes scene_recall and scene_story in Duplex app_control when an active pl
    },
   },
  }));
- const tools = capturedBody?.tools as Array<{ name: string; parameters: { properties: { action?: { enum: string[] } } } }>;
- const appControl = tools.find(t => t.name === 'app_control')!;
- expect(appControl.parameters.properties.action!.enum).toContain('scene_recall');
- expect(appControl.parameters.properties.action!.enum).toContain('scene_story');
- expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['scene_recall', 'player_control']));
+ expect(capturedBody?.tools).toEqual([{ type: 'google_search' }]);
+ expect(capturedBody?.generation_config?.thinking_level).toBe('low');
  expect(capturedBody?.system_instruction).toContain('activeScene');
  expect(capturedBody?.system_instruction).toContain('swing the sword');
 });
@@ -267,6 +296,7 @@ it('hedges Duplex setup across a second project when the first project stalls', 
    });
   }
   if (String(url).endsWith('/interactions')) return Response.json({ id: `interaction-${slot}` });
+  if (String(url).endsWith('/auth_tokens')) return Response.json({ auth_token: `auth_tokens/hedge-${slot}` });
   return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
  });
  const started = Date.now();

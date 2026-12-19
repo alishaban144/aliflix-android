@@ -13,6 +13,7 @@ import com.aliflix.app.ui.common.*
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.runtime.mutableStateOf
@@ -210,13 +211,18 @@ internal fun PersonCreditsScreen(
                             AliflixChip(
                                 selected = sortMode != "Popular",
                                 contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp),
-                                modifier = Modifier.clickable {
-                                    sortMode = when (sortMode) {
-                                        "Popular" -> "Top Rated"
-                                        "Top Rated" -> "Newest"
-                                        else -> "Popular"
-                                    }
-                                },
+                                modifier = Modifier
+                                    .clip(AliflixCorners.Card)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
+                                        sortMode = when (sortMode) {
+                                            "Popular" -> "Top Rated"
+                                            "Top Rated" -> "Newest"
+                                            else -> "Popular"
+                                        }
+                                    },
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Icon(Icons.Rounded.Sort, null, tint = AliflixAccentSecondary, modifier = Modifier.size(14.dp))
@@ -231,7 +237,12 @@ internal fun PersonCreditsScreen(
                                     AliflixChip(
                                         selected = active,
                                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 8.dp),
-                                        modifier = Modifier.clickable { typeFilter = option },
+                                        modifier = Modifier
+                                            .clip(AliflixCorners.Card)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                            ) { typeFilter = option },
                                     ) {
                                         Text(
                                             text = option,
@@ -402,13 +413,18 @@ internal fun GenreExploreScreen(
                         AliflixChip(
                             selected = sortMode != "Default",
                             contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp),
-                            modifier = Modifier.clickable {
-                                sortMode = when (sortMode) {
-                                    "Default" -> "Top Rated"
-                                    "Top Rated" -> "Newest"
-                                    else -> "Default"
-                                }
-                            },
+                            modifier = Modifier
+                                .clip(AliflixCorners.Card)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    sortMode = when (sortMode) {
+                                        "Default" -> "Top Rated"
+                                        "Top Rated" -> "Newest"
+                                        else -> "Default"
+                                    }
+                                },
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Icon(Icons.Rounded.Sort, null, tint = AliflixAccentSecondary, modifier = Modifier.size(14.dp))

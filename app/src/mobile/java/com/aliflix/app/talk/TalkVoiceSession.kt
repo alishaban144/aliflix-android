@@ -1381,7 +1381,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private val duplexNavGuard = DuplexNavigationGuard()
     private val duplexTurnToolCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val duplexLastToolAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val duplexLastCardPaintAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val duplexRollingUserLock = Any()
+    private var duplexRollingUserText = ""
+    private var duplexRollingUserAtMs = 0L
+    private val duplexRecLock = Any()
+    @Volatile private var duplexActiveRecEpoch = -1L
+    @Volatile private var duplexActiveRecDeferred: CompletableDeferred<Pair<JSONObject, Boolean>>? = null
+    @Volatile private var duplexActiveRecFinishedAtMs = 0L
+    @Volatile private var duplexActiveRecResult: Pair<JSONObject, Boolean>? = null
     @Volatile private var duplexFallbackJob: Job? = null
+    @Volatile private var duplexLiveReconcileJob: Job? = null
     private var duplexActiveTitles: List<TalkTitleCard> = emptyList()
     private var phoneticHintTurn = -1L
     internal val debugDuplexToolCalls = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -1642,16 +1652,71 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             .put("instruction", payload.optString("instruction").take(1_000))
     }
 
+    private fun normalizeDuplexToolArgs(name: String, raw: JSONObject): JSONObject {
+        val out = JSONObject(raw.toString())
+        for (arrayKey in listOf("titles", "similarTo")) {
+            val value = out.opt(arrayKey)
+            if (value is String) {
+                val items = value.split(',').map { it.trim() }.filter { it.isNotEmpty() }.take(16)
+                out.put(arrayKey, JSONArray(items))
+            }
+        }
+        for (intKey in listOf("count", "tmdbId", "year", "season", "episode", "offset")) {
+            val value = out.opt(intKey)
+            if (value is String) {
+                value.trim().toIntOrNull()?.let { out.put(intKey, it) } ?: out.remove(intKey)
+            }
+        }
+        val numVal = out.opt("numberValue")
+        if (numVal is String) {
+            numVal.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let { out.put("numberValue", it) } ?: out.remove("numberValue")
+        }
+        for (boolKey in listOf("restore", "dismiss", "recent", "enabled", "includeProgress")) {
+            val value = out.opt(boolKey)
+            if (value is String) {
+                when (value.trim().lowercase(Locale.ROOT)) {
+                    "true" -> out.put(boolKey, true)
+                    "false" -> out.put(boolKey, false)
+                    else -> out.remove(boolKey)
+                }
+            }
+        }
+        if (name == "app_control" || name == "player_control") {
+            val unified = out.opt("value") as? String
+            if (!unified.isNullOrBlank()) {
+                val trimmed = unified.trim()
+                val lower = trimmed.lowercase(Locale.ROOT)
+                if (!out.has("enabled") && (lower == "true" || lower == "false")) {
+                    out.put("enabled", lower == "true")
+                }
+                val parsedDouble = trimmed.toDoubleOrNull()
+                if (!out.has("numberValue") && parsedDouble != null && parsedDouble.isFinite()) {
+                    out.put("numberValue", parsedDouble)
+                }
+                if (!out.has("stringValue")) {
+                    out.put("stringValue", trimmed)
+                }
+            }
+        }
+        return out
+    }
+
     internal suspend fun executeDuplexTool(
         callId: String,
         name: String,
         args: JSONObject,
         isStale: () -> Boolean = { false },
+        fromFallback: Boolean = false,
     ): Pair<JSONObject, Boolean> {
+        val args = normalizeDuplexToolArgs(name, args)
         duplexTurnToolCount.incrementAndGet()
         duplexLastToolAtMs.set(SystemClock.elapsedRealtime())
-        duplexFallbackJob?.cancel()
-        duplexFallbackJob = null
+        if (!fromFallback) {
+            duplexFallbackJob?.cancel()
+            duplexFallbackJob = null
+        }
+        duplexLiveReconcileJob?.cancel()
+        duplexLiveReconcileJob = null
         if (BuildConfig.DEBUG) {
             debugDuplexToolCalls.merge(name, 1, Int::plus)
             debugDuplexEvents.add("tool:$name:$callId")
@@ -1667,141 +1732,196 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         return try {
             val result = when (name) {
                 "recommendations" -> {
-                    val session = backendSession ?: error("NO_DUPLEX_SESSION")
-                    val requestId = java.util.UUID.randomUUID().toString()
-                    val reqArgs = talkCanonicalRecommendationArgs(args, question, state.value.cards).apply {
-                        remove("bridge")
-                        put("excludeTitles", JSONArray(talkDiscoveryExclusions(question, state.value.cards)))
-                    }
-                    val deadlineMs = if (slow) 12_500L else 9_500L
-                    val latestPartialRef = java.util.concurrent.atomic.AtomicReference<List<TalkTitleCard>>(emptyList())
-                    val partialCountRef = java.util.concurrent.atomic.AtomicInteger(8)
-                    val response: JSONObject? = try {
-                        withTimeoutOrNull(deadlineMs) {
-                            postRecommendationsStream(
-                                JSONObject()
-                                    .put("session", session)
-                                    .put("requestId", requestId)
-                                    .put("question", question.ifBlank { reqArgs.optString("query") })
-                                    .put("request", reqArgs),
-                                timeout = deadlineMs,
-                                onPartial = { partial, reqCount ->
-                                    val prev = latestPartialRef.get()
-                                    if (!isStale() && partial.size >= 2 && partial.size > prev.size) {
-                                        latestPartialRef.set(partial)
-                                        val cappedCount = reqCount.coerceIn(1, 16)
-                                        partialCountRef.set(cappedCount)
-                                        val shownPartial = partial.take(cappedCount)
-                                        scope.launch(Dispatchers.Main) {
-                                            if (!closed && !isStale()) {
-                                                duplexActiveTitles = shownPartial
-                                                recommendationResultTurn = userTurn.get()
-                                                cardsCommittedTurn = userTurn.get()
-                                                update {
-                                                    it.copy(
-                                                        cards = it.cards.show(shownPartial, replaceGroup = true, limit = 16),
-                                                        words = topicWords(question, "", it.words),
-                                                    )
-                                                }
-                                                hydrateCards(shownPartial.filter { it.posterPath == null }, userTurn.get(), epoch)
-                                            }
-                                        }
-                                        if (BuildConfig.DEBUG) {
-                                            debugDuplexEvents.add("partial_cards:${shownPartial.size}")
-                                            while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    } catch (cancelled: CancellationException) {
-                        scope.launch(NonCancellable) {
-                            runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
-                        }
-                        throw cancelled
-                    } catch (error: Exception) {
-                        if (latestPartialRef.get().size >= 2 && !isStale()) {
-                            null
-                        } else {
-                            throw error
-                        }
-                    }
-                    if (isStale()) throw CancellationException("Stale duplex tool")
-                    val latestPartial = latestPartialRef.get()
-                    val partialRequestedCount = partialCountRef.get()
-                    if (response == null) {
-                        scope.launch(NonCancellable) {
-                            runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
-                        }
-                        if (latestPartial.size >= 2) {
-                            val shown = latestPartial.take(partialRequestedCount)
-                            duplexActiveTitles = shown
-                            shown.forEach { rememberFilmTopic(it.title) }
-                            val visibleJson = JSONArray(
-                                shown.mapIndexed { idx, card ->
-                                    card.compactJson().put("position", idx + 1)
-                                        .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
-                                },
-                            )
-                            JSONObject()
-                                .put("status", "displayed_on_screen")
-                                .put("partial", true)
-                                .put("displayedCount", shown.size)
-                                .put("visibleOnScreen", visibleJson)
-                                .put("instruction", "These ${shown.size} verified posters are ALREADY displayed on screen (1..${shown.size}). Highlight 2-3 standouts crisply with zero filler or UI narration.")
-                        } else {
-                            JSONObject()
-                                .put("status", "timeout")
-                                .put("displayedCount", 0)
-                                .put("visibleOnScreen", JSONArray())
-                                .put("instruction", "The catalogue search timed out on this connection. Apologize briefly in one sentence without inventing titles and offer to try again.")
-                        }
-                    } else {
-                        val discovered = parseTalkTitles(response.optJSONArray("results"), 16)
-                        val requestedCount = response.optInt("requestedCount", 8).coerceIn(1, 16)
-                        val shown = discovered.take(requestedCount)
-                        if (shown.isNotEmpty()) {
-                            duplexActiveTitles = shown
-                            recommendationResultTurn = userTurn.get()
-                            cardsCommittedTurn = userTurn.get()
-                            withContext(Dispatchers.Main) {
-                                if (!isStale()) {
-                                    update {
-                                        it.copy(
-                                            cards = it.cards.show(shown, replaceGroup = true, limit = 16),
-                                            words = topicWords(question, "", it.words),
-                                        )
+                    val recEpoch = duplexNavGuard.epoch
+                    var waitDeferred: CompletableDeferred<Pair<JSONObject, Boolean>>? = null
+                    var cachedRec: Pair<JSONObject, Boolean>? = null
+                    var ownedDeferred: CompletableDeferred<Pair<JSONObject, Boolean>>? = null
+                    if (!fromFallback) {
+                        synchronized(duplexRecLock) {
+                            if (duplexActiveRecEpoch == recEpoch) {
+                                val inFlight = duplexActiveRecDeferred
+                                if (inFlight != null && inFlight.isActive) {
+                                    waitDeferred = inFlight
+                                } else {
+                                    val fresh = duplexActiveRecResult
+                                    if (fresh != null && SystemClock.elapsedRealtime() - duplexActiveRecFinishedAtMs <= 8_000L && state.value.cards.visible.isNotEmpty()) {
+                                        cachedRec = fresh
                                     }
                                 }
                             }
-                            hydrateCards(shown.filter { it.posterPath == null }, userTurn.get(), epoch)
-                            shown.forEach { rememberFilmTopic(it.title) }
-                            if (state.value.keepHistory) {
-                                prefs.edit()
-                                    .putString("suggestions", JSONArray((shown.map { it.title } + readSuggestions()).distinct().take(24)).toString())
-                                    .putLong("suggestions-at", System.currentTimeMillis())
-                                    .apply()
+                        }
+                        if (waitDeferred != null) return waitDeferred.await()
+                        if (cachedRec != null) return cachedRec
+                    }
+                    ownedDeferred = CompletableDeferred()
+                    synchronized(duplexRecLock) {
+                        duplexActiveRecEpoch = recEpoch
+                        duplexActiveRecDeferred = ownedDeferred
+                        duplexActiveRecResult = null
+                    }
+                    val recCompleted = try {
+                        val session = backendSession ?: error("NO_DUPLEX_SESSION")
+                        val requestId = java.util.UUID.randomUUID().toString()
+                        val reqArgs = talkCanonicalRecommendationArgs(args, question, state.value.cards).apply {
+                            remove("bridge")
+                            put("excludeTitles", JSONArray(talkDiscoveryExclusions(question, state.value.cards)))
+                        }
+                        val deadlineMs = if (slow) 12_500L else 9_500L
+                        val latestPartialRef = java.util.concurrent.atomic.AtomicReference<List<TalkTitleCard>>(emptyList())
+                        val partialCountRef = java.util.concurrent.atomic.AtomicInteger(8)
+                        val response: JSONObject? = try {
+                            withTimeoutOrNull(deadlineMs) {
+                                postRecommendationsStream(
+                                    JSONObject()
+                                        .put("session", session)
+                                        .put("requestId", requestId)
+                                        .put("question", question.ifBlank { reqArgs.optString("query") })
+                                        .put("request", reqArgs),
+                                    timeout = deadlineMs,
+                                    onPartial = { partial, reqCount ->
+                                        val prev = latestPartialRef.get()
+                                        if (!isStale() && partial.isNotEmpty() && partial.size > prev.size) {
+                                            latestPartialRef.set(partial)
+                                            val cappedCount = reqCount.coerceIn(1, 16)
+                                            partialCountRef.set(cappedCount)
+                                            val shownPartial = partial.take(cappedCount)
+                                            duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
+                                            scope.launch(Dispatchers.Main) {
+                                                if (!closed && !isStale()) {
+                                                    duplexActiveTitles = shownPartial
+                                                    recommendationResultTurn = userTurn.get()
+                                                    cardsCommittedTurn = userTurn.get()
+                                                    update {
+                                                        it.copy(
+                                                            cards = it.cards.show(shownPartial, replaceGroup = true, limit = 16),
+                                                            words = topicWords(question, "", it.words),
+                                                        )
+                                                    }
+                                                    hydrateCards(shownPartial.filter { it.posterPath == null }, userTurn.get(), epoch)
+                                                }
+                                            }
+                                            if (BuildConfig.DEBUG) {
+                                                debugDuplexEvents.add("partial_cards:${shownPartial.size}")
+                                                while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+                                            }
+                                        }
+                                    },
+                                )
                             }
-                            val visibleJson = JSONArray(
-                                shown.mapIndexed { idx, card ->
-                                    card.compactJson().put("position", idx + 1)
-                                        .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
-                                },
-                            )
-                            JSONObject()
-                                .put("status", "displayed_on_screen")
-                                .put("displayedCount", shown.size)
-                                .put("visibleOnScreen", visibleJson)
-                                .put("summary", response.optString("summary").take(1_200))
-                                .put("instruction", "DONE. All ${shown.size} verified posters are ALREADY on screen right now (1..${shown.size}). Stop any waiting phrases and immediately name 3-4 of these exact titles with one crisp observation each.")
+                        } catch (cancelled: CancellationException) {
+                            scope.launch(NonCancellable) {
+                                runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                            }
+                            throw cancelled
+                        } catch (error: Exception) {
+                            if (latestPartialRef.get().size >= 2 && !isStale()) {
+                                null
+                            } else {
+                                throw error
+                            }
+                        }
+                        if (isStale()) throw CancellationException("Stale duplex tool")
+                        val latestPartial = latestPartialRef.get()
+                        val partialRequestedCount = partialCountRef.get()
+                        if (response == null) {
+                            scope.launch(NonCancellable) {
+                                runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                            }
+                            if (latestPartial.size >= 2) {
+                                val shown = latestPartial.take(partialRequestedCount)
+                                duplexActiveTitles = shown
+                                shown.forEach { rememberFilmTopic(it.title) }
+                                val visibleJson = JSONArray(
+                                    shown.mapIndexed { idx, card ->
+                                        card.compactJson().put("position", idx + 1)
+                                            .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
+                                    },
+                                )
+                                JSONObject()
+                                    .put("status", "displayed_on_screen")
+                                    .put("partial", true)
+                                    .put("displayedCount", shown.size)
+                                    .put("visibleOnScreen", visibleJson)
+                                    .put("instruction", "These ${shown.size} verified posters are ALREADY displayed on screen (1..${shown.size}). Highlight 2-3 standouts crisply with zero filler or UI narration.")
+                            } else {
+                                JSONObject()
+                                    .put("status", "timeout")
+                                    .put("displayedCount", 0)
+                                    .put("visibleOnScreen", JSONArray())
+                                    .put("instruction", "The catalogue search timed out on this connection. Apologize briefly in one sentence without inventing titles and offer to try again.")
+                            }
                         } else {
-                            JSONObject()
-                                .put("status", "unavailable")
-                                .put("displayedCount", 0)
-                                .put("visibleOnScreen", JSONArray())
-                                .put("instruction", "No matching titles were returned right now. Say so briefly without inventing picks.")
+                            val discovered = parseTalkTitles(response.optJSONArray("results"), 16)
+                            val requestedCount = response.optInt("requestedCount", 8).coerceIn(1, 16)
+                            val shown = discovered.take(requestedCount)
+                            if (shown.isNotEmpty()) {
+                                duplexActiveTitles = shown
+                                duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
+                                recommendationResultTurn = userTurn.get()
+                                cardsCommittedTurn = userTurn.get()
+                                withContext(Dispatchers.Main) {
+                                    if (!isStale()) {
+                                        update {
+                                            it.copy(
+                                                cards = it.cards.show(shown, replaceGroup = true, limit = 16),
+                                                words = topicWords(question, "", it.words),
+                                            )
+                                        }
+                                    }
+                                }
+                                hydrateCards(shown.filter { it.posterPath == null }, userTurn.get(), epoch)
+                                shown.forEach { rememberFilmTopic(it.title) }
+                                if (state.value.keepHistory) {
+                                    prefs.edit()
+                                        .putString("suggestions", JSONArray((shown.map { it.title } + readSuggestions()).distinct().take(24)).toString())
+                                        .putLong("suggestions-at", System.currentTimeMillis())
+                                        .apply()
+                                }
+                                val visibleJson = JSONArray(
+                                    shown.mapIndexed { idx, card ->
+                                        card.compactJson().put("position", idx + 1)
+                                            .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
+                                    },
+                                )
+                                JSONObject()
+                                    .put("status", "displayed_on_screen")
+                                    .put("displayedCount", shown.size)
+                                    .put("visibleOnScreen", visibleJson)
+                                    .put("summary", response.optString("summary").take(1_200))
+                                    .put("instruction", "DONE. All ${shown.size} verified posters are ALREADY on screen right now (1..${shown.size}). Stop any waiting phrases and immediately name 3-4 of these exact titles with one crisp observation each.")
+                            } else {
+                                JSONObject()
+                                    .put("status", "unavailable")
+                                    .put("displayedCount", 0)
+                                    .put("visibleOnScreen", JSONArray())
+                                    .put("instruction", "No matching titles were returned right now. Say so briefly without inventing picks.")
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        synchronized(duplexRecLock) {
+                            if (duplexActiveRecDeferred === ownedDeferred) duplexActiveRecDeferred = null
+                        }
+                        ownedDeferred.cancel(cancelled)
+                        throw cancelled
+                    } catch (error: Exception) {
+                        synchronized(duplexRecLock) {
+                            if (duplexActiveRecDeferred === ownedDeferred) duplexActiveRecDeferred = null
+                        }
+                        ownedDeferred.completeExceptionally(error)
+                        throw error
+                    }
+                    val recPair = compactDuplexResult(recCompleted) to false
+                    synchronized(duplexRecLock) {
+                        if (duplexActiveRecDeferred === ownedDeferred) {
+                            duplexActiveRecDeferred = null
+                            if (recCompleted.optInt("displayedCount", 0) > 0) {
+                                duplexActiveRecResult = recPair
+                                duplexActiveRecFinishedAtMs = SystemClock.elapsedRealtime()
+                            }
                         }
                     }
+                    ownedDeferred.complete(recPair)
+                    recCompleted
                 }
                 "show_title_cards" -> {
                     val cards = when {
@@ -1825,6 +1945,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     }
                     if (cards.isNotEmpty()) {
                         duplexActiveTitles = cards
+                        duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
                         withContext(Dispatchers.Main) {
                             update { it.copy(cards = it.cards.show(cards, limit = 16)) }
                         }
@@ -1840,12 +1961,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     name = "app_control",
                     args = JSONObject(args.toString()).put("action", "scene_recall"),
                     isStale = isStale,
+                    fromFallback = fromFallback,
                 )
                 "player_control" -> return executeDuplexTool(
                     callId = callId,
                     name = "app_control",
                     args = args,
                     isStale = isStale,
+                    fromFallback = fromFallback,
                 )
                 "app_control" -> {
                     val grounded = state.value.cards.ground(args, question).put("_talkCallId", "${backendSession.orEmpty()}:$callId")
@@ -1890,7 +2013,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         val queuedAt = SystemClock.elapsedRealtime()
                         duplexNavGuard.pending = queuedAt to navigate
                         duplexNavGuard.navJob = scope.launch(Dispatchers.Main) {
-                            delay(4_200L)
+                            delay(if (fromFallback) 2_400L else 4_200L)
                             val pending = duplexNavGuard.pending ?: return@launch
                             if (pending.first == queuedAt && !closed) {
                                 duplexNavGuard.pending = null
@@ -2015,11 +2138,19 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 }
                 else -> JSONObject().put("status", "unsupported_tool").put("name", name)
             }
+            if (BuildConfig.DEBUG) {
+                debugDuplexEvents.add("tool_ok:$name:${result.optString("status", "ok")}:${result.optInt("displayedCount", -1)}")
+                while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+            }
             compactDuplexResult(result) to false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             val safe = error.message.orEmpty().replace(Regex("(?:AIza|auth_tokens/)[A-Za-z0-9_./-]+"), "[redacted]").take(180)
+            if (BuildConfig.DEBUG) {
+                debugDuplexEvents.add("tool_err:$name:${safe.ifBlank { error.javaClass.simpleName }.take(100)}")
+                while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+            }
             JSONObject().put("status", "failed").put("error", safe.ifBlank { error.javaClass.simpleName }) to true
         }
     }
@@ -2071,14 +2202,50 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val mention = talkOrbMention(text, visible.map { listOfNotNull(it.title, it.originalTitle) })
                 val key = visible.getOrNull(mention)?.key
                 if (key != state.value.spokenCardKey) update { it.copy(spokenCardKey = key) }
+                if (text.length >= 18 && duplexTurnToolCount.get() == 0) {
+                    val isCompleteSentence = text.trimEnd().lastOrNull() in setOf('.', '!', '?')
+                    val safeSnapshot = if (isCompleteSentence) {
+                        text
+                    } else if (text.contains(',')) {
+                        text.substringBeforeLast(',').trim()
+                    } else {
+                        ""
+                    }
+                    if (safeSnapshot.length >= 16) {
+                        duplexLiveReconcileJob?.cancel()
+                        duplexLiveReconcileJob = scope.launch {
+                            delay(250L)
+                            if (!closed && duplexTurnToolCount.get() == 0) {
+                                reconcileAnswerCards(safeSnapshot)
+                            }
+                        }
+                    }
+                }
             }
         }
         if (stopped) {
             duplexTranscripts.remove(transcriptId)
             duplexTranscriptLineIds.remove(transcriptId)
             if (role == "user" && text.isNotBlank()) {
-                val nextCards = state.value.cards.question(text)
-                val nextWords = topicWords(text, "", state.value.words)
+                val nowMs = SystemClock.elapsedRealtime()
+                val combinedUserText = synchronized(duplexRollingUserLock) {
+                    val prev = duplexRollingUserText
+                    val fresh = prev.isNotBlank() && nowMs - duplexRollingUserAtMs <= 4_500L
+                    val merged = when {
+                        !fresh -> text
+                        prev.endsWith(text, ignoreCase = true) -> prev
+                        text.startsWith(prev, ignoreCase = true) -> text
+                        else -> "$prev $text"
+                    }.take(600).trim()
+                    duplexRollingUserText = merged
+                    duplexRollingUserAtMs = nowMs
+                    merged
+                }
+                duplexNavGuard.recordUserText(combinedUserText, nowMs)
+                val hasFreshCards = duplexTurnToolCount.get() > 0 ||
+                    nowMs - duplexLastCardPaintAtMs.get() < 6_000L
+                val nextCards = if (hasFreshCards) state.value.cards else state.value.cards.question(combinedUserText)
+                val nextWords = topicWords(combinedUserText, "", state.value.words)
                 update { it.copy(cards = nextCards, words = nextWords) }
                 if (BuildConfig.DEBUG) {
                     debugDuplexEvents.add("user_tx:$text")
@@ -2087,10 +2254,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val startEpoch = duplexNavGuard.epoch
                 duplexFallbackJob?.cancel()
                 duplexFallbackJob = scope.launch(Dispatchers.Default) {
-                    delay(2_200L)
+                    delay(350L)
                     if (closed || duplexNavGuard.epoch != startEpoch) return@launch
                     if (duplexTurnToolCount.get() > 0) return@launch
-                    if (SystemClock.elapsedRealtime() - duplexLastToolAtMs.get() <= 4_000L) return@launch
                     val app = context.applicationContext as AliflixApplication
                     val candidates = (
                         state.value.cards.visible +
@@ -2098,8 +2264,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             app.libraryStore.likes.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) } +
                             app.libraryStore.myList.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) }
                         ).distinctBy { it.key }
-                    val command = duplexFallbackIntent(text, TalkPlayerConnection.current() != null, candidates)
+                    val command = duplexFallbackIntent(combinedUserText, TalkPlayerConnection.current() != null, candidates)
                         ?: return@launch
+                    if (command.toolName == "recommendations") {
+                        // Give Duplex's live spoken list ~2.2s to paint matching cards first.
+                        delay(1_850L)
+                        if (closed || duplexNavGuard.epoch != startEpoch) return@launch
+                        if (duplexTurnToolCount.get() > 0) return@launch
+                        if (SystemClock.elapsedRealtime() - duplexLastCardPaintAtMs.get() < 5_000L && state.value.cards.visible.size >= 2) return@launch
+                    } else if (SystemClock.elapsedRealtime() - duplexLastToolAtMs.get() <= 4_000L) {
+                        return@launch
+                    }
                     if (BuildConfig.DEBUG) {
                         debugDuplexEvents.add("fallback:${command.toolName}:${command.args.optString("action")}")
                         while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
@@ -2109,9 +2284,16 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         name = command.toolName,
                         args = command.args,
                         isStale = { closed || duplexNavGuard.epoch != startEpoch },
+                        fromFallback = true,
                     )
                 }
             } else if (role == "assistant" && text.isNotBlank()) {
+                synchronized(duplexRollingUserLock) {
+                    duplexRollingUserText = ""
+                    duplexRollingUserAtMs = 0L
+                }
+                duplexLiveReconcileJob?.cancel()
+                duplexLiveReconcileJob = null
                 duplexActiveTitles = emptyList()
                 update { it.copy(words = completedTalkTopic(text, it.words, synchronized(knownFilmTopics) { knownFilmTopics.toList() }), spokenCardKey = null) }
                 reconcileAnswerCards(text)
@@ -2147,7 +2329,19 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         persistHistory()
         duplexFallbackJob?.cancel()
         duplexFallbackJob = null
+        duplexLiveReconcileJob?.cancel()
+        duplexLiveReconcileJob = null
         duplexTurnToolCount.set(0)
+        synchronized(duplexRollingUserLock) {
+            duplexRollingUserText = ""
+            duplexRollingUserAtMs = 0L
+        }
+        synchronized(duplexRecLock) {
+            duplexActiveRecEpoch = -1L
+            duplexActiveRecDeferred = null
+            duplexActiveRecFinishedAtMs = 0L
+            duplexActiveRecResult = null
+        }
         duplexNavGuard.clear()
         duplexTranscripts.clear()
         duplexTranscriptLineIds.clear()
@@ -2161,7 +2355,19 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal fun onDuplexInterrupted() {
         duplexFallbackJob?.cancel()
         duplexFallbackJob = null
+        duplexLiveReconcileJob?.cancel()
+        duplexLiveReconcileJob = null
         duplexTurnToolCount.set(0)
+        synchronized(duplexRollingUserLock) {
+            duplexRollingUserText = ""
+            duplexRollingUserAtMs = 0L
+        }
+        synchronized(duplexRecLock) {
+            duplexActiveRecEpoch = -1L
+            duplexActiveRecDeferred = null
+            duplexActiveRecFinishedAtMs = 0L
+            duplexActiveRecResult = null
+        }
         duplexNavGuard.onInterrupted()
         update { it.copy(bargeCount = it.bargeCount + 1, spokenCardKey = null) }
         if (BuildConfig.DEBUG) {
@@ -2308,7 +2514,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                     when (packet.optString("type")) {
                                         "partial" -> {
                                             val cards = parseTalkTitles(packet.optJSONArray("results"), 16)
-                                            if (cards.size >= 2 && cards.size > lastPartialSize && continuation.isActive) {
+                                            if (cards.isNotEmpty() && continuation.isActive) {
                                                 lastPartialSize = cards.size
                                                 val reqCount = packet.optInt("requestedCount", 8).coerceIn(1, 16)
                                                 account.requireCurrent(accountTicket())
@@ -3763,6 +3969,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private var cardReconciliation:Job?=null
     private fun reconcileAnswerCards(spokenAnswer: String) {
         val textMode=state.value.textMode
+        val latestUserText = if (!textMode) {
+            state.value.lines.lastOrNull { it.role == "user" }?.text.orEmpty()
+                .ifBlank { duplexNavGuard.freshUserText(SystemClock.elapsedRealtime()) }
+        } else ""
+        val latestUserIntent = if (!textMode && latestUserText.isNotBlank()) {
+            duplexFallbackIntent(latestUserText, TalkPlayerConnection.current() != null, state.value.cards.visible)
+        } else null
+        if (latestUserIntent?.toolName in setOf("app_control", "player_control")) return
         val lineIndex=state.value.lines.indexOfLast { it.role=="assistant" }
         val line=if(textMode)chatReply.line() else state.value.lines.getOrNull(lineIndex)?:return
         val names=talkAnswerTitleNames(if(textMode)line.text else spokenAnswer,state.value.cards.known+recommendationPool)
@@ -3791,20 +4005,36 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 update{it.copy(lines=if(allOnLine)it.lines else chatReply.upsert(it.lines),cards=if(allVisible)it.cards else it.cards.show(merged,limit=24))}
             } else {
                 val current=state.value.lines.getOrNull(lineIndex)
-                if(current?.text!=line.text||current.stopped)return
+                if(current==null||current.role!="assistant"||current.stopped||(!current.text.startsWith(line.text)&&current.text!=line.text))return
+                if(!allVisible){
+                    duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
+                    duplexActiveTitles=merged
+                }
                 update{it.copy(lines=if(allOnLine)it.lines else it.lines.mapIndexed { index,item ->
-                    if(index==lineIndex)item.copy(titles=merged) else item
+                    if(index==lineIndex)item.copy(titles=(item.titles+knownCards).distinctBy{c->c.key}.take(24)) else item
                 },cards=if(allVisible)it.cards else it.cards.show(merged,limit=24))}
             }
             persistHistory()
             if(!allVisible&&!generationOpen&&tools.isEmpty())syncVisibleCardsToLive()
             return
         }
+        val replaceWithFreshDiscovery = !textMode &&
+            state.value.lines.lastOrNull { it.role == "user" }?.text?.let { userText ->
+                duplexFallbackIntent(userText, TalkPlayerConnection.current() != null, state.value.cards.visible)?.toolName == "recommendations"
+            } == true
         val turn=userTurn.get();val conversation=chatId
         cardReconciliation=scope.launch {
             val visibleBefore=state.value.cards.visible.map{it.key}
             val resolved=resolveTalkNamedCards(missingNames,onResolved=resolved@ { cards ->
-                val batch=(knownCards+cards).distinctBy{it.key}.take(24)
+                val rawBatch=(knownCards+cards).distinctBy{it.key}
+                val batch=rawBatch.filterNot { candidate ->
+                    val prefix = candidate.title.trim().lowercase(Locale.ROOT)
+                    prefix.length >= 3 && rawBatch.any { other ->
+                        other.key != candidate.key &&
+                            other.title.trim().lowercase(Locale.ROOT).startsWith("$prefix ") &&
+                            !Regex("(?<![\\p{L}\\p{N}])${Regex.escape(prefix)}(?![\\p{L}\\p{N}])\\s*(?:,|\\band\\b|\\bor\\b)", RegexOption.IGNORE_CASE).containsMatchIn(spokenAnswer)
+                    }
+                }.take(24)
                 if(batch.isEmpty()||closed||turn!=userTurn.get()||conversation!=chatId||state.value.textMode!=textMode)return@resolved
                 if(textMode) {
                     if(chatReply.line().text!=line.text)return@resolved
@@ -3813,11 +4043,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     update{it.copy(lines=chatReply.upsert(it.lines),cards=it.cards.show(pendingTitles,limit=24))}
                 } else {
                     val current=state.value.lines.getOrNull(lineIndex)
-                    if(current?.text!=line.text||current.stopped)return@resolved
-                    val titles=(line.titles+batch).distinctBy{it.key}.take(24)
+                    if(current==null||current.role!="assistant"||current.stopped||(!current.text.startsWith(line.text)&&current.text!=line.text))return@resolved
+                    val baseTitles = if (replaceWithFreshDiscovery) batch else (current.titles + batch).distinctBy { it.key }.take(24)
+                    duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
+                    duplexActiveTitles=baseTitles
+                    val shouldReplace = replaceWithFreshDiscovery && baseTitles.size >= 2
                     update{it.copy(lines=it.lines.mapIndexed { index,item ->
-                        if(index==lineIndex)item.copy(titles=titles) else item
-                    },cards=it.cards.show(titles,limit=24))}
+                        if(index==lineIndex)item.copy(titles=baseTitles) else item
+                    },cards=it.cards.show(baseTitles,replaceGroup=shouldReplace,limit=24))}
                 }
             }) { name ->
                 listOfNotNull(catalogue.findMention(name)?.let { card ->
@@ -4605,6 +4838,18 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         closed=true
         duplexFallbackJob?.cancel()
         duplexFallbackJob = null
+        duplexLiveReconcileJob?.cancel()
+        duplexLiveReconcileJob = null
+        synchronized(duplexRollingUserLock) {
+            duplexRollingUserText = ""
+            duplexRollingUserAtMs = 0L
+        }
+        synchronized(duplexRecLock) {
+            duplexActiveRecEpoch = -1L
+            duplexActiveRecDeferred = null
+            duplexActiveRecFinishedAtMs = 0L
+            duplexActiveRecResult = null
+        }
         duplexNavGuard.clear()
         cancelPlayerPreparation()
         FirebaseAuth.getInstance().removeAuthStateListener(accountListener)

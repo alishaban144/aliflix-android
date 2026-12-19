@@ -1348,7 +1348,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           const done=()=>{if(finished)return;finished=true;clearInterval(poll);resolve();};
           allDone.then(done);
           const poll=setInterval(()=>{
-            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=1_400&&matched.size>=softTarget))done();
+            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=750&&matched.size>=softTarget))done();
           },40);
         });
       } else {
@@ -1383,7 +1383,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           const done=()=>{if(finished)return;finished=true;clearInterval(poll);resolve();};
           allDone.then(done);
           const poll=setInterval(()=>{
-            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=1_400&&matched.size>=softTarget))done();
+            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=750&&matched.size>=softTarget))done();
           },40);
         });
       } else {

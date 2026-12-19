@@ -11,6 +11,8 @@
     let stopped = false;
     const transcriptSources = new Map();
     const activeModelTranscripts = new Set();
+    const dispatchedCalls = new Set();
+    const pendingToolSteps = new Map();
     let isSpeaking = false;
     let isUserSpeaking = false;
     let lastModelAudioAt = 0;
@@ -198,6 +200,8 @@
         try { audio.pause(); } catch {}
         audio.srcObject = null;
         transcriptSources.clear();
+        pendingToolSteps.clear();
+        dispatchedCalls.clear();
         const channel = activeDataChannel();
         if (complete && channel) {
             try {
@@ -215,10 +219,65 @@
         AliflixDuplex.status(reason);
     }
 
+    function dispatchFunctionCall(rawCallId, rawName, rawArgs) {
+        const name = typeof rawName === 'string' ? rawName.trim() : '';
+        if (!name) return;
+        const callId = (typeof rawCallId === 'string' && rawCallId.trim()) ? rawCallId.trim() : (`call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+        if (dispatchedCalls.has(callId)) return;
+        if (dispatchedCalls.size >= 64) dispatchedCalls.delete(dispatchedCalls.values().next().value);
+        dispatchedCalls.add(callId);
+        let argsJson = '{}';
+        if (typeof rawArgs === 'string') {
+            argsJson = rawArgs.trim() || '{}';
+        } else if (rawArgs && typeof rawArgs === 'object') {
+            try { argsJson = JSON.stringify(rawArgs); } catch {}
+        }
+        try { AliflixDuplex.diagnostic('fn_rx:' + name + ':' + callId.slice(0, 48)); } catch {}
+        try { AliflixDuplex.functionCall(callId, name, argsJson); } catch {}
+    }
+
+    function extractFunctionCallsFromItem(item) {
+        if (!item || typeof item !== 'object') return false;
+        if (item.type === 'function_call' || (typeof item.name === 'string' && (item.call_id || item.arguments || item.args))) {
+            dispatchFunctionCall(item.call_id ?? item.id, item.name, item.arguments ?? item.args ?? {});
+            return true;
+        }
+        return false;
+    }
+
     function handleEvent(event) {
         if (!event || typeof event !== 'object' || stopped) return;
         const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
-        switch (event.event_type) {
+        const et = typeof event.event_type === 'string' ? event.event_type : (typeof event.type === 'string' ? event.type : '');
+        if (!et) {
+            try { AliflixDuplex.diagnostic('wire:raw:' + JSON.stringify(event).slice(0, 200)); } catch {}
+            if (Array.isArray(event.function_calls)) {
+                for (const fc of event.function_calls) extractFunctionCallsFromItem(fc);
+            }
+            const rawCall = event.function_call ?? event.tool_call;
+            if (rawCall && typeof rawCall === 'object') {
+                dispatchFunctionCall(rawCall.call_id ?? rawCall.id ?? event.call_id ?? event.id, rawCall.name ?? event.name, rawCall.arguments ?? rawCall.args ?? event.arguments ?? event.args ?? {});
+            }
+            const rawCancel = event.function_call_cancellation ?? event.tool_call_cancellation;
+            if (rawCancel && typeof rawCancel === 'object') {
+                const ids = [];
+                if (typeof rawCancel.call_id === 'string' && rawCancel.call_id) ids.push(rawCancel.call_id);
+                if (Array.isArray(rawCancel.ids)) {
+                    for (const entry of rawCancel.ids) {
+                        if (typeof entry === 'string' && entry) ids.push(entry);
+                    }
+                }
+                if (ids.length > 0) {
+                    try { AliflixDuplex.toolCancelled(JSON.stringify(ids)); } catch {}
+                }
+            }
+            return;
+        }
+        if (et !== 'output.audio.start' && et !== 'output.audio.stop' && et !== 'output.audio.append' &&
+            et !== 'output.transcript.start' && et !== 'output.transcript.delta' && et !== 'output.transcript.stop') {
+            try { AliflixDuplex.diagnostic('wire:' + et + ':' + JSON.stringify(event).slice(0, 200)); } catch {}
+        }
+        switch (et) {
             case 'output.audio.start':
                 lastModelAudioAt = Date.now();
                 setSpeaking(true);
@@ -236,9 +295,62 @@
                 if (usage && typeof usage === 'object') {
                     try { AliflixDuplex.diagnostic('usage:' + JSON.stringify(usage).slice(0, 140)); } catch {}
                 }
+                const list = [
+                    ...(Array.isArray(event.outputs) ? event.outputs : []),
+                    ...(Array.isArray(event.interaction?.outputs) ? event.interaction.outputs : []),
+                    ...(Array.isArray(event.steps) ? event.steps : []),
+                    ...(Array.isArray(event.interaction?.steps) ? event.interaction.steps : []),
+                ];
+                for (const item of list) extractFunctionCallsFromItem(item);
                 if (event.status === 'idle') {
                     clearSpeakingState(true);
                     try { AliflixDuplex.turnIdle(); } catch {}
+                }
+                break;
+            }
+            case 'step.start':
+            case 'content.start': {
+                const step = event.step ?? event.content ?? event.output ?? {};
+                const key = String(event.step_id ?? event.content_id ?? event.index ?? step.id ?? step.call_id ?? '');
+                if (step.type === 'function_call') {
+                    if (step.name && (step.arguments !== undefined || step.args !== undefined) && typeof step.arguments !== 'string') {
+                        dispatchFunctionCall(step.call_id ?? step.id ?? key, step.name, step.arguments ?? step.args);
+                    } else if (key) {
+                        if (pendingToolSteps.size >= 32) pendingToolSteps.delete(pendingToolSteps.keys().next().value);
+                        pendingToolSteps.set(key, {
+                            callId: step.call_id ?? step.id ?? key,
+                            name: step.name ?? '',
+                            args: typeof step.arguments === 'string' ? step.arguments : '',
+                        });
+                    }
+                }
+                break;
+            }
+            case 'step.delta':
+            case 'content.delta': {
+                const delta = event.delta ?? {};
+                const key = String(event.step_id ?? event.content_id ?? event.index ?? delta.id ?? delta.call_id ?? '');
+                if (delta.type === 'function_call' || pendingToolSteps.has(key)) {
+                    const entry = pendingToolSteps.get(key) ?? { callId: delta.call_id ?? delta.id ?? key, name: '', args: '' };
+                    if (typeof delta.call_id === 'string' && delta.call_id) entry.callId = delta.call_id;
+                    if (typeof delta.name === 'string' && delta.name) entry.name = delta.name;
+                    if (typeof delta.arguments_delta === 'string') entry.args += delta.arguments_delta;
+                    else if (typeof delta.arguments === 'string') entry.args += delta.arguments;
+                    else if (delta.arguments && typeof delta.arguments === 'object') entry.args = JSON.stringify(delta.arguments);
+                    if (key) pendingToolSteps.set(key, entry);
+                }
+                break;
+            }
+            case 'step.stop':
+            case 'content.stop': {
+                const step = event.step ?? event.content ?? event.output ?? {};
+                const key = String(event.step_id ?? event.content_id ?? event.index ?? step.id ?? step.call_id ?? '');
+                const entry = pendingToolSteps.get(key);
+                if (entry) {
+                    pendingToolSteps.delete(key);
+                    dispatchFunctionCall(entry.callId || key, entry.name || step.name, entry.args || step.arguments || step.args || {});
+                } else if (step.type === 'function_call') {
+                    extractFunctionCallsFromItem(step);
                 }
                 break;
             }
@@ -315,15 +427,20 @@
                 }
                 break;
             }
-            case 'function_call': {
-                const callId = typeof event.call_id === 'string' ? event.call_id : (typeof event.id === 'string' ? event.id : '');
-                const name = typeof event.name === 'string' ? event.name : '';
-                const args = event.arguments ?? event.args ?? {};
-                if (callId && name) {
-                    let argsJson = '{}';
-                    try { argsJson = JSON.stringify(args); } catch {}
-                    try { AliflixDuplex.functionCall(callId, name, argsJson); } catch {}
+            case 'function_call':
+            case 'output.function_call':
+            case 'tool_call':
+            case 'interaction.function_call': {
+                if (Array.isArray(event.function_calls)) {
+                    for (const fc of event.function_calls) extractFunctionCallsFromItem(fc);
+                    break;
                 }
+                const nested = event.function_call ?? event.tool_call ?? event.call;
+                if (nested && typeof nested === 'object') {
+                    dispatchFunctionCall(nested.call_id ?? nested.id ?? event.call_id ?? event.id, nested.name ?? event.name, nested.arguments ?? nested.args ?? event.arguments ?? event.args ?? {});
+                    break;
+                }
+                dispatchFunctionCall(event.call_id ?? event.id, event.name, event.arguments ?? event.args ?? {});
                 break;
             }
             case 'interaction.requires_reconnection':
@@ -406,11 +523,20 @@
                 for (const event of list) handleEvent(event);
             }
             peer.ondatachannel = ({ channel }) => {
-                if (channel.label === 'events') {
+                try { AliflixDuplex.diagnostic('dc_in:' + String(channel?.label ?? '')); } catch {}
+                if (channel.label === 'events' || channel.label === '' || channel.label === undefined) {
                     remoteEvents = channel;
                     watchChannel(channel);
-                } else channel.close();
+                } else {
+                    channel.onmessage = ({ data }) => {
+                        try {
+                            const preview = typeof data === 'string' ? data.slice(0, 140) : `[bin:${data?.byteLength ?? 0}]`;
+                            AliflixDuplex.diagnostic('dc_other:' + String(channel.label) + ':' + preview);
+                        } catch {}
+                    };
+                }
             };
+            try { peer.addTransceiver('video', { direction: 'recvonly' }); } catch {}
             events = peer.createDataChannel('events');
             watchChannel(events);
             await peer.setLocalDescription(await peer.createOffer());

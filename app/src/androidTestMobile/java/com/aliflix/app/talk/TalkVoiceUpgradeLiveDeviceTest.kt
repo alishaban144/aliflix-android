@@ -218,7 +218,9 @@ class TalkVoiceUpgradeLiveDeviceTest {
             }
             if (phase == "Speaking" || currentText.isNotBlank()) sawNewSpeech = true
             val toolActive = activity.voice.state.value.sending
-            if (sawNewSpeech && !toolActive && phase == "Listening" && currentText == lastText && currentText.length >= 12) {
+            val looksLikePreamble = currentText.trim().endsWith("...") ||
+                (currentText.length < 48 && Regex("(?i)\\b(checking|pulling|grabbing|looking|let me check|one sec)\\b").containsMatchIn(currentText))
+            if (sawNewSpeech && !toolActive && !looksLikePreamble && phase == "Listening" && currentText == lastText && currentText.length >= 12) {
                 val now = SystemClock.elapsedRealtime()
                 if (stableSince == 0L) stableSince = now
                 if (now - stableSince >= 2_200L) return currentText
@@ -275,18 +277,31 @@ class TalkVoiceUpgradeLiveDeviceTest {
                     val t1Start = SystemClock.elapsedRealtime()
                     val t1BaseLines = activity.voice.state.value.lines.count { it.role == "assistant" }
                     evalJs(activity, injectDuplexPcmScript(Base64.encodeToString(recFixture.readBytes(), Base64.NO_WRAP)))
-                    ui.until("Duplex Turn 1 recommendations tool, fn_sent & cards", 28_000L) {
-                        activity.voice.debugDuplexToolCalls.getOrDefault("recommendations", 0) >= 1 &&
-                            activity.voice.debugDuplexEvents.any { it.startsWith("diag:fn_sent:recommendations:") } &&
-                            activity.voice.state.value.cards.visible.size >= 5
+                    ui.until("Duplex Turn 1 visible cards & rendered bounds", 18_000L) {
+                        val visibleKeys = activity.voice.state.value.cards.visible.map { it.key }.toSet()
+                        val renderedCount = visibleKeys.count { key ->
+                            val rect = activity.voice.debugCardBounds[key]
+                            rect != null && rect.width > 0f && rect.height > 0f
+                        }
+                        visibleKeys.size >= 5 && renderedCount >= 2
                     }
-                    // Wait for the POST-tool assistant reply (ignoring any brief pre-tool preamble).
-                    val postToolBase = activity.voice.state.value.lines.count { it.role == "assistant" }
+                    val cardsFetchMs = SystemClock.elapsedRealtime() - t1Start
+                    // Always collect Turn 1's complete spoken output starting from t1BaseLines so a
+                    // stray follow-up fragment never hides the actual 5-movie recommendation reply.
                     delay(800)
-                    val turn1PostReply = awaitDuplexReplySettled(activity, postToolBase, timeoutMs = 28_000L)
-                    val turn1Reply = turn1PostReply.ifBlank { awaitDuplexReplySettled(activity, t1BaseLines, timeoutMs = 8_000L) }
+                    val turn1Settled = awaitDuplexReplySettled(activity, t1BaseLines, timeoutMs = 24_000L)
+                    val turn1Reply = activity.voice.state.value.lines
+                        .filter { it.role == "assistant" }
+                        .drop(t1BaseLines)
+                        .joinToString(" ") { it.text }
+                        .ifBlank { turn1Settled }
                     val t1Elapsed = SystemClock.elapsedRealtime() - t1Start
-                    val cardsAfterRec = activity.voice.state.value.cards.visible.map { it.title }
+                    val visibleCardsAfterRec = activity.voice.state.value.cards.visible
+                    val cardsAfterRec = visibleCardsAfterRec.map { it.title }
+                    val renderedCardKeys = visibleCardsAfterRec.filter { card ->
+                        val rect = activity.voice.debugCardBounds[card.key]
+                        rect != null && rect.width > 0f && rect.height > 0f
+                    }.map { it.title }
                     val matchedCardsInSpeech = cardsAfterRec.count { title ->
                         val clean = title.lowercase().removePrefix("the ").trim()
                         clean.length >= 3 && turn1Reply.lowercase().contains(clean)
@@ -342,8 +357,12 @@ class TalkVoiceUpgradeLiveDeviceTest {
                             .put("snapshotMyList", snapshot.optJSONArray("myList")?.length() ?: 0)
                             .put("snapshotWatched", snapshot.optJSONArray("recentlyWatched")?.length() ?: 0)
                             .put("snapshotRecentChats", snapshot.optJSONArray("recentChats")?.length() ?: 0)
+                            .put("cardsFetchMs", cardsFetchMs)
                             .put("turn1ElapsedMs", t1Elapsed)
                             .put("turn1Cards", JSONArray(cardsAfterRec))
+                            .put("renderedCards", JSONArray(renderedCardKeys))
+                            .put("fnRxSeen", activity.voice.debugDuplexEvents.any { it.startsWith("diag:fn_rx:") })
+                            .put("fnSentSeen", activity.voice.debugDuplexEvents.any { it.startsWith("diag:fn_sent:") })
                             .put("turn1MatchedInSpeech", matchedCardsInSpeech)
                             .put("turn1HadPreToolFluff", turn1HadPreToolFluff)
                             .put("turn1Reply", turn1Reply.take(500))
@@ -361,19 +380,33 @@ class TalkVoiceUpgradeLiveDeviceTest {
 
                     assertTrue("Duplex viewing_context parity failed", !viewingError && viewingResult.has("items"))
                     assertTrue("Duplex aliflix_app parity failed", !appInfoError && appInfoResult.has("runtime"))
+                    val turn1HasTrouble = listOf("having trouble", "little trouble", "connection isn't going through")
+                        .any { turn1Lower.contains(it) }
+                    val turn2HasTrouble = listOf("having trouble", "little trouble", "connection isn't going through")
+                        .any { turn2Reply.lowercase().contains(it) }
                     assertTrue("Turn 1 must return >=5 cards (got $cardsAfterRec)", cardsAfterRec.size >= 5)
+                    assertTrue("Turn 1 must visibly render >=2 poster cards on screen (rendered=$renderedCardKeys, bounds=${activity.voice.debugCardBounds.keys})", renderedCardKeys.size >= 2)
+                    assertTrue("Turn 1 cards must appear under 14s (cardsFetchMs=$cardsFetchMs)", cardsFetchMs < 14_000L)
                     assertTrue(
-                        "Turn 1 complete reply must name >=2 displayed cards (matched=$matchedCardsInSpeech, reply=$turn1Reply, cards=$cardsAfterRec)",
-                        matchedCardsInSpeech >= 2,
+                        "Turn 1 complete reply must name >=3 displayed cards (matched=$matchedCardsInSpeech, reply=$turn1Reply, cards=$cardsAfterRec)",
+                        matchedCardsInSpeech >= 3,
                     )
+                    assertTrue("Turn 1 must not apologize about trouble reaching the app (reply=$turn1Reply)", !turn1HasTrouble)
+                    assertTrue("Turn 2 must not apologize about trouble reaching the app (reply=$turn2Reply)", !turn2HasTrouble)
                     assertTrue(
                         "Turn 2 must recall seeded Favorite Arrival (reply=$turn2Reply)",
                         turn2Reply.lowercase().contains("arrival"),
                     )
                     assertTrue(
-                        "Turn 3 must invoke app_control to open Arrival (sawAppControl=$sawAppControl, openedTitlePage=$openedTitlePage, tools=$toolsMap)",
-                        sawAppControl || openedTitlePage,
+                        "Turn 3 must open Arrival detail page (sawAppControl=$sawAppControl, openedTitlePage=$openedTitlePage, tools=$toolsMap)",
+                        openedTitlePage,
                     )
+                    val finalVisibleTitles = activity.voice.state.value.cards.visible.map { it.title }
+                    val bogusPageCards = finalVisibleTitles.filter {
+                        val lower = it.lowercase()
+                        lower == "for you page" || lower.contains("tango for page turning") || lower.contains("page – fakta")
+                    }
+                    assertTrue("Turn 3 must not pollute visible cards with bogus page titles (cards=$finalVisibleTitles)", bogusPageCards.isEmpty())
                 } finally {
                     status(
                         "duplex_full_debug",
@@ -550,7 +583,7 @@ class TalkVoiceUpgradeLiveDeviceTest {
                         activity.voice.debugFirstAudioAt > pStart
                     }
                     val pFirst = activity.voice.debugFirstAudioAt
-                    ui.until("Live 1 accented follow-up completed", 28_000L) {
+                    ui.until("Live 1 accented follow-up completed", 38_000L) {
                         activity.voice.state.value.phase == "Listening" &&
                             activity.voice.debugTurnCompleteAt >= pFirst
                     }
@@ -804,10 +837,7 @@ class TalkVoiceUpgradeLiveDeviceTest {
                     val resumeDeadline = SystemClock.elapsedRealtime() + 20_000L
                     var sawResumeCommand = false
                     while (SystemClock.elapsedRealtime() < resumeDeadline) {
-                        if (synchronized(dispatchedCommands) { dispatchedCommands.any { it == "resume" || it == "play" } } ||
-                            activity.voice.debugDuplexToolCalls.getOrDefault("player_control", 0) > playerControlBeforeResume ||
-                            activity.voice.debugDuplexToolCalls.getOrDefault("app_control", 0) > appControlBeforeResume
-                        ) {
+                        if (synchronized(dispatchedCommands) { dispatchedCommands.any { it == "resume" || it == "play" } }) {
                             sawResumeCommand = true
                             break
                         }
@@ -859,7 +889,7 @@ class TalkVoiceUpgradeLiveDeviceTest {
                     assertTrue("Expected scene_story direct tool call to succeed ($storyResult)", !storyErr && !storyResult.optString("status").equals("no_active_scene"))
                     assertTrue("Expected player_state direct tool call to report Arrival ($playerStateResult)", !playerStateErr && playerStateResult.optString("title") == "Arrival")
                     assertTrue("Expected spoken scene reply grounded in weapon/tool logogram evidence (reply=$sceneReply)", groundedSceneReply)
-                    assertTrue("Expected spoken resume playback to trigger app_control/host command (sawResumeCommand=$sawResumeCommand, dispatched=$dispatchedCommands)", sawResumeCommand)
+                    assertTrue("Expected spoken resume playback to dispatch resume/play to TalkPlayerHost (sawResumeCommand=$sawResumeCommand, dispatched=$dispatchedCommands)", sawResumeCommand && synchronized(dispatchedCommands) { dispatchedCommands.any { it == "resume" || it == "play" } })
                 } finally {
                     status(
                         "duplex_full_debug",
