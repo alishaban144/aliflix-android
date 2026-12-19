@@ -32,10 +32,10 @@ import java.util.concurrent.TimeUnit
 internal object TalkVoicePrewarm {
     internal val sharedHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
-            .callTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(32, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -150,8 +150,15 @@ internal object TalkVoicePrewarm {
                         .map { (it.seasonNumber ?: 1) to (it.episodeNumber ?: 1) }
                 } else emptyList()
 
+                val customVocab = (library.likes.value.take(12).map { it.title } +
+                    library.recent.value.take(10).map { it.title } +
+                    library.myList.value.take(6).map { it.title })
+                    .map { it.trim().take(120) }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(28)
                 val convContext = JSONObject()
-                    .put("companionVersion", 22)
+                    .put("companionVersion", 24)
                     .put("voiceModelConfig", true)
                     .put("textMode", false)
                     .put("clientDate", java.time.LocalDate.now().toString())
@@ -167,6 +174,7 @@ internal object TalkVoicePrewarm {
                     .put("library", JSONArray(identities.map { (item, kind) -> talkLibraryIdentity(item, kind) }))
                     .put("rejected", JSONArray(rejected))
                     .apply {
+                        if (customVocab.isNotEmpty()) put("customVocabulary", JSONArray(customVocab))
                         if (prefs.getBoolean("keep-history", true)) {
                             put("recentSuggestions", JSONArray(recentSuggestions))
                         }

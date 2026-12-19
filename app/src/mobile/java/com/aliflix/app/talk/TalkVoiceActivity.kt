@@ -54,6 +54,7 @@ class TalkVoiceActivity : ComponentActivity() {
             AliflixMobileTheme {
                 val duplex = if (duplexMode) rememberDuplexAudio(
                     answer = { sdp, previous, rotate -> voice.duplexAnswer(sdp, viewing, previous, rotate) },
+                    session = voice,
                     onLiveMode = { duplexMode = false },
                 ) else null
                 TalkVoiceScreen(

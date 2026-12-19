@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { env, runInDurableObject } from 'cloudflare:test';
+import { describe, expect, it, vi } from 'vitest';
 import { talkChatRecommendationCount, talkRecommendationCount } from '../src/talkIntent';
 import { TalkContextSchema } from '../src/talkEvidence';
 import { liveSetup } from '../src/talkProviders';
 import { conversationLiveInstructions } from '../src/talkConversation';
+import { AskRequestSchema, researchCacheIdentity } from '../src/askResearch';
+import { TalkSession, talkRoute } from '../src/talk';
+import { issueIdentity } from '../src/watchParty';
+import type { RecommendationEnv, RecommendationResult } from '../src/types';
 
 describe('talk v21 discovery, screen awareness, and zero-fluff upgrades', () => {
  it('defaults open discovery requests to 8 voice / 12 chat and never truncates to 3', () => {
@@ -98,5 +103,185 @@ describe('talk v22 fast written chat', () => {
 
   expect(names(voiceV22)).not.toContain('deliver_chat_reply');
   expect(names(chatV21)).not.toContain('deliver_chat_reply');
+ });
+});
+
+describe('talk v24 zero-filler blocking recommendations and phonetic tolerance', () => {
+ it('marks recommendations BLOCKING on v24 voice, preserves NON_BLOCKING on v23, and passes customVocabulary', () => {
+  const v24Voice = liveSetup(TalkContextSchema.parse({
+   companionVersion: 24,
+   textMode: false,
+   customVocabulary: ['Ex Machina', 'Mulholland Drive'],
+   recentProgress: [],
+  }));
+  const v24Tools = v24Voice.tools[0].functionDeclarations as Array<{ name: string; behavior?: string }>;
+  expect(v24Tools.find((t) => t.name === 'recommendations')?.behavior).toBe('BLOCKING');
+  expect(v24Tools.find((t) => t.name === 'show_title_cards')?.behavior).toBe('NON_BLOCKING');
+  expect(v24Voice.inputAudioTranscription).toMatchObject({ customVocabulary: ['Ex Machina', 'Mulholland Drive'] });
+  expect(v24Voice.systemInstruction.parts[0].text).toContain('PHONETIC TOLERANCE');
+  expect(v24Voice.systemInstruction.parts[0].text).toContain('likelyReferencedTitles');
+
+  const v23Voice = liveSetup(TalkContextSchema.parse({ companionVersion: 23, textMode: false, recentProgress: [] }));
+  const v23Tools = v23Voice.tools[0].functionDeclarations as Array<{ name: string; behavior?: string }>;
+  expect(v23Tools.find((t) => t.name === 'recommendations')?.behavior).toBe('NON_BLOCKING');
+ });
+
+ it('strips voiceFast from researchCacheIdentity so voice racing shares cache fingerprints', () => {
+  const base = AskRequestSchema.parse({
+   requestId: crypto.randomUUID(),
+   mode: 'describe',
+   mediaType: 'movie',
+   query: 'dark moody thrillers',
+   pageSize: 8,
+   aiModel: 'gemini-4-live',
+  });
+  const fast = AskRequestSchema.parse({ ...base, voiceFast: true });
+  expect(researchCacheIdentity(fast)).toEqual(researchCacheIdentity(base));
+ });
+});
+
+describe('talk recommendations NDJSON early card streaming', () => {
+ const sample = (id: number, title: string): RecommendationResult => ({
+  tmdbId: id,
+  mediaType: 'movie',
+  title,
+  releaseDate: '2016-11-11',
+  posterPath: `/p${id}.jpg`,
+  backdropPath: `/b${id}.jpg`,
+  overview: 'Sample movie.',
+  genres: ['Science Fiction'],
+  originCountries: ['US'],
+  originalLanguage: 'en',
+  runtimeMinutes: 116,
+  tmdbRating: 7.9,
+  tmdbVoteCount: 5000,
+  matchLevel: 'Strong',
+  finalScore: 0.9,
+  matchReasons: ['Cerebral tension'],
+  retrievalSources: [`https://www.themoviedb.org/movie/${id}`],
+ });
+
+ it('streams partial verified cards (>=2 then >=5) followed by final payload, while preserving JSON for non-streaming callers', async () => {
+  const secret = 'ndjson-test-secret';
+  const sub = 'ndjson-user-' + crypto.randomUUID();
+  const token = await issueIdentity({ sub, kind: 'guest', exp: Date.now() + 60_000 }, secret);
+  const cards = [
+   sample(1, 'Arrival'),
+   sample(2, 'Ex Machina'),
+   sample(3, 'Moon'),
+   sample(4, 'Primer'),
+   sample(5, 'Coherence'),
+   sample(6, 'Annihilation'),
+  ];
+  const fakeResearch = {
+   recommend: vi.fn(async () => ({ results: cards, cached: false, metrics: {} })),
+   recommendStream: vi.fn(async () => {
+    const encoder = new TextEncoder();
+    return new ReadableStream<Uint8Array>({
+     start(controller) {
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'progress', inProgress: true }) + '\n'));
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'results', inProgress: true, results: cards.slice(0, 1) }) + '\n'));
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'results', inProgress: true, results: cards.slice(0, 2) }) + '\n'));
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'results', inProgress: true, results: cards.slice(0, 3) }) + '\n'));
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'results', inProgress: true, results: cards.slice(0, 5) }) + '\n'));
+      controller.enqueue(encoder.encode(JSON.stringify({ type: 'results', inProgress: false, results: cards, cached: false }) + '\n'));
+      controller.close();
+     },
+    });
+   }),
+   cancel: vi.fn(async () => undefined),
+   daily: vi.fn(async () => ({ results: [] })),
+   catalogueDaily: vi.fn(async () => []),
+   tmdbFallback: vi.fn(async () => []),
+  };
+  const testEnv = {
+   ...env,
+   CURSOR_SIGNING_SECRET: secret,
+   GEMINI_API_KEY: 'test-key-' + crypto.randomUUID(),
+   ASK_RESEARCH: { getByName: () => fakeResearch },
+  } as unknown as RecommendationEnv;
+
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ name: 'auth_tokens/ndjson-test' }));
+  const userStub = env.TALK_SESSIONS.getByName('user:' + sub);
+  const sessionId = await runInDurableObject(userStub, async (_, state) => {
+   const service = new TalkSession(state, testEnv);
+   const opened = await service.open(TalkContextSchema.parse({ companionVersion: 24, textMode: false, recentProgress: [] }));
+   return opened.session;
+  });
+
+  // Verify TalkSession.researchStream emits partial@2, partial@5, then final matching Talk JSON contract.
+  const packets = await runInDurableObject(userStub, async (_, state) => {
+   const service = new TalkSession(state, testEnv);
+   const stream = await service.researchStream(
+    sessionId,
+    crypto.randomUUID(),
+    { query: 'mind-bending sci-fi films', mediaType: 'movie' },
+    'mind-bending sci-fi films',
+   );
+   const raw = await new Response(stream).text();
+   return raw.trim().split('\n').map(line => JSON.parse(line) as { type: string; results?: Array<{ title: string }>; payload?: Record<string, any> });
+  });
+  expect(packets.map(p => p.type)).toEqual(['partial', 'partial', 'final']);
+  expect(packets[0].results?.map(r => r.title)).toEqual(['Arrival', 'Ex Machina']);
+  expect(packets[1].results?.map(r => r.title)).toEqual(['Arrival', 'Ex Machina', 'Moon', 'Primer', 'Coherence']);
+  expect(packets[2].payload?.status).toBe('displayed_on_screen');
+  expect(packets[2].payload?.results).toHaveLength(6);
+ });
+
+ it('negotiates application/x-ndjson vs application/json content-type on /v1/talk/recommendations', async () => {
+  const secret = 'ndjson-route-secret';
+  const token = await issueIdentity({ sub: 'route-user', kind: 'guest', exp: Date.now() + 60_000 }, secret);
+  const encoder = new TextEncoder();
+  const fakeTalkStub = {
+   researchStream: vi.fn(async () => new ReadableStream({
+    start(c) {
+     c.enqueue(encoder.encode(JSON.stringify({ type: 'partial', selectionId: 's', results: [], requestedCount: 8 }) + '\n'));
+     c.enqueue(encoder.encode(JSON.stringify({ type: 'final', payload: { status: 'displayed_on_screen', results: [] } }) + '\n'));
+     c.close();
+    },
+   })),
+   research: vi.fn(async () => ({ status: 'displayed_on_screen', results: [] })),
+  };
+  const routeEnv = {
+   ...env,
+   CURSOR_SIGNING_SECRET: secret,
+   TALK_SESSIONS: { getByName: () => fakeTalkStub },
+  } as unknown as RecommendationEnv;
+  const payload = JSON.stringify({
+   session: crypto.randomUUID(),
+   requestId: crypto.randomUUID(),
+   question: 'dark sci-fi movies',
+   request: { query: 'dark sci-fi movies', mediaType: 'movie' },
+  });
+  const ndjsonReq = new Request('https://test/v1/talk/recommendations', {
+   method: 'POST',
+   headers: {
+    authorization: `Bearer ${token}`,
+    accept: 'application/x-ndjson',
+    'content-type': 'application/json',
+   },
+   body: payload,
+  });
+  const ndjsonRes = await talkRoute(ndjsonReq, routeEnv);
+  expect(ndjsonRes?.status).toBe(200);
+  expect(ndjsonRes?.headers.get('content-type')).toContain('application/x-ndjson');
+  expect(fakeTalkStub.researchStream).toHaveBeenCalledTimes(1);
+  expect(fakeTalkStub.research).not.toHaveBeenCalled();
+  const lines = (await ndjsonRes!.text()).trim().split('\n').map(l => JSON.parse(l));
+  expect(lines.map(l => l.type)).toEqual(['partial', 'final']);
+
+  const jsonReq = new Request('https://test/v1/talk/recommendations', {
+   method: 'POST',
+   headers: {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+   },
+   body: payload,
+  });
+  const jsonRes = await talkRoute(jsonReq, routeEnv);
+  expect(jsonRes?.status).toBe(200);
+  expect(jsonRes?.headers.get('content-type')).toContain('application/json');
+  expect(fakeTalkStub.research).toHaveBeenCalledTimes(1);
+  expect((await jsonRes!.json() as Record<string, any>).status).toBe('displayed_on_screen');
  });
 });

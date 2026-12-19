@@ -36,8 +36,12 @@ export async function gemini4LiveRecommendationPicks<T extends { count?: number 
   onPick?: (pick: CuratedPick, index: number) => void,
 ): Promise<{ picks: CuratedPick[]; model: string; keySlot?: GeminiKeySlot }> {
   const requestedCount = Math.min(24, input.count ?? 12);
-  const maxItems = Math.min(32, Math.max(requestedCount + 10, requestedCount >= 6 ? 18 : requestedCount + 4));
-  const maxOutputTokens = Math.min(3_600, Math.max(1_100, maxItems * 120));
+  const maxItems = requestedCount <= 10
+    ? Math.min(14, requestedCount + 3)
+    : Math.min(32, Math.max(requestedCount + 10, 18));
+  const maxOutputTokens = requestedCount <= 10
+    ? Math.min(2_400, Math.max(700, maxItems * 95))
+    : Math.min(3_600, Math.max(900, maxItems * 110));
   const payload = JSON.stringify({ ...input, requestedCount, candidateLimit: maxItems });
   const inputTokens = estimateGeminiInput(payload) + 320;
   try {

@@ -153,3 +153,126 @@ it('does not spend a second interaction for an invalid SDP', async () => {
   .rejects.toThrow('LIVE_UNAVAILABLE');
  expect(fetcher).toHaveBeenCalledTimes(2);
 });
+
+it('sends lowercase Interactions function tools, silent userSnapshot seed, and provisions live session for tool routes', async () => {
+ await runInDurableObject(env.TALK_SESSIONS.getByName('duplex-full-cap-' + crypto.randomUUID()), async (_, state) => {
+  const { bindings } = poolEnv();
+  const offer = 'v=0\r\n' + 'x'.repeat(64);
+  const answer = 'v=0\r\na=setup:active\r\n';
+  let capturedBody: Record<string, any> | undefined;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+   if (String(url).endsWith('/interactions')) {
+    capturedBody = JSON.parse(String(init?.body));
+    return Response.json({ id: 'interaction-cap' });
+   }
+   return Response.json({ answer_sdp: answer });
+  });
+  const service = new TalkSession(state, bindings as RecommendationEnv);
+  const parsed = DuplexOfferSchema.parse({
+   offer,
+   voice: 'Fola',
+   responseLanguage: 'en',
+   userSnapshot: {
+    favorites: [{ id: 100, type: 'movie', title: 'Arrival', year: '2016' }],
+    myList: [{ id: 200, type: 'tv', title: 'Severance', year: '2022' }],
+    recentlyWatched: [{ id: 300, type: 'movie', title: 'Dune', year: '2021', completed: true }],
+    visibleCards: [{ position: 1, key: 'movie:100', tmdbId: 100, type: 'movie', title: 'Arrival', year: '2016' }],
+    recentChats: [{ title: 'Sci-fi picks', exchanges: [{ role: 'user', text: 'Give me slow sci-fi' }, { role: 'assistant', text: 'Arrival and Solaris.' }] }],
+    clientDate: '2026-12-18',
+   },
+  });
+  const result = await service.duplex(parsed);
+  expect(result.session).toBeTruthy();
+  expect(capturedBody?.system_instruction).toContain('USER CONTEXT (live Aliflix snapshot');
+  expect(capturedBody?.system_instruction.indexOf('LANGUAGE:')).toBeGreaterThan(-1);
+  expect(capturedBody?.system_instruction.indexOf('LANGUAGE:')).toBeLessThan(capturedBody?.system_instruction.indexOf('USER CONTEXT (live Aliflix snapshot'));
+  expect(capturedBody?.system_instruction).toContain('Arrival');
+  expect(capturedBody?.system_instruction).toContain('Severance');
+  expect(capturedBody?.system_instruction).toContain('Sci-fi picks');
+  expect(capturedBody?.system_instruction).not.toContain('no ability to see their screen');
+  expect(capturedBody?.system_instruction).toContain('DIRECT TOOL EXECUTION');
+  expect(capturedBody?.generation_config?.thinking_level).toBe('low');
+  const tools = capturedBody?.tools as Array<{ type: string; name: string; description?: string; parameters: { type: string; properties?: Record<string, any> } }>;
+  expect(tools.map(t => t.name)).toEqual(expect.arrayContaining([
+   'recommendations', 'show_title_cards', 'app_control', 'viewing_context', 'title_facts', 'film_knowledge', 'web_research', 'aliflix_app', 'remember_recommendations',
+  ]));
+  expect(tools.every(t => t.type === 'function' && t.parameters.type === 'object')).toBe(true);
+  expect(tools.find(t => t.name === 'recommendations')?.description).toContain('SILENTLY');
+  const appControlActions = tools.find(t => t.name === 'app_control')?.parameters?.properties?.action?.enum as string[];
+  expect(appControlActions).not.toContain('scene_recall');
+  // Provisioned live:<session> allows existing tool routes (e.g. viewing/knowledge/recommendations) to authorize.
+  const storedLive = state.storage.sql.exec<{ value: string }>('SELECT value FROM memory WHERE key=?', 'live:' + result.session).toArray();
+  expect(storedLive.length).toBe(1);
+  expect(JSON.parse(storedLive[0].value).context.companionVersion).toBe(24);
+ });
+});
+
+it('explicitly embeds empty favorites [] in Duplex system_instruction so empty lists are never hallucinated', async () => {
+ const { bindings } = poolEnv();
+ let capturedBody: Record<string, any> | undefined;
+ vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+  if (String(url).endsWith('/interactions')) {
+   capturedBody = JSON.parse(String(init?.body));
+   return Response.json({ id: 'interaction-empty-favs' });
+  }
+  return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
+ });
+ await answerDuplexOffer(bindings, DuplexOfferSchema.parse({
+  offer: 'v=0\r\n' + 'x'.repeat(64),
+  userSnapshot: { favorites: [], myList: [], recentlyWatched: [], recentChats: [] },
+ }));
+ expect(capturedBody?.system_instruction).toContain('"favorites":[]');
+ expect(capturedBody?.system_instruction).toContain('say it is empty');
+});
+
+it('exposes scene_recall and scene_story in Duplex app_control when an active player is attached', async () => {
+ const { bindings } = poolEnv();
+ let capturedBody: Record<string, any> | undefined;
+ vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+  if (String(url).endsWith('/interactions')) {
+   capturedBody = JSON.parse(String(init?.body));
+   return Response.json({ id: 'interaction-player' });
+  }
+  return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
+ });
+ await answerDuplexOffer(bindings, DuplexOfferSchema.parse({
+  offer: 'v=0\r\n' + 'x'.repeat(64),
+  viewing: { id: 1399, type: 'tv', title: 'Game of Thrones', season: 1, episode: 1, position: 320 },
+  userSnapshot: {
+   activeScene: {
+    heardDialogue: 'Winter is coming.',
+    dialogue: [{ seconds: 305, speaker: 'Ned Stark', text: 'The man who passes the sentence should swing the sword.' }],
+   },
+  },
+ }));
+ const tools = capturedBody?.tools as Array<{ name: string; parameters: { properties: { action?: { enum: string[] } } } }>;
+ const appControl = tools.find(t => t.name === 'app_control')!;
+ expect(appControl.parameters.properties.action!.enum).toContain('scene_recall');
+ expect(appControl.parameters.properties.action!.enum).toContain('scene_story');
+ expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['scene_recall', 'player_control']));
+ expect(capturedBody?.system_instruction).toContain('activeScene');
+ expect(capturedBody?.system_instruction).toContain('swing the sword');
+});
+
+it('hedges Duplex setup across a second project when the first project stalls', async () => {
+ const { keys, bindings } = poolEnv();
+ vi.spyOn(Math, 'random').mockReturnValue(0);
+ vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+  const key = new Headers(init?.headers).get('x-goog-api-key')!;
+  const slot = keys.indexOf(key);
+  if (slot === 0) {
+   return new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error('late')), 4_000);
+    init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('aborted', 'AbortError')); }, { once: true });
+   });
+  }
+  if (String(url).endsWith('/interactions')) return Response.json({ id: `interaction-${slot}` });
+  return Response.json({ answer_sdp: 'v=0\r\na=setup:active\r\n' });
+ });
+ const started = Date.now();
+ const result = await answerDuplexOffer(bindings, DuplexOfferSchema.parse({ offer: 'v=0\r\n' + 'x'.repeat(64) }));
+ expect(result.keySlot).toBe('secondary');
+ const elapsed = Date.now() - started;
+ expect(elapsed).toBeGreaterThanOrEqual(2_300);
+ expect(elapsed).toBeLessThan(3_800);
+});

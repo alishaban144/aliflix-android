@@ -110,6 +110,43 @@ internal class TalkAudioLease(context:Context,
    manager.registerAudioDeviceCallback(devices,handler);devicesRegistered=true
   }catch(error:Exception){close();throw error}
  }
+ fun reassertRoute() {
+  if (!held || !communication) return
+  runCatching {
+   if (manager.mode != AudioManager.MODE_IN_COMMUNICATION) manager.mode = AudioManager.MODE_IN_COMMUNICATION
+   if (Build.VERSION.SDK_INT >= 31) {
+    val choices = manager.availableCommunicationDevices
+    val preferred = talkPreferredCommunicationType(choices.map { it.type }.toSet(), manager.communicationDevice?.type)
+    val selected = choices.firstOrNull { it.type == preferred } ?: return@runCatching
+    if (manager.communicationDevice?.id != selected.id) {
+     if (manager.setCommunicationDevice(selected)) {
+      deviceRequested = true
+      outputDevice = selected
+      onRoute(this, selected)
+     }
+    } else {
+     outputDevice = selected
+    }
+   } else {
+    val external = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+     it.type in setOf(
+      AudioDeviceInfo.TYPE_WIRED_HEADSET,
+      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+      AudioDeviceInfo.TYPE_USB_HEADSET,
+      AudioDeviceInfo.TYPE_USB_DEVICE,
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+     )
+    }
+    @Suppress("DEPRECATION")
+    val desiredSpeaker = !external
+    @Suppress("DEPRECATION")
+    if (manager.isSpeakerphoneOn != desiredSpeaker) {
+     manager.isSpeakerphoneOn = desiredSpeaker
+     requestedLegacySpeaker = desiredSpeaker
+    }
+   }
+  }
+ }
  private fun refreshRoute(){
   if(!held||!activated)return
   if(Build.VERSION.SDK_INT>=31){

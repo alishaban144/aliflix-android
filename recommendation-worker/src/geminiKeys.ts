@@ -7,7 +7,50 @@ type GeminiCredentials = Pick<SecretBindings, 'GEMINI_API_KEY' | 'GEMINI_API_KEY
  'GEMINI_API_KEY_HYDROGEN_A' | 'GEMINI_API_KEY_HYDROGEN_B' | `GEMINI_API_KEY_${number}`> & Partial<Pick<RecommendationEnv,'TALK_SESSIONS'|'GEMINI_FREE_TIER_MODE'|'GEMINI_FREE_TIER_RPM'|'GEMINI_FREE_TIER_TPM'>>;
 type Key = { slot: GeminiKeySlot; value: string };
 type Cooling = { until: number; status: number };
+type LatencyStats = { ewmaMs: number; samples: number; updatedAt: number };
 type GeminiRequestInit=RequestInit & {geminiInputTokens?:number};
+
+const SLOW_SLOT_EWMA_MS = 2_500;
+const LATENCY_TTL_MS = 10 * 60_000;
+const slotLatency = new Map<GeminiKeySlot, LatencyStats>();
+
+/** Best-effort per-isolate EWMA latency tracker. Never stores credentials or
+ * mutates order for fresh/unscored keys. */
+export function recordGeminiLatency(slot: GeminiKeySlot | undefined, elapsedMs: number) {
+ if (!slot || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+ const now = Date.now();
+ const prev = slotLatency.get(slot);
+ if (!prev || now - prev.updatedAt > LATENCY_TTL_MS) {
+  slotLatency.set(slot, { ewmaMs: elapsedMs, samples: 1, updatedAt: now });
+  return;
+ }
+ const ewmaMs = prev.ewmaMs * 0.65 + elapsedMs * 0.35;
+ slotLatency.set(slot, { ewmaMs, samples: prev.samples + 1, updatedAt: now });
+}
+
+/** Keeps healthy and unscored slots in their original order and demotes only
+ * consistently slow slots (>= 2 samples with EWMA > 2,500ms) to the tail. */
+export function preferFastGeminiSlots<T extends GeminiKeySlot>(slots: T[]): T[] {
+ if (slots.length <= 1 || slotLatency.size === 0) return slots;
+ const now = Date.now();
+ const healthy: T[] = [];
+ const slow: Array<{ slot: T; ewmaMs: number }> = [];
+ for (const slot of slots) {
+  const stats = slotLatency.get(slot);
+  if (stats && now - stats.updatedAt <= LATENCY_TTL_MS && stats.samples >= 2 && stats.ewmaMs > SLOW_SLOT_EWMA_MS) {
+   slow.push({ slot, ewmaMs: stats.ewmaMs });
+  } else {
+   healthy.push(slot);
+  }
+ }
+ if (!slow.length || !healthy.length) return slots;
+ slow.sort((a, b) => a.ewmaMs - b.ewmaMs);
+ return [...healthy, ...slow.map(entry => entry.slot)];
+}
+
+export function resetGeminiLatencyForTest() {
+ slotLatency.clear();
+}
 
 function keys(env: GeminiCredentials): Key[] {
  const result: Key[] = [];
@@ -99,6 +142,7 @@ export async function geminiProjectRequest(env: GeminiCredentials, url: string, 
   }
   const headers = new Headers(init.headers); headers.set('x-goog-api-key', key.value);
   let response: Response;
+  const startedAt = Date.now();
   try {
    init.signal?.throwIfAborted();
    response = await fetch(url, { ...requestInit, headers });
@@ -109,7 +153,10 @@ export async function geminiProjectRequest(env: GeminiCredentials, url: string, 
   }finally{
    if(quota&&lease)await quota.releaseGeminiBudget(owner,scope,lease).catch(()=>undefined);
   }
-  if (!(await shouldRotateResponse(response))) return { response, keySlot: key.slot };
+  if (!(await shouldRotateResponse(response))) {
+   if (response.ok) recordGeminiLatency(key.slot, Date.now() - startedAt);
+   return { response, keySlot: key.slot };
+  }
   const blocked=health?await cool(health,response):undefined;
   if(quota&&blocked)await quota.blockGeminiBudget(owner,scope,blocked.until,blocked.status);
   if (index === candidates.length - 1) return { response, keySlot: key.slot };
@@ -151,7 +198,7 @@ export async function raceGeminiGeneration<T>(env: GeminiCredentials, url: strin
  hedgeDelayMs = 650,
 ): Promise<GeminiGenerationResult<T>> {
  const eligible = configuredGeminiSlots(env).filter(slot => !excluded.includes(slot));
- const slots = spreadGeminiCandidates(eligible);
+ const slots = preferFastGeminiSlots(spreadGeminiCandidates(eligible));
  const requestInit = {...init, geminiInputTokens: init.geminiInputTokens ?? estimateGeminiInput(init.body)};
  if (slots.length <= 1) {
   const {response, keySlot} = await geminiProjectRequest(env, url, requestInit, slots[0], excluded);

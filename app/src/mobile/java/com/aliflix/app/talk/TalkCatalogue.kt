@@ -18,7 +18,15 @@ internal fun talkCatalogueMatches(rows:List<V3CatalogMedia>,title:String,kind:St
     val exactFull=rows.any{listOfNotNull(it.title,it.originalTitle).any{v->key(v)==key(title)}}
     val name=if(exactFull)title else title.replace(Regex("\\s*\\(?(?:18|19|20)\\d{2}\\)?$"),"").trim()
     val exact=rows.filter{(kind==null||it.mediaType==kind)&&listOfNotNull(it.title,it.originalTitle).any{v->key(v)==key(name)}}
-    val matches=exact.ifEmpty{rows.filter{(kind==null||it.mediaType==kind)&&key(name).length>=3&&listOfNotNull(it.title,it.originalTitle).any{v->key(v).startsWith(key(name))}}}
+    val prefixed=exact.ifEmpty{rows.filter{(kind==null||it.mediaType==kind)&&key(name).length>=3&&listOfNotNull(it.title,it.originalTitle).any{v->key(v).startsWith(key(name))}}}
+    val matches=prefixed.ifEmpty {
+        val candidates=rows.filter{kind==null||it.mediaType==kind}
+        val best=candidates.mapNotNull{item->
+            val score=listOfNotNull(item.title,item.originalTitle).maxOfOrNull{TalkTitleMatcher.scoreTitleSimilarity(name,it)}?:0.0
+            if(score>=0.78) item to score else null
+        }.sortedByDescending{it.second}
+        if(best.isEmpty())emptyList()else best.filter{it.second>=best.first().second-0.06}.map{it.first}
+    }
     val selected=matches.filter{year>0&&it.releaseDate?.take(4)?.toIntOrNull()==year}.ifEmpty{matches}
     val ranked=selected.sortedByDescending{it.tmdbVoteCount?:0}
     val dominant=ranked.firstOrNull()?.takeIf{(it.tmdbVoteCount?:0)>=50&&(it.tmdbVoteCount?:0)>=10*(ranked.getOrNull(1)?.tmdbVoteCount?:0)}

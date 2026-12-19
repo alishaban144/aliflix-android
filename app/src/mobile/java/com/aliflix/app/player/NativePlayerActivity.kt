@@ -223,6 +223,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             JSONObject().put("title", title)
                 .put("position", snapshot.optDouble("positionSeconds", 0.0).toInt().coerceIn(0, 604800))
                 .apply {
+                    snapshot.optInt("id", 0).takeIf { it > 0 }?.let { put("id", it) }
+                    snapshot.optString("type").takeIf { it in setOf("movie", "tv") }?.let { put("type", it) }
                     snapshot.optInt("season", -1).takeIf { it in 0..1000 }?.let { put("season", it) }
                     snapshot.optInt("episode", 0).takeIf { it in 1..10000 }?.let { put("episode", it) }
                 }
@@ -236,6 +238,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (talkCreated) talkVoice.cancelPlayerPreparation()
         closeTalk(keepTransport = false)
         duplexTalk = true
+        talkSceneJob?.cancel()
+        talkSceneJob = lifecycleScope.launch {
+            sceneMemory.capture(includeAudio = true)
+            if (sceneMemory.attentionFrame() == null && controller?.playWhenReady == false) {
+                delay(32)
+                sceneMemory.capture(includeAudio = true)
+            }
+            prepareTalkRecall("What is happening in the current scene?")
+        }
     }
 
     internal fun closeDuplexTalk() {
@@ -938,9 +949,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 }
                 if (ui.ready || showOrb) {
                     val duplex = if (duplexTalk) {
-                        com.aliflix.app.talk.rememberDuplexAudio(answer = { sdp, previous, rotate ->
-                            talkVoice.duplexAnswer(sdp, currentDuplexViewing(), previous, rotate)
-                        }) {
+                        com.aliflix.app.talk.rememberDuplexAudio(
+                            answer = { sdp, previous, rotate ->
+                                talkVoice.duplexAnswer(sdp, currentDuplexViewing(), previous, rotate)
+                            },
+                            session = talkVoice,
+                        ) {
                             closeDuplexTalk()
                             openTalk()
                         }

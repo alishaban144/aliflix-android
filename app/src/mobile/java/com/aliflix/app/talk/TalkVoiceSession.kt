@@ -175,6 +175,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         premiseReplyComplete = false
         fastChatReplyTurn = -1L
         chatFallbackSettledTurn = -1L
+        phoneticHintTurn = -1L
         cardReconciliation?.cancel();cardReconciliation=null
         chatFallbackJob?.cancel();chatFallbackJob=null
         projectFailovers=0
@@ -204,6 +205,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private var debugBridgeStreamingAt=0L
     private var debugBridgeCompletedAt=0L
     private fun acceptLookupBridge(thought:String):Boolean {
+        if (conversationContext.optInt("companionVersion") >= 21) return false
         val accepted=talkResearchNoteEligible(state.value.textMode,tools.values.any{it.isActive},speaking,researchNoteUsedTurn,userTurn.get())&&talkResearchNoteAllowed(thought)
         if(!accepted)return false
         debugBridgeAcceptedAt=SystemClock.elapsedRealtime();debugBridgeStreamingAt=0;debugBridgeCompletedAt=0
@@ -1084,7 +1086,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         catch(cancelled:CancellationException){if(attempt==connectAttempt&&!permitted)update{it.copy(phase="Ready")};throw cancelled}
         if(closed||sessionOwner!=account||attempt!=connectAttempt)return
         reconnects = 0; projectFailovers=0; permitted = true; startedAt = SystemClock.elapsedRealtime()
-        conversationContext = buildConversationContext(22)
+        conversationContext = buildConversationContext(24)
         val ticket = ++epoch
         if(!state.value.textMode) {
             initialAudio = scope.launch(Dispatchers.Main, start=CoroutineStart.LAZY) {
@@ -1117,7 +1119,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val prewarmed = TalkVoicePrewarm.takePreparedDiscover(account, expectedScope, state.value.voice, responseLanguage ?: "en")
                 if (prewarmed != null) {
                     initialAudio?.start()
-                    val warm = withTimeoutOrNull(1_200) {
+                    val warmWaitMs = if (networkTier() == com.aliflix.app.player.NetworkTier.SLOW) 2_500L else 1_200L
+                    val warm = withTimeoutOrNull(warmWaitMs) {
                         prewarmed.takeIf { it.ready.await() }
                     }
                     if (ticket != epoch || !permitted) { prewarmed.close(); return }
@@ -1152,7 +1155,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
 
     private suspend fun resumeParkedPlayer(): Boolean {
-        val key = playerConnectionKey(buildConversationContext(22))
+        val key = playerConnectionKey(buildConversationContext(24))
         val owned = runCatching { accountTicket() }.isSuccess
         if(!owned || key!=parkedPlayerKey || state.value.textMode || !socketReady) {
             suspendSession()
@@ -1226,7 +1229,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }}
         TalkPlayerConnection.current()?.talkSnapshot()?.let { current ->
             val sanitized = sanitizeTalkPlayerSnapshot(current)
-            conversationContext.put("activePlayer",sanitized).put("companionVersion", 23)
+            conversationContext.put("activePlayer",sanitized).put("companionVersion", maxOf(version, 23))
             applyCurrentOverride(sanitized)
         }
         val library = (context.applicationContext as AliflixApplication).libraryStore
@@ -1257,6 +1260,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         } else emptyList()
         conversationContext.put("viewedRanges", JSONArray(compactTalkViewedRanges(completedEpisodes).map { (season, first, last) ->
             JSONObject().put("season",season).put("first",first).put("last",last) }))
+        if (conversationContext.optInt("companionVersion") >= 24 && !state.value.textMode) {
+            val vocab = (state.value.cards.visible.map { it.title } +
+                library.likes.value.take(12).map { it.title } +
+                library.recent.value.take(10).map { it.title } +
+                library.myList.value.take(6).map { it.title })
+                .map { it.trim().take(120) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(28)
+            if (vocab.isNotEmpty()) conversationContext.put("customVocabulary", JSONArray(vocab))
+        }
         responseLanguage?.let { conversationContext.put("responseLanguage",it) }
         return conversationContext
     }
@@ -1276,7 +1290,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         if(closed || permitted || playerPreparation?.isActive==true || state.value.textMode ||
             debugOfflineConnection || BuildConfig.DEBUG && debugSkipPlayerPreparation)return
         runCatching { accountTicket() }.getOrNull() ?: return
-        val current = buildConversationContext(22)
+        val current = buildConversationContext(24)
         val key = playerConnectionKey(current) ?: return
         if(playerPreparationKey==key)return
         val now = SystemClock.elapsedRealtime()
@@ -1360,29 +1374,800 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     }
     private val accountSnapshots by lazy{com.aliflix.app.account.AccountLocalSnapshotStore(context)}
 
+    private fun networkTier() = com.aliflix.app.player.NetworkPlaybackProfile.current(context).tier
+
+    private val duplexTranscripts = linkedMapOf<String, Pair<String, StringBuilder>>()
+    private val duplexTranscriptLineIds = linkedMapOf<String, Int>()
+    private val duplexNavGuard = DuplexNavigationGuard()
+    private val duplexTurnToolCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val duplexLastToolAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var duplexFallbackJob: Job? = null
+    private var duplexActiveTitles: List<TalkTitleCard> = emptyList()
+    private var phoneticHintTurn = -1L
+    internal val debugDuplexToolCalls = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    internal val debugDuplexEvents = java.util.concurrent.ConcurrentLinkedDeque<String>()
+
+    private val outgoingPcm = java.io.ByteArrayOutputStream()
+    private val outgoingPcmLock = Any()
+    @Volatile private var underrunBaseline = 0
+    @Volatile private var extraJitterSamples = 0
+
+    private fun pcmBatchBytes(): Int = when (networkTier()) {
+        com.aliflix.app.player.NetworkTier.FAST -> 2_048
+        com.aliflix.app.player.NetworkTier.MODERATE -> 3_072
+        com.aliflix.app.player.NetworkTier.SLOW -> 5_120
+    }
+
+    private fun outputPrimeSamples(): Int {
+        val base = when (networkTier()) {
+            com.aliflix.app.player.NetworkTier.FAST -> 960
+            com.aliflix.app.player.NetworkTier.MODERATE -> 2_400
+            com.aliflix.app.player.NetworkTier.SLOW -> 4_320
+        }
+        return (base + extraJitterSamples).coerceAtMost(7_200)
+    }
+
+    private fun outputPrimeDelayMs(): Long = (outputPrimeSamples() / 24L + 5L).coerceIn(45L, 305L)
+
+    private fun clearPcmBuffer() {
+        synchronized(outgoingPcmLock) { outgoingPcm.reset() }
+    }
+
+    private fun flushPcm() {
+        val batch = synchronized(outgoingPcmLock) {
+            if (outgoingPcm.size() == 0) return
+            val bytes = outgoingPcm.toByteArray()
+            outgoingPcm.reset()
+            bytes
+        }
+        val queued = ws?.queueSize() ?: 0L
+        if (queued > 393_216L) {
+            if (BuildConfig.DEBUG) debugToolCalls.merge("pcm_dropped_congestion", 1, Int::plus)
+            return
+        }
+        emitPcm(batch)
+    }
+
+    private fun queuePcm(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val queued = ws?.queueSize() ?: 0L
+        val dropThreshold = if (networkTier() == com.aliflix.app.player.NetworkTier.SLOW) 196_384L else 262_144L
+        if (queued > dropThreshold) {
+            var peak = 0
+            for (i in 0 until bytes.size - 1 step 2) {
+                val sample = kotlin.math.abs(((bytes[i].toInt() and 255) or (bytes[i + 1].toInt() shl 8)).toShort().toInt())
+                if (sample > peak) peak = sample
+            }
+            if (peak < 500) return
+        }
+        val toSend = synchronized(outgoingPcmLock) {
+            outgoingPcm.write(bytes)
+            if (outgoingPcm.size() >= pcmBatchBytes()) {
+                val out = outgoingPcm.toByteArray()
+                outgoingPcm.reset()
+                out
+            } else null
+        }
+        if (toSend != null) emitPcm(toSend)
+    }
+
+    internal fun buildDuplexUserSnapshot(): JSONObject {
+        val app = context.applicationContext as AliflixApplication
+        val library = app.libraryStore
+        val progressEntries = app.playbackProgressStore.entries.value.values.sortedByDescending { it.updatedAtMillis }
+        fun itemJson(item: com.aliflix.app.model.Media) = JSONObject().apply {
+            if (item.id > 0) put("id", item.id)
+            put("type", item.type.routeName)
+            put("title", item.title.take(180))
+            item.year.takeIf { it.isNotBlank() }?.let { put("year", it.take(16)) }
+        }
+        val favorites = JSONArray(library.likes.value.take(24).map(::itemJson))
+        val myList = JSONArray(library.myList.value.take(24).map(::itemJson))
+        val seenWatched = linkedSetOf<String>()
+        val watchedRows = JSONArray()
+        for (p in progressEntries) {
+            if (watchedRows.length() >= 16) break
+            if (!seenWatched.add(p.media.key)) continue
+            watchedRows.put(JSONObject().apply {
+                if (p.media.id > 0) put("id", p.media.id)
+                put("type", p.media.type.routeName)
+                put("title", p.media.title.take(180))
+                p.media.year.takeIf { it.isNotBlank() }?.let { put("year", it.take(16)) }
+                p.seasonNumber?.takeIf { it in 0..1000 }?.let { put("season", it) }
+                p.episodeNumber?.takeIf { it in 1..10000 }?.let { put("episode", it) }
+                put("position", p.positionSeconds.coerceIn(0.0, 604800.0))
+                put("duration", p.durationSeconds.coerceIn(0.0, 604800.0))
+                put("completed", talkPlaybackCompleted(p.positionSeconds, p.durationSeconds, p.completed))
+            })
+        }
+        for (m in library.recent.value) {
+            if (watchedRows.length() >= 16) break
+            if (!seenWatched.add(m.key)) continue
+            watchedRows.put(itemJson(m))
+        }
+        val titleByKey = (library.likes.value + library.myList.value + library.recent.value +
+            state.value.cards.known.map { it.media() }).associateBy({ it.key }, { it.title })
+        val disliked = JSONArray(
+            com.aliflix.app.recommendation.AskTaste(context).rejected().take(16).mapNotNull { key ->
+                val parts = key.split(':')
+                val type = parts.getOrNull(0)?.takeIf { it in setOf("movie", "tv") } ?: return@mapNotNull null
+                val id = parts.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+                JSONObject().put("type", type).apply {
+                    id?.let { put("id", it) }
+                    titleByKey[key]?.takeIf { it.isNotBlank() }?.let { put("title", it.take(180)) }
+                }
+            },
+        )
+        val visibleCards = JSONArray(
+            state.value.cards.visible.take(16).mapIndexed { index, card ->
+                JSONObject()
+                    .put("position", index + 1)
+                    .put("key", card.key)
+                    .put("tmdbId", card.id)
+                    .put("type", card.type.routeName)
+                    .put("title", card.title.take(180))
+                    .apply {
+                        card.year.takeIf { it.isNotBlank() }?.let { put("year", it.take(16)) }
+                        card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(240)) }
+                    }
+            },
+        )
+        val recentChats = JSONArray(
+            history.chats.value
+                .filter { it.id != chatId && it.lines.any { line -> line.text.isNotBlank() } }
+                .take(6)
+                .map { chat ->
+                    JSONObject()
+                        .put("title", chat.title.take(120))
+                        .put("updatedAt", chat.updatedAt)
+                        .put(
+                            "exchanges",
+                            JSONArray(
+                                chat.lines.filter { it.text.isNotBlank() }.takeLast(4).map { line ->
+                                    JSONObject()
+                                        .put("role", if (line.role == "user") "user" else "assistant")
+                                        .put("text", line.text.take(400))
+                                },
+                            ),
+                        )
+                },
+        )
+        val currentChat = JSONArray(
+            state.value.lines.filter { it.text.isNotBlank() }.takeLast(12).map { line ->
+                JSONObject()
+                    .put("role", if (line.role == "user") "user" else "assistant")
+                    .put("text", line.text.take(500))
+            },
+        )
+        val appSettings = JSONObject().apply {
+            val raw = runCatching { talkAppContext(context).optJSONObject("settings") }.getOrNull()
+            if (raw != null) {
+                for (key in raw.keys()) {
+                    val v = raw.opt(key)
+                    if (v is String || v is Number || v is Boolean || v == null || v === JSONObject.NULL) {
+                        put(key, if (v is String) v.take(120) else v)
+                    }
+                }
+            }
+        }
+        val activeScene = TalkPlayerConnection.current()?.talkScene()?.metadata?.let { meta ->
+            val heard = meta.optString("heardDialogue").trim().take(400)
+            val rawDialogue = meta.optJSONArray("dialogue")
+            val dialogueRows = JSONArray()
+            if (rawDialogue != null) {
+                val start = (rawDialogue.length() - 16).coerceAtLeast(0)
+                for (index in start until rawDialogue.length()) {
+                    val row = rawDialogue.optJSONObject(index) ?: continue
+                    val lineText = row.optString("text").trim().take(260)
+                    if (lineText.isEmpty()) continue
+                    dialogueRows.put(JSONObject().apply {
+                        val sec = row.optDouble("seconds", Double.NaN)
+                        if (sec.isFinite() && sec in 0.0..604800.0) put("seconds", sec)
+                        row.optString("speaker").trim().takeIf { it.isNotEmpty() }?.let { put("speaker", it.take(80)) }
+                        put("text", lineText)
+                    })
+                }
+            }
+            if (dialogueRows.length() > 0 || heard.isNotEmpty()) {
+                JSONObject().apply {
+                    if (heard.isNotEmpty()) put("heardDialogue", heard)
+                    if (dialogueRows.length() > 0) put("dialogue", dialogueRows)
+                }
+            } else {
+                null
+            }
+        }
+        return JSONObject()
+            .put("favorites", favorites)
+            .put("myList", myList)
+            .put("recentlyWatched", watchedRows)
+            .put("disliked", disliked)
+            .put("visibleCards", visibleCards)
+            .put("recentChats", recentChats)
+            .put("currentChat", currentChat)
+            .put("agentPreferences", agent.preferences())
+            .put("appSettings", appSettings)
+            .put("clientDate", java.time.LocalDate.now().toString())
+            .apply {
+                activeScene?.let { put("activeScene", it) }
+                if (state.value.keepHistory) put("recentSuggestions", JSONArray(readSuggestions()))
+            }
+    }
+
     internal suspend fun duplexAnswer(
         offer: String,
         viewing: JSONObject?,
         session: String? = null,
         rotateProject: Boolean = false,
     ): DuplexAnswerResult {
+        val convContext = buildConversationContext(24)
+        conversationContext = convContext
+        val userSnapshot = buildDuplexUserSnapshot()
         val body = JSONObject()
             .put("offer", offer)
             .put("voice", state.value.voice)
+            .put("context", convContext)
+            .put("userSnapshot", userSnapshot)
             .apply {
+                responseLanguage?.let { put("responseLanguage", it) }
                 viewing?.let { put("viewing", it) }
                 if (rotateProject && !session.isNullOrBlank()) {
                     put("session", session)
                     put("rotateProject", true)
                 }
             }
-        val answer = post("duplex", body, timeout = 20_000)
+        val timeoutMs = if (networkTier() == com.aliflix.app.player.NetworkTier.SLOW) 28_000L else 20_000L
+        val answer = post("duplex", body, timeout = timeoutMs)
         val model = answer.optString("model")
         check(model == "gemini-live-duplex-1") { "Unexpected Duplex model" }
+        val resolvedSession = answer.optString("session").takeIf { it.isNotBlank() }
+        if (resolvedSession != null) backendSession = resolvedSession
         return DuplexAnswerResult(
             answer = answer.getString("answer"),
-            session = answer.optString("session").takeIf { it.isNotBlank() },
+            session = resolvedSession,
         )
+    }
+
+    private fun compactDuplexResult(payload: JSONObject): JSONObject {
+        val text = payload.toString()
+        if (text.toByteArray(Charsets.UTF_8).size <= 24_000) return payload
+        val slim = JSONObject(text)
+        slim.remove("evidence")
+        slim.remove("researchBrief")
+        slim.remove("results")
+        if (slim.toString().toByteArray(Charsets.UTF_8).size <= 24_000) return slim
+        return JSONObject()
+            .put("status", payload.optString("status", "ok"))
+            .put("summary", payload.optString("summary").take(4_000))
+            .put("instruction", payload.optString("instruction").take(1_000))
+    }
+
+    internal suspend fun executeDuplexTool(
+        callId: String,
+        name: String,
+        args: JSONObject,
+        isStale: () -> Boolean = { false },
+    ): Pair<JSONObject, Boolean> {
+        duplexTurnToolCount.incrementAndGet()
+        duplexLastToolAtMs.set(SystemClock.elapsedRealtime())
+        duplexFallbackJob?.cancel()
+        duplexFallbackJob = null
+        if (BuildConfig.DEBUG) {
+            debugDuplexToolCalls.merge(name, 1, Int::plus)
+            debugDuplexEvents.add("tool:$name:$callId")
+            while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+        }
+        val freshUserText = duplexNavGuard.freshUserText(SystemClock.elapsedRealtime())
+        val question = if (name in setOf("recommendations", "web_research", "film_knowledge")) {
+            args.optString("query").ifBlank { freshUserText }.take(1600)
+        } else {
+            freshUserText.ifBlank { args.optString("query") }.take(1600)
+        }
+        val slow = networkTier() == com.aliflix.app.player.NetworkTier.SLOW
+        return try {
+            val result = when (name) {
+                "recommendations" -> {
+                    val session = backendSession ?: error("NO_DUPLEX_SESSION")
+                    val requestId = java.util.UUID.randomUUID().toString()
+                    val reqArgs = talkCanonicalRecommendationArgs(args, question, state.value.cards).apply {
+                        remove("bridge")
+                        put("excludeTitles", JSONArray(talkDiscoveryExclusions(question, state.value.cards)))
+                    }
+                    val deadlineMs = if (slow) 12_500L else 9_500L
+                    val latestPartialRef = java.util.concurrent.atomic.AtomicReference<List<TalkTitleCard>>(emptyList())
+                    val partialCountRef = java.util.concurrent.atomic.AtomicInteger(8)
+                    val response: JSONObject? = try {
+                        withTimeoutOrNull(deadlineMs) {
+                            postRecommendationsStream(
+                                JSONObject()
+                                    .put("session", session)
+                                    .put("requestId", requestId)
+                                    .put("question", question.ifBlank { reqArgs.optString("query") })
+                                    .put("request", reqArgs),
+                                timeout = deadlineMs,
+                                onPartial = { partial, reqCount ->
+                                    val prev = latestPartialRef.get()
+                                    if (!isStale() && partial.size >= 2 && partial.size > prev.size) {
+                                        latestPartialRef.set(partial)
+                                        val cappedCount = reqCount.coerceIn(1, 16)
+                                        partialCountRef.set(cappedCount)
+                                        val shownPartial = partial.take(cappedCount)
+                                        scope.launch(Dispatchers.Main) {
+                                            if (!closed && !isStale()) {
+                                                duplexActiveTitles = shownPartial
+                                                recommendationResultTurn = userTurn.get()
+                                                cardsCommittedTurn = userTurn.get()
+                                                update {
+                                                    it.copy(
+                                                        cards = it.cards.show(shownPartial, replaceGroup = true, limit = 16),
+                                                        words = topicWords(question, "", it.words),
+                                                    )
+                                                }
+                                                hydrateCards(shownPartial.filter { it.posterPath == null }, userTurn.get(), epoch)
+                                            }
+                                        }
+                                        if (BuildConfig.DEBUG) {
+                                            debugDuplexEvents.add("partial_cards:${shownPartial.size}")
+                                            while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        scope.launch(NonCancellable) {
+                            runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                        }
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (latestPartialRef.get().size >= 2 && !isStale()) {
+                            null
+                        } else {
+                            throw error
+                        }
+                    }
+                    if (isStale()) throw CancellationException("Stale duplex tool")
+                    val latestPartial = latestPartialRef.get()
+                    val partialRequestedCount = partialCountRef.get()
+                    if (response == null) {
+                        scope.launch(NonCancellable) {
+                            runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                        }
+                        if (latestPartial.size >= 2) {
+                            val shown = latestPartial.take(partialRequestedCount)
+                            duplexActiveTitles = shown
+                            shown.forEach { rememberFilmTopic(it.title) }
+                            val visibleJson = JSONArray(
+                                shown.mapIndexed { idx, card ->
+                                    card.compactJson().put("position", idx + 1)
+                                        .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
+                                },
+                            )
+                            JSONObject()
+                                .put("status", "displayed_on_screen")
+                                .put("partial", true)
+                                .put("displayedCount", shown.size)
+                                .put("visibleOnScreen", visibleJson)
+                                .put("instruction", "These ${shown.size} verified posters are ALREADY displayed on screen (1..${shown.size}). Highlight 2-3 standouts crisply with zero filler or UI narration.")
+                        } else {
+                            JSONObject()
+                                .put("status", "timeout")
+                                .put("displayedCount", 0)
+                                .put("visibleOnScreen", JSONArray())
+                                .put("instruction", "The catalogue search timed out on this connection. Apologize briefly in one sentence without inventing titles and offer to try again.")
+                        }
+                    } else {
+                        val discovered = parseTalkTitles(response.optJSONArray("results"), 16)
+                        val requestedCount = response.optInt("requestedCount", 8).coerceIn(1, 16)
+                        val shown = discovered.take(requestedCount)
+                        if (shown.isNotEmpty()) {
+                            duplexActiveTitles = shown
+                            recommendationResultTurn = userTurn.get()
+                            cardsCommittedTurn = userTurn.get()
+                            withContext(Dispatchers.Main) {
+                                if (!isStale()) {
+                                    update {
+                                        it.copy(
+                                            cards = it.cards.show(shown, replaceGroup = true, limit = 16),
+                                            words = topicWords(question, "", it.words),
+                                        )
+                                    }
+                                }
+                            }
+                            hydrateCards(shown.filter { it.posterPath == null }, userTurn.get(), epoch)
+                            shown.forEach { rememberFilmTopic(it.title) }
+                            if (state.value.keepHistory) {
+                                prefs.edit()
+                                    .putString("suggestions", JSONArray((shown.map { it.title } + readSuggestions()).distinct().take(24)).toString())
+                                    .putLong("suggestions-at", System.currentTimeMillis())
+                                    .apply()
+                            }
+                            val visibleJson = JSONArray(
+                                shown.mapIndexed { idx, card ->
+                                    card.compactJson().put("position", idx + 1)
+                                        .apply { card.why.takeIf { it.isNotBlank() }?.let { put("why", it.take(140)) } }
+                                },
+                            )
+                            JSONObject()
+                                .put("status", "displayed_on_screen")
+                                .put("displayedCount", shown.size)
+                                .put("visibleOnScreen", visibleJson)
+                                .put("summary", response.optString("summary").take(1_200))
+                                .put("instruction", "DONE. All ${shown.size} verified posters are ALREADY on screen right now (1..${shown.size}). Stop any waiting phrases and immediately name 3-4 of these exact titles with one crisp observation each.")
+                        } else {
+                            JSONObject()
+                                .put("status", "unavailable")
+                                .put("displayedCount", 0)
+                                .put("visibleOnScreen", JSONArray())
+                                .put("instruction", "No matching titles were returned right now. Say so briefly without inventing picks.")
+                        }
+                    }
+                }
+                "show_title_cards" -> {
+                    val cards = when {
+                        args.optBoolean("dismiss") -> {
+                            withContext(Dispatchers.Main) {
+                                update { it.copy(cards = it.cards.copy(visible = emptyList())) }
+                            }
+                            return JSONObject().put("status", "dismissed").put("visibleOnScreen", JSONArray()) to false
+                        }
+                        args.optBoolean("restore") -> state.value.cards.group
+                        else -> {
+                            val names = args.optJSONArray("titles") ?: JSONArray()
+                            val requested = (0 until minOf(names.length(), 16)).map { names.optString(it) }
+                            val local = if (requested.isEmpty()) state.value.cards.visible.ifEmpty { state.value.cards.group }
+                            else requested.flatMap {
+                                state.value.cards.resolve(it, args.optString("kind").takeIf { k -> k in setOf("movie", "tv") }, args.optInt("year"))
+                            }
+                            if (local.size == requested.size && local.isNotEmpty()) local
+                            else catalogue.cards(args)
+                        }
+                    }
+                    if (cards.isNotEmpty()) {
+                        duplexActiveTitles = cards
+                        withContext(Dispatchers.Main) {
+                            update { it.copy(cards = it.cards.show(cards, limit = 16)) }
+                        }
+                        hydrateCards(cards.filter { it.posterPath == null }, userTurn.get(), epoch)
+                    }
+                    JSONObject()
+                        .put("status", if (cards.isNotEmpty()) "displayed" else "not_found")
+                        .put("displayedCount", cards.size)
+                        .put("visibleOnScreen", JSONArray(cards.mapIndexed { idx, c -> c.compactJson().put("position", idx + 1) }))
+                }
+                "scene_recall" -> return executeDuplexTool(
+                    callId = callId,
+                    name = "app_control",
+                    args = JSONObject(args.toString()).put("action", "scene_recall"),
+                    isStale = isStale,
+                )
+                "player_control" -> return executeDuplexTool(
+                    callId = callId,
+                    name = "app_control",
+                    args = args,
+                    isStale = isStale,
+                )
+                "app_control" -> {
+                    val grounded = state.value.cards.ground(args, question).put("_talkCallId", "${backendSession.orEmpty()}:$callId")
+                    val action = grounded.optString("action")
+                    if (action in setOf("scene_recall", "scene_story") && grounded.optString("query").isBlank() && question.isNotBlank()) {
+                        grounded.put("query", question)
+                    }
+                    if (action == "set_voice") {
+                        val voice = VOICES.firstOrNull { it.equals(grounded.optString("stringValue"), true) }
+                        if (voice != null) {
+                            prefs.edit().putString("voice", voice).apply()
+                            withContext(Dispatchers.Main) { update { it.copy(voice = voice) } }
+                            return JSONObject().put("status", "switching").put("voice", voice) to false
+                        }
+                    }
+                    if (action == "new_chat") {
+                        withContext(Dispatchers.Main) {
+                            duplexTranscripts.clear()
+                            duplexTranscriptLineIds.clear()
+                            duplexActiveTitles = emptyList()
+                            chatId = java.util.UUID.randomUUID().toString()
+                            persistedLines = emptyList()
+                            duplexNavGuard.clear()
+                            update { it.copy(lines = emptyList(), words = "ALIFLIX", conversationId = chatId, cards = TalkCardContext()) }
+                        }
+                        return JSONObject().put("status", "completed") to false
+                    }
+                    val nativeResult = if (action in setOf("scene_recall", "scene_story")) {
+                        val sceneTimeoutMs = if (slow) 12_500L else 10_000L
+                        withTimeoutOrNull(sceneTimeoutMs) { executeAuthorizedNativeCommand(grounded) }
+                            ?: TalkNativeResult(
+                                JSONObject()
+                                    .put("status", "timeout")
+                                    .put("instruction", "Scene lookup timed out on this connection. Answer briefly from established viewing context or say you couldn't check right now without inventing details."),
+                            )
+                    } else {
+                        executeAuthorizedNativeCommand(grounded)
+                    }
+                    nativeResult.afterReply?.let { navigate ->
+                        duplexNavGuard.navJob?.cancel()
+                        duplexNavGuard.spokeAfterQueued = false
+                        val queuedAt = SystemClock.elapsedRealtime()
+                        duplexNavGuard.pending = queuedAt to navigate
+                        duplexNavGuard.navJob = scope.launch(Dispatchers.Main) {
+                            delay(4_200L)
+                            val pending = duplexNavGuard.pending ?: return@launch
+                            if (pending.first == queuedAt && !closed) {
+                                duplexNavGuard.pending = null
+                                runCatching { pending.second() }
+                            }
+                        }
+                    }
+                    nativeResult.value
+                }
+                "viewing_context" -> {
+                    val app = context.applicationContext as AliflixApplication
+                    val library = app.libraryStore
+                    val progress = app.playbackProgressStore.entries.value.values.associateBy { it.media.key }
+                    val collection = args.optString("collection", "taste")
+                    val items = when (collection) {
+                        "saved" -> library.myList.value.map { it to "saved" }
+                        "watched" -> library.recent.value.map { it to "watched" }
+                        "favorite" -> library.likes.value.map { it to "favorite" }
+                        else -> (library.likes.value.map { it to "favorite" } + library.myList.value.map { it to "saved" } +
+                            library.recent.value.map { it to "watched" }).distinctBy { it.first.key }
+                    }
+                    val offset = args.optInt("offset", 0).coerceIn(0, 100000)
+                    val pageItems = items.drop(offset).take(12)
+                    val rows = JSONArray(
+                        pageItems.map { (m, kind) ->
+                            val p = progress[m.key]
+                            JSONObject().apply {
+                                if (m.id > 0) put("id", m.id)
+                                put("type", m.type.routeName)
+                                put("kind", kind)
+                                put("title", m.title)
+                                if (m.year.isNotBlank()) put("year", m.year)
+                                if (p != null) {
+                                    put("season", p.seasonNumber ?: 1)
+                                    put("episode", p.episodeNumber ?: 1)
+                                    put("position", p.positionSeconds)
+                                    put("completed", talkPlaybackCompleted(p.positionSeconds, p.durationSeconds, p.completed))
+                                }
+                            }
+                        },
+                    )
+                    val snapshot = buildDuplexUserSnapshot()
+                    JSONObject()
+                        .put("collection", collection)
+                        .put("total", items.size)
+                        .put("offset", offset)
+                        .put("hasMore", offset + pageItems.size < items.size)
+                        .put("items", rows)
+                        .put("favorites", snapshot.optJSONArray("favorites") ?: JSONArray())
+                        .put("myList", snapshot.optJSONArray("myList") ?: JSONArray())
+                        .put("recentlyWatched", snapshot.optJSONArray("recentlyWatched") ?: JSONArray())
+                        .put("recentChats", snapshot.optJSONArray("recentChats") ?: JSONArray())
+                        .apply {
+                            TalkPlayerConnection.current()?.talkSnapshot()?.let { put("current", sanitizeTalkPlayerSnapshot(it)) }
+                        }
+                }
+                "title_facts" -> catalogue.facts(args)
+                "film_knowledge" -> {
+                    val session = backendSession ?: error("NO_DUPLEX_SESSION")
+                    val grounded = state.value.cards.ground(args, question)
+                    val fkTimeout = if (slow) 12_000L else 9_500L
+                    withTimeoutOrNull(fkTimeout) {
+                        post(
+                            "knowledge",
+                            JSONObject().put("session", session).put("question", question.ifBlank { grounded.optString("query") }).put("request", grounded),
+                            timeout = fkTimeout,
+                        )
+                    } ?: JSONObject()
+                        .put("status", "timeout")
+                        .put("unavailable", true)
+                        .put("evidence", JSONArray())
+                        .put("instruction", "Knowledge lookup timed out on this connection. Give a brief honest reply without inventing plot specifics.")
+                }
+                "web_research" -> {
+                    val session = backendSession ?: error("NO_DUPLEX_SESSION")
+                    val requestId = java.util.UUID.randomUUID().toString()
+                    val wrTimeout = if (slow) 12_000L else 9_500L
+                    try {
+                        withTimeoutOrNull(wrTimeout) {
+                            post(
+                                "research",
+                                JSONObject()
+                                    .put("session", session)
+                                    .put("requestId", requestId)
+                                    .put("question", question.ifBlank { args.optString("query") })
+                                    .put("request", args),
+                                timeout = wrTimeout,
+                            )
+                        } ?: run {
+                            scope.launch(NonCancellable) {
+                                runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                            }
+                            JSONObject()
+                                .put("status", "timeout")
+                                .put("available", false)
+                                .put("instruction", "Web lookup timed out on this connection. Say so briefly without inventing current facts.")
+                        }
+                    } catch (cancelled: CancellationException) {
+                        scope.launch(NonCancellable) {
+                            runCatching { post("cancel", JSONObject().put("session", session).put("requestId", requestId), timeout = 4_000L) }
+                        }
+                        throw cancelled
+                    }
+                }
+                "aliflix_app" -> talkAppContext(context)
+                    .put("runtime", JSONObject().put("voiceSelected", state.value.voice).put("engine", "gemini-live-duplex-1").put("textMode", false))
+                    .put("conversation", state.value.cards.snapshot())
+                    .put("downloadWork", JSONArray(downloadWork.jobs.value.map { it.json() }))
+                    .put("agentTasks", JSONArray(agent.missions.value.map {
+                        JSONObject().put("id", it.optString("id")).put("name", it.optJSONObject("plan")?.optString("name")).put("status", it.optString("status"))
+                    }))
+                "remember_recommendations" -> {
+                    val arr = args.optJSONArray("titles") ?: JSONArray()
+                    val titles = (0 until minOf(arr.length(), 16)).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                    if (state.value.keepHistory && titles.isNotEmpty()) {
+                        prefs.edit()
+                            .putString("suggestions", JSONArray((titles + readSuggestions()).distinct().take(24)).toString())
+                            .putLong("suggestions-at", System.currentTimeMillis())
+                            .apply()
+                    }
+                    JSONObject().put("accepted", true)
+                }
+                else -> JSONObject().put("status", "unsupported_tool").put("name", name)
+            }
+            compactDuplexResult(result) to false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val safe = error.message.orEmpty().replace(Regex("(?:AIza|auth_tokens/)[A-Za-z0-9_./-]+"), "[redacted]").take(180)
+            JSONObject().put("status", "failed").put("error", safe.ifBlank { error.javaClass.simpleName }) to true
+        }
+    }
+
+    internal fun recordDuplexTranscript(transcriptId: String, source: String, delta: String, stopped: Boolean) {
+        if (transcriptId.isBlank()) return
+        val role = if (source == "user") "user" else "assistant"
+        val isNewUserTranscript = role == "user" && !duplexTranscripts.containsKey(transcriptId)
+        val entry = duplexTranscripts.getOrPut(transcriptId) { role to StringBuilder() }
+        if (isNewUserTranscript && SystemClock.elapsedRealtime() - duplexLastToolAtMs.get() > 1_500L) {
+            duplexTurnToolCount.set(0)
+            duplexFallbackJob?.cancel()
+            duplexFallbackJob = null
+        }
+        if (delta.isNotEmpty() && entry.second.length < 6000) {
+            entry.second.append(delta.take(6000 - entry.second.length))
+        }
+        val text = entry.second.toString().trim()
+        if (role == "user" && text.isNotBlank()) {
+            duplexNavGuard.recordUserText(text, SystemClock.elapsedRealtime())
+        }
+        if (text.isNotBlank()) {
+            val existingIndex = duplexTranscriptLineIds[transcriptId]
+            val lineTitles = if (role == "assistant") duplexActiveTitles else emptyList()
+            update { current ->
+                val list = current.lines.toMutableList()
+                val newLine = TalkLine(role, if (role == "assistant") talkVisibleAnswer(text) else text, titles = lineTitles)
+                val targetIndex = if (existingIndex != null && existingIndex in list.indices && list[existingIndex].role == role) {
+                    list[existingIndex] = newLine
+                    existingIndex
+                } else {
+                    list.add(newLine)
+                    val drop = (list.size - 64).coerceAtLeast(0)
+                    if (drop > 0) {
+                        val trimmed = list.drop(drop)
+                        val shifted = duplexTranscriptLineIds.mapValues { (_, idx) -> idx - drop }.filterValues { it >= 0 }
+                        duplexTranscriptLineIds.clear()
+                        duplexTranscriptLineIds.putAll(shifted)
+                        duplexTranscriptLineIds[transcriptId] = trimmed.lastIndex
+                        return@update current.copy(lines = trimmed)
+                    }
+                    list.lastIndex
+                }
+                duplexTranscriptLineIds[transcriptId] = targetIndex
+                current.copy(lines = list)
+            }
+            if (role == "assistant" && !stopped) {
+                val visible = state.value.cards.visible
+                val mention = talkOrbMention(text, visible.map { listOfNotNull(it.title, it.originalTitle) })
+                val key = visible.getOrNull(mention)?.key
+                if (key != state.value.spokenCardKey) update { it.copy(spokenCardKey = key) }
+            }
+        }
+        if (stopped) {
+            duplexTranscripts.remove(transcriptId)
+            duplexTranscriptLineIds.remove(transcriptId)
+            if (role == "user" && text.isNotBlank()) {
+                val nextCards = state.value.cards.question(text)
+                val nextWords = topicWords(text, "", state.value.words)
+                update { it.copy(cards = nextCards, words = nextWords) }
+                if (BuildConfig.DEBUG) {
+                    debugDuplexEvents.add("user_tx:$text")
+                    while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+                }
+                val startEpoch = duplexNavGuard.epoch
+                duplexFallbackJob?.cancel()
+                duplexFallbackJob = scope.launch(Dispatchers.Default) {
+                    delay(2_200L)
+                    if (closed || duplexNavGuard.epoch != startEpoch) return@launch
+                    if (duplexTurnToolCount.get() > 0) return@launch
+                    if (SystemClock.elapsedRealtime() - duplexLastToolAtMs.get() <= 4_000L) return@launch
+                    val app = context.applicationContext as AliflixApplication
+                    val candidates = (
+                        state.value.cards.visible +
+                            state.value.cards.group +
+                            app.libraryStore.likes.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) } +
+                            app.libraryStore.myList.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) }
+                        ).distinctBy { it.key }
+                    val command = duplexFallbackIntent(text, TalkPlayerConnection.current() != null, candidates)
+                        ?: return@launch
+                    if (BuildConfig.DEBUG) {
+                        debugDuplexEvents.add("fallback:${command.toolName}:${command.args.optString("action")}")
+                        while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+                    }
+                    executeDuplexTool(
+                        callId = "fallback-${SystemClock.elapsedRealtime()}",
+                        name = command.toolName,
+                        args = command.args,
+                        isStale = { closed || duplexNavGuard.epoch != startEpoch },
+                    )
+                }
+            } else if (role == "assistant" && text.isNotBlank()) {
+                duplexActiveTitles = emptyList()
+                update { it.copy(words = completedTalkTopic(text, it.words, synchronized(knownFilmTopics) { knownFilmTopics.toList() }), spokenCardKey = null) }
+                reconcileAnswerCards(text)
+                persistHistory()
+                if (BuildConfig.DEBUG) {
+                    debugDuplexEvents.add("model_tx:${text.take(120)}")
+                    while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+                }
+            }
+        }
+    }
+
+    internal fun onDuplexSpeakingChanged(speaking: Boolean) {
+        if (speaking && duplexNavGuard.pending != null) {
+            duplexNavGuard.spokeAfterQueued = true
+        }
+    }
+
+    internal fun onDuplexTurnIdle() {
+        val pending = duplexNavGuard.pending ?: return
+        val elapsed = SystemClock.elapsedRealtime() - pending.first
+        if (!duplexNavGuard.spokeAfterQueued && elapsed < 450L) return
+        duplexNavGuard.pending = null
+        duplexNavGuard.navJob?.cancel()
+        duplexNavGuard.navJob = null
+        duplexNavGuard.spokeAfterQueued = false
+        scope.launch(Dispatchers.Main) {
+            if (!closed) runCatching { pending.second() }
+        }
+    }
+
+    internal fun clearDuplexChat() {
+        persistHistory()
+        duplexFallbackJob?.cancel()
+        duplexFallbackJob = null
+        duplexTurnToolCount.set(0)
+        duplexNavGuard.clear()
+        duplexTranscripts.clear()
+        duplexTranscriptLineIds.clear()
+        duplexActiveTitles = emptyList()
+        chatId = java.util.UUID.randomUUID().toString()
+        persistedLines = emptyList()
+        synchronized(knownFilmTopics) { knownFilmTopics.clear() }
+        update { it.copy(lines = emptyList(), words = "ALIFLIX", conversationId = chatId, cards = TalkCardContext()) }
+    }
+
+    internal fun onDuplexInterrupted() {
+        duplexFallbackJob?.cancel()
+        duplexFallbackJob = null
+        duplexTurnToolCount.set(0)
+        duplexNavGuard.onInterrupted()
+        update { it.copy(bargeCount = it.bargeCount + 1, spokenCardKey = null) }
+        if (BuildConfig.DEBUG) {
+            debugDuplexEvents.add("interrupted")
+            while (debugDuplexEvents.size > 80) debugDuplexEvents.pollFirst()
+        }
     }
     private fun accountTicket()=com.aliflix.app.recommendation.AskAccountTicket(FirebaseAuth.getInstance().currentUser?.uid?:"guest",accountSnapshots.activeScope,accountSnapshots.scopeRevision).also{
         it.requireCurrent(it);if(it.owner!=sessionOwner)throw CancellationException("Account changed")
@@ -1437,9 +2222,13 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         for(attempt in 0 until maxAttempts) {
             try {
                 return@withContext kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
-                    val remaining = if (path == "recommendations")
+                    val baseRemaining = if (path == "recommendations")
                         (recommendationDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(1)
+                    else if (timeout == 20_000L && path in setOf("session", "renew", "duplex") && networkTier() == com.aliflix.app.player.NetworkTier.SLOW)
+                        28_000L
                     else timeout
+                    val remaining = baseRemaining
+                    val reqStarted = SystemClock.elapsedRealtime()
                     val toolCall=http.newBuilder().callTimeout(remaining,TimeUnit.MILLISECONDS).build().newCall(request)
                     continuation.invokeOnCancellation{toolCall.cancel()}
                     toolCall.enqueue(object:Callback {
@@ -1451,6 +2240,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                 val source=requireNotNull(it.body).source();source.request(512001);require(source.buffer.size<=512000)
                                 val payload=runCatching { JSONObject(source.buffer.readUtf8()) }.getOrNull()
                                 if(!it.isSuccessful)throw TalkHttpException(it.code,payload?.optString("error")?.takeIf { value -> value.matches(Regex("[A-Z0-9_]{3,80}")) } ?: "SERVICE_UNAVAILABLE")
+                                com.aliflix.app.player.NetworkPlaybackProfile.recordRtt(SystemClock.elapsedRealtime() - reqStarted)
                                 account.requireCurrent(accountTicket())
                                 if(continuation.isActive)continuation.resumeWith(Result.success(requireNotNull(payload)))
                             }catch(e:Throwable){if(continuation.isActive)continuation.resumeWith(Result.failure(e))}
@@ -1465,6 +2255,92 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             }
         }
         throw (lastError?:java.io.IOException("Talk request failed"))
+    }
+    private suspend fun postRecommendationsStream(
+        value: JSONObject,
+        timeout: Long,
+        onPartial: (List<TalkTitleCard>, Int) -> Unit,
+        account: com.aliflix.app.recommendation.AskAccountTicket = accountTicket(),
+    ): JSONObject = withContext(Dispatchers.IO) {
+        account.requireCurrent(accountTicket())
+        val token = identity(account)
+        account.requireCurrent(accountTicket())
+        val request = Request.Builder()
+            .url(BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/') + "/v1/talk/recommendations")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/x-ndjson")
+            .post(value.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        val reqStarted = SystemClock.elapsedRealtime()
+        suspendCancellableCoroutine { continuation ->
+            val toolCall = http.newBuilder().callTimeout(timeout, TimeUnit.MILLISECONDS).build().newCall(request)
+            continuation.invokeOnCancellation { toolCall.cancel() }
+            toolCall.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: java.io.IOException) {
+                    if (continuation.isActive) continuation.resumeWith(Result.failure(e))
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        try {
+                            if (res.code == 401 && prefs.getString("token", null) == token) {
+                                prefs.edit().remove("token").putLong("expires", 0).apply()
+                            }
+                            val body = requireNotNull(res.body)
+                            val contentType = res.header("Content-Type").orEmpty()
+                            if (!res.isSuccessful) {
+                                val source = body.source()
+                                source.request(65_537)
+                                val errPayload = runCatching { JSONObject(source.buffer.readUtf8()) }.getOrNull()
+                                throw TalkHttpException(
+                                    res.code,
+                                    errPayload?.optString("error")?.takeIf { it.matches(Regex("[A-Z0-9_]{3,80}")) } ?: "SERVICE_UNAVAILABLE",
+                                )
+                            }
+                            if (contentType.contains("ndjson", ignoreCase = true)) {
+                                val source = body.source()
+                                var finalPayload: JSONObject? = null
+                                var lastPartialSize = 0
+                                while (!source.exhausted()) {
+                                    val rawLine = source.readUtf8Line() ?: break
+                                    if (rawLine.isBlank()) continue
+                                    if (rawLine.length > 512_000) continue
+                                    val packet = runCatching { JSONObject(rawLine) }.getOrNull() ?: continue
+                                    when (packet.optString("type")) {
+                                        "partial" -> {
+                                            val cards = parseTalkTitles(packet.optJSONArray("results"), 16)
+                                            if (cards.size >= 2 && cards.size > lastPartialSize && continuation.isActive) {
+                                                lastPartialSize = cards.size
+                                                val reqCount = packet.optInt("requestedCount", 8).coerceIn(1, 16)
+                                                account.requireCurrent(accountTicket())
+                                                onPartial(cards, reqCount)
+                                            }
+                                        }
+                                        "final" -> {
+                                            finalPayload = packet.optJSONObject("payload")
+                                            if (finalPayload != null) break
+                                        }
+                                    }
+                                }
+                                com.aliflix.app.player.NetworkPlaybackProfile.recordRtt(SystemClock.elapsedRealtime() - reqStarted)
+                                account.requireCurrent(accountTicket())
+                                val resolved = finalPayload ?: JSONObject().put("available", false).put("results", JSONArray())
+                                if (continuation.isActive) continuation.resumeWith(Result.success(resolved))
+                            } else {
+                                val source = body.source()
+                                source.request(512_001)
+                                require(source.buffer.size <= 512_000)
+                                val payload = JSONObject(source.buffer.readUtf8())
+                                com.aliflix.app.player.NetworkPlaybackProfile.recordRtt(SystemClock.elapsedRealtime() - reqStarted)
+                                account.requireCurrent(accountTicket())
+                                if (continuation.isActive) continuation.resumeWith(Result.success(payload))
+                            }
+                        } catch (e: Throwable) {
+                            if (continuation.isActive) continuation.resumeWith(Result.failure(e))
+                        }
+                    }
+                }
+            })
+        }
     }
     private suspend fun openSocket(ticket: Long) {
         cancelledTools.clear()
@@ -1488,7 +2364,12 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             localActivityMode=live.optString("inputActivity")=="manual"
             check(localActivityMode){"This client requires explicit microphone activity ownership"}
             if(ticket!=epoch || !permitted) return
-            readyWatchdog?.cancel();readyWatchdog=scope.launch { delay(7500);if(ticket==epoch&&state.value.phase in listOf("Connecting","Reconnecting")) disconnected(ticket,false,providerUnavailable=true) }
+            val watchdogMs = when (networkTier()) {
+                com.aliflix.app.player.NetworkTier.SLOW -> 20_000L
+                com.aliflix.app.player.NetworkTier.MODERATE -> 14_000L
+                com.aliflix.app.player.NetworkTier.FAST -> 10_000L
+            }
+            readyWatchdog?.cancel();readyWatchdog=scope.launch { delay(watchdogMs);if(ticket==epoch&&state.value.phase in listOf("Connecting","Reconnecting")) disconnected(ticket,false,providerUnavailable=true) }
             val requestedHandle=resumeHandle
             if(requestedHandle.isNullOrBlank())providerContext++
             sentAttentionFrame=null;sentAttentionId=null
@@ -1982,7 +2863,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     continue
                 }
                 val call=talkCanonicalLookup(original,currentQuestion(original.optJSONObject("args")?.optString("query").orEmpty()),state.value.cards.group.isNotEmpty(),state.value.cards);val id=call.getString("id")
-                val proposedBridge=call.optJSONObject("args")?.optString("bridge").orEmpty().trim()
+                val proposedBridge=if(conversationContext.optInt("companionVersion")>=21)"" else call.optJSONObject("args")?.optString("bridge").orEmpty().trim()
                 call.optJSONObject("args")?.remove("bridge")
                 val toolKey="$providerContext:$id"
                 if(tools[toolKey]?.isActive==true)continue
@@ -2002,7 +2883,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     recommendationLookup=false;pendingAnswerNeedsTitle=false;recommendationDelivery.clear()
                     if(BuildConfig.DEBUG)debugToolCalls.merge("discovery_task_corrected",1){a,b->a+b}
                     val correction=JSONObject().put("status","different_task").put("instruction","Answer the actual user task: "+currentQuestion()+". A decision between supplied titles is NOT discovery. Compare/pick only those choices; use title_facts if a hard constraint depends on catalogue data. For technical limits read aliflix_app. Do not call recommendations, propose other titles or use a suggestion-search bridge.")
-                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,wireName,correction,"WHEN_IDLE")))))
+                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,wireName,correction,if(isBlockingTool(wireName))null else "WHEN_IDLE")))))
                     answerDeadline.awaiting(15000)
                     continue
                 }
@@ -2012,10 +2893,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     // it instead of starting a search/presentation loop.
                     val committed=recommendationReply?.has("speechText")==true||chatCollectionCommittedTurn==userTurn.get()
                     val reply=if(committed)JSONObject().put("status","already_committed").put("instruction","The approved recommendation presentation already owns this request. Do not repeat it, search again or add further narration.") else recommendationReply?:JSONObject().put("status","in_progress").put("instruction","The existing search will return automatically. Wait for it; do not call recommendations again.")
-                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,wireName,reply,if(committed||recommendationReply==null)"SILENT" else "WHEN_IDLE")))))
+                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,wireName,reply,if(isBlockingTool(wireName))null else if(committed||recommendationReply==null)"SILENT" else "WHEN_IDLE")))))
                     continue
                 }
                 if(call.optString("name")=="research_note") {
+                    if(conversationContext.optInt("companionVersion")>=21) {
+                        emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,wireName,JSONObject().put("accepted",false),"SILENT")))))
+                        continue
+                    }
                     val thought=call.optJSONObject("args")?.optString("thought").orEmpty().trim()
                     val accepted=talkResearchNoteEligible(state.value.textMode,tools.values.any{it.isActive},speaking,researchNoteUsedTurn,userTurn.get())&&talkResearchNoteAllowed(thought)
                     if(BuildConfig.DEBUG)debugToolCalls.merge(if(accepted)"research_note_accepted" else "research_note_rejected",1){a,b->a+b}
@@ -2191,7 +3076,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     validatedTalkTopic(title)?.let{topic->update{it.copy(words=topic,cards=it.cards.topic(topic))}}
                 }
                 if(call.optString("name") !in setOf("film_knowledge","viewing_context","web_research","recommendations","show_title_cards","title_facts","agent_workspace")||tools.size>=2) {
-                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,call.optString("name"),JSONObject().put("unavailable",true).put("retryable",true),"WHEN_IDLE")))))
+                    emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,call.optString("name"),JSONObject().put("unavailable",true).put("retryable",true),if(isBlockingTool(call.optString("name")))null else "WHEN_IDLE")))))
                     continue
                 }
                 update{it.copy(sending=true,answerComplete=false,phase=if(speaking)it.phase else "Thinking")}
@@ -2235,8 +3120,23 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             val cards=catalogue.cards(call.getJSONObject("args"))
                             JSONObject().put("titles",JSONArray(cards.map{it.json()})).put("instruction",if(cards.isNotEmpty())"Continue the substance of the discussion. Do not announce card display or on-screen visibility. For a card-only request, give a brief relevant title remark." else "No exact title was found in catalogue search. Ask for the title or edition briefly. The app CAN show cards; only this identity needs clarification.")
                         }
-                        else if(call.optString("name") in setOf("web_research","recommendations")) post(if(call.optString("name")=="web_research")"research" else "recommendations",
-                            JSONObject().put("session",toolSession).put("requestId",toolRequestId).put("question",toolQuestion.take(1600)).put("request",(if(call.optString("name")=="recommendations")talkCanonicalRecommendationArgs(call.getJSONObject("args"),toolQuestion,state.value.cards)else JSONObject(call.getJSONObject("args").toString())).apply{if(call.optString("name")=="recommendations")put("excludeTitles",JSONArray(talkDiscoveryExclusions(toolQuestion,state.value.cards)))}),43000)
+                        else if(call.optString("name")=="recommendations") {
+                            val reqPayload=JSONObject().put("session",toolSession).put("requestId",toolRequestId).put("question",toolQuestion.take(1600))
+                                .put("request",talkCanonicalRecommendationArgs(call.getJSONObject("args"),toolQuestion,state.value.cards).put("excludeTitles",JSONArray(talkDiscoveryExclusions(toolQuestion,state.value.cards))))
+                            postRecommendationsStream(
+                                reqPayload,
+                                timeout = if(networkTier()==com.aliflix.app.player.NetworkTier.SLOW)35_000L else 43_000L,
+                                onPartial = { partial, reqCount ->
+                                    scope.launch(Dispatchers.Main) {
+                                        if (!closed && !state.value.textMode && TalkPlayerConnection.current() == null && toolTurn == userTurn.get() && toolKey !in cancelledTools) {
+                                            publishVoiceCards(toolTurn, partial, reqCount)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        else if(call.optString("name")=="web_research") post("research",
+                            JSONObject().put("session",toolSession).put("requestId",toolRequestId).put("question",toolQuestion.take(1600)).put("request",JSONObject(call.getJSONObject("args").toString())),if(networkTier()==com.aliflix.app.player.NetworkTier.SLOW)35_000L else 43_000L)
                         else post("knowledge",JSONObject().put("session",toolSession)
                             .put("question",toolQuestion.take(1600)).put("request",call.getJSONObject("args")))
                     }
@@ -2397,6 +3297,28 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 if(newSpeech){beginUserTurn();speechInputTurn=userTurn.get()}
                 val chunk=if(joinSpeechInput&&speechInputText.isNotBlank()&&!fragment.startsWith(speechInputText))" "+fragment.trimStart()else fragment
                 joinSpeechInput=false;speechInputText=appendTranscript(speechInputText,chunk);lastSpeechInputAt=now;inputText=speechInputText
+                if (phoneticHintTurn != userTurn.get() &&
+                    (!remoteSpeechActive || inputTranscription.optBoolean("finished")) &&
+                    (state.value.cards.visible.isNotEmpty() || state.value.cards.group.isNotEmpty())
+                ) {
+                    val ordered = state.value.cards.visible.ifEmpty { state.value.cards.group }
+                    val fuzzy = TalkTitleMatcher.findFuzzyReferences(speechInputText, state.value.cards.visible, state.value.cards.group, emptyList())
+                    val loweredInput = speechInputText.lowercase(Locale.ROOT)
+                    val nonLiteral = fuzzy.filter { !loweredInput.contains(it.title.lowercase(Locale.ROOT)) }
+                    if (nonLiteral.isNotEmpty() && socketReady && !remoteSpeechActive && !generationOpen) {
+                        phoneticHintTurn = userTurn.get()
+                        val hints = JSONArray(nonLiteral.take(2).map { card ->
+                            JSONObject()
+                                .put("position", ordered.indexOfFirst { it.key == card.key }.takeIf { it >= 0 }?.plus(1) ?: 0)
+                                .put("key", card.key)
+                                .put("title", card.title)
+                                .put("year", card.year)
+                        })
+                        val hintText = "Phonetic match hint for the viewer's current utterance (data only, do not mention pronunciation): likelyReferencedTitles=$hints"
+                        emit(JSONObject().put("clientContent", JSONObject().put("turns", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", hintText))))).put("turnComplete", false)))
+                        if (BuildConfig.DEBUG) debugToolCalls.merge("phonetic_hint_sent", 1, Int::plus)
+                    }
+                }
                 if (!remoteSpeechActive) queueStandaloneSpokenDiscovery()
                 if(lastQuestionTurn==userTurn.get()||responseTurn==userTurn.get())commitQuestion()
                 if(state.value.sending&&!state.value.answerComplete){answerDeadline.awaiting();update{v->v.copy(phase=if(speaking)v.phase else "Thinking")}}
@@ -2674,8 +3596,18 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         val job=scope.launch(start=CoroutineStart.LAZY) {
             try {
                 val result=try {
-                    post("recommendations",JSONObject().put("session",session).put("requestId",requestId).put("question",question.take(1600))
-                        .put("request",talkCanonicalRecommendationArgs(talkRecommendationArgs(question,state.value.cards),question,state.value.cards).put("excludeTitles",JSONArray(talkDiscoveryExclusions(question,state.value.cards)))),30000)
+                    postRecommendationsStream(
+                        JSONObject().put("session",session).put("requestId",requestId).put("question",question.take(1600))
+                            .put("request",talkCanonicalRecommendationArgs(talkRecommendationArgs(question,state.value.cards),question,state.value.cards).put("excludeTitles",JSONArray(talkDiscoveryExclusions(question,state.value.cards)))),
+                        timeout = if(networkTier()==com.aliflix.app.player.NetworkTier.SLOW)35_000L else 30_000L,
+                        onPartial = { partial, reqCount ->
+                            scope.launch(Dispatchers.Main) {
+                                if (!state.value.textMode && TalkPlayerConnection.current() == null && turn == userTurn.get() && !closed && permitted) {
+                                    publishVoiceCards(turn, partial, reqCount)
+                                }
+                            }
+                        },
+                    )
                 } catch(cancelled:CancellationException){
                     withContext(NonCancellable){runCatching{post("cancel",JSONObject().put("session",session).put("requestId",requestId))}};throw cancelled
                 } catch(error:Exception){
@@ -2996,9 +3928,14 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             persistHistory()
         }
     }
+    private fun isBlockingTool(name: String): Boolean =
+        name == "scene_evidence" ||
+            (name == "recommendations" && conversationContext.optInt("companionVersion") >= 24 && !state.value.textMode)
+
     private fun deliverToolResult(origin:Long,id:String,name:String,result:JSONObject,acknowledged:Boolean=false){
         if(!socketReady){continueAfterReconnect=true;return}
-        if(!talkLookupUsesContinuation(acknowledged,origin==epoch))emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,name,result,"WHEN_IDLE")))))
+        val scheduling = if (isBlockingTool(name)) null else "WHEN_IDLE"
+        if(!talkLookupUsesContinuation(acknowledged,origin==epoch))emit(JSONObject().put("toolResponse",JSONObject().put("functionResponses",JSONArray().put(talkFunctionResponse(id,name,result,scheduling)))))
         else emitContinuation(talkPendingContinuation(lastQuestion,result,state.value.cards.snapshot()))
     }
     private fun publishChatCollection(){
@@ -3051,6 +3988,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 return
             }
             if(decision.start){
+                clearPcmBuffer()
                 pendingTailPcm.clear()
                 val continuing=speechInputTurn==userTurn.get()&&speechInputText.isNotBlank()&&!state.value.answerComplete&&!speaking&&remoteSpeechEndedAt>0&&SystemClock.elapsedRealtime()-remoteSpeechEndedAt<750
                 val prefix=if(continuing)speechInputText else ""
@@ -3086,17 +4024,18 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     playerVoicePcm?.let { saved ->
                         if (saved.size() + tail.size <= TALK_ACTIVITY_BYTES) saved.write(tail) else playerVoicePcm = null
                     }
-                    emitPcm(tail)
+                    queuePcm(tail)
                 }
                 for(bytes in decision.frames) {
                     playerVoicePcm?.let { saved ->
                         if (saved.size() + bytes.size <= TALK_ACTIVITY_BYTES) saved.write(bytes) else playerVoicePcm = null
                     }
-                    emitPcm(bytes)
+                    queuePcm(bytes)
                 }
             }
             if(decision.end&&remoteSpeechActive){
                 pendingTailPcm.clear()
+                flushPcm()
                 remoteSpeechActive=false;remoteSpeechEndedAt=SystemClock.elapsedRealtime()
                 update{it.copy(phase="Thinking",userSpeaking=false)}
                 commitQuestion()
@@ -3291,6 +4230,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         audioLease?.outputDevice?.let{device->runCatching{track.setPreferredDevice(device)}}
         track.setVolume(if(BuildConfig.DEBUG && debugDigitalSpeech)0f else if(ducked).25f else 1f)
         outputEnvelope.clear();writtenSamples=0;primingFrom=0;primingBegan=0;debugRenderedBaseline=0;endOfAudio=false;outputEnergy=0.0;outputProsody=TalkVoiceProsody.SILENT
+        underrunBaseline=runCatching{track.underrunCount}.getOrDefault(0);extraJitterSamples=0
         val buffer=AudioBuffer();val queue=buffer.chunks;audio=buffer
         outputJob = scope.launch(Dispatchers.IO) {
             try {for ((seq, bytes) in queue) {
@@ -3314,8 +4254,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     if (wrote == 0) { delay(5); continue }
                     at += wrote
                     if(primingBegan==0L)primingBegan=SystemClock.elapsedRealtime()
-                    // A tight 40ms buffer absorbs jitter while keeping speech onset near-instant.
-                    if(!awaitingInterrupt&&track.playState!=AudioTrack.PLAYSTATE_PLAYING && (writtenSamples-primingFrom>=960||endOfAudio))
+                    // Adaptive jitter buffer priming keeps speech onset tight on fast links and smooth on slow links.
+                    if(!awaitingInterrupt&&track.playState!=AudioTrack.PLAYSTATE_PLAYING && (writtenSamples-primingFrom>=outputPrimeSamples()||endOfAudio))
                         synchronized(outputLock){if(seq==sequence&&ticket==epoch)runCatching{track.play()}}
                 }
                 } finally {buffer.writing=false}
@@ -3393,7 +4333,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         if(missing>0){val silence=ByteArray(missing*2);val padded=track.write(silence,0,silence.size,AudioTrack.WRITE_NON_BLOCKING);if(padded>0){echoProcessor?.render(silence,0,padded);writtenSamples+=padded/2}}
                     }
                     if(!awaitingInterrupt&&writtenSamples>primingFrom&&track.playState!=AudioTrack.PLAYSTATE_PLAYING&&
-                        (endOfAudio||primingBegan>0&&SystemClock.elapsedRealtime()-primingBegan>=45))track.play()
+                        (endOfAudio||primingBegan>0&&SystemClock.elapsedRealtime()-primingBegan>=outputPrimeDelayMs()))track.play()
+                    val observedUnderruns=runCatching{track.underrunCount}.getOrDefault(underrunBaseline)
+                    if(observedUnderruns>underrunBaseline){extraJitterSamples=(extraJitterSamples+1_440).coerceAtMost(3_600);underrunBaseline=observedUnderruns}
                     if(debugFirstAudioAt==0L&&writtenSamples>0&&debugRenderedSamples>0)debugFirstAudioAt=SystemClock.elapsedRealtime()
                     if(speaking&&endOfAudio&&!buffer.writing&&queue.isEmpty&&(track.playbackHeadPosition.toLong() and 0xffffffffL)>=writtenSamples){
                         track.pause();primingFrom=writtenSamples;primingBegan=0;speaking=false;lastSpeakingAt=SystemClock.elapsedRealtime();spokenAttention=null
@@ -3472,13 +4414,17 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal fun debugStartLocalAudio(){check(BuildConfig.DEBUG);localAudioValidation=true;permitted=true;epoch++;startedAt=SystemClock.elapsedRealtime();startAudio(epoch)}
     internal fun debugStallMicrophone(){check(BuildConfig.DEBUG);captureJob?.cancel();captureJob=null;runCatching{capture?.stop()}}
     internal fun debugQueueSpeech(pcm:ByteArray){check(BuildConfig.DEBUG);enqueueAudio(pcm,epoch);endOfAudio=true}
-    fun selectVoice(voice:String) {
+    fun selectVoice(voice:String, reconnectLive:Boolean=true) {
         if(voice !in VOICES||voice==state.value.voice||closed)return
-        val oldSession=ephemeral?.optString("session")
         TalkVoicePrewarm.clearPrepared()
+        prefs.edit().putString("voice",voice).apply()
+        if(!reconnectLive) {
+            update{it.copy(voice=voice)}
+            return
+        }
+        val oldSession=ephemeral?.optString("session")
         pauseSession();ephemeral=null;backendSession=null;resumeHandle=null
         update{it.copy(voice=voice,phase="Ready")}
-        prefs.edit().putString("voice",voice).apply()
         // An explicit voice choice creates a fresh constrained token. In-memory
         // dialogue is carried over; reconnects never select another voice.
         scope.launch {connect()}
@@ -3570,6 +4516,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         // Conversely a queued Start that was never emitted owns no wire activity.
         if(remoteSpeechActive){
             pendingTailPcm.clear()
+            flushPcm()
             remoteSpeechActive=false;remoteSpeechEndedAt=SystemClock.elapsedRealtime()
             update{it.copy(userSpeaking=false)}
             emit(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
@@ -3598,6 +4545,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
     }
     private fun stopAudio(cancelTools:Boolean=true) {
+        clearPcmBuffer()
         connectAttempt++
         initialAudio?.cancel();initialAudio=null
         openingSpeech.clear()
@@ -3655,6 +4603,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     override fun close() {
         if(closed)return
         closed=true
+        duplexFallbackJob?.cancel()
+        duplexFallbackJob = null
+        duplexNavGuard.clear()
         cancelPlayerPreparation()
         FirebaseAuth.getInstance().removeAuthStateListener(accountListener)
         prefs.unregisterOnSharedPreferenceChangeListener(preferenceListener)

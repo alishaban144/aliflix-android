@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'">
-<audio autoplay></audio>
+<audio autoplay playsinline></audio>
 <script>
     'use strict';
     let mic;
@@ -12,6 +12,7 @@
     const transcriptSources = new Map();
     const activeModelTranscripts = new Set();
     let isSpeaking = false;
+    let isUserSpeaking = false;
     let lastModelAudioAt = 0;
     let clearSpeakingTimer = null;
     let statsTimer = null;
@@ -19,12 +20,23 @@
     let prevAudioDuration = null;
     let lastSentLevel = -1;
     const audio = document.querySelector('audio');
+    const MAX_FRAME_BYTES = 262144;
+    const MAX_SEND_BYTES = 56000;
+    const utf8Encoder = new TextEncoder();
+    const utf8Decoder = new TextDecoder();
 
     function setSpeaking(next) {
         const normalized = !!next;
         if (normalized === isSpeaking) return;
         isSpeaking = normalized;
         try { AliflixDuplex.speaking(normalized); } catch {}
+    }
+
+    function setUserSpeaking(next) {
+        const normalized = !!next;
+        if (normalized === isUserSpeaking) return;
+        isUserSpeaking = normalized;
+        try { AliflixDuplex.userSpeaking(normalized); } catch {}
     }
 
     function setLevel(next) {
@@ -43,6 +55,92 @@
         }
         setSpeaking(false);
         if (resetLevel) setLevel(0);
+    }
+
+    function patchOpusFmtp(sdp, bitrate, ptime) {
+        if (typeof sdp !== 'string' || !sdp.includes('opus/48000')) return sdp;
+        const match = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
+        if (!match) return sdp;
+        const pt = match[1];
+        const targetBps = Number.isFinite(bitrate) && bitrate >= 12000 && bitrate <= 64000 ? Math.round(bitrate) : 32000;
+        const targetPtime = Number.isFinite(ptime) && ptime >= 10 && ptime <= 60 ? Math.round(ptime) : 20;
+        const fmtpRegex = new RegExp(`(a=fmtp:${pt}\\s+)([^\\r\\n]+)`, 'i');
+        const setParam = (params, key, value) => {
+            const re = new RegExp(`(^|;\\s*)${key}=[^;]*`, 'i');
+            if (re.test(params)) return params.replace(re, `$1${key}=${value}`);
+            return params.trim().length ? `${params};${key}=${value}` : `${key}=${value}`;
+        };
+        let updated = sdp;
+        if (fmtpRegex.test(updated)) {
+            updated = updated.replace(fmtpRegex, (_, prefix, params) => {
+                let next = setParam(params, 'useinbandfec', '1');
+                next = setParam(next, 'usedtx', '0');
+                next = setParam(next, 'maxaveragebitrate', String(targetBps));
+                return prefix + next;
+            });
+        } else {
+            const rtpmapRegex = new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000[^\\r\\n]*\\r?\\n)`, 'i');
+            updated = updated.replace(rtpmapRegex, `$1a=fmtp:${pt} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=${targetBps}\r\n`);
+        }
+        if (targetPtime > 20) {
+            if (/^a=ptime:\d+/m.test(updated)) {
+                updated = updated.replace(/^a=ptime:\d+/m, `a=ptime:${targetPtime}`);
+            } else {
+                const lineEnd = updated.includes('\r\n') ? '\r\n' : '\n';
+                updated = updated.replace(/(a=rtpmap:\d+\s+opus\/48000[^\r\n]*\r?\n)/i, `$1a=ptime:${targetPtime}${lineEnd}`);
+            }
+        }
+        return updated;
+    }
+
+    function activeDataChannel() {
+        if (events?.readyState === 'open') return events;
+        if (remoteEvents?.readyState === 'open') return remoteEvents;
+        return null;
+    }
+
+    function sendEvent(payload) {
+        const channel = activeDataChannel();
+        if (!channel || stopped) return false;
+        let encoded = JSON.stringify(payload);
+        if (utf8Encoder.encode(encoded).byteLength > MAX_SEND_BYTES) {
+            const slim = {
+                event_type: payload.event_type,
+                call_id: payload.call_id,
+                name: payload.name,
+                is_error: !!payload.is_error,
+                result: {
+                    status: payload.result?.status ?? 'truncated',
+                    summary: typeof payload.result?.summary === 'string'
+                        ? payload.result.summary.slice(0, 4000)
+                        : JSON.stringify(payload.result ?? {}).slice(0, 4000),
+                    instruction: typeof payload.result?.instruction === 'string'
+                        ? payload.result.instruction.slice(0, 800)
+                        : undefined,
+                },
+            };
+            encoded = JSON.stringify(slim);
+        }
+        try {
+            channel.send(encoded);
+            return true;
+        } catch (error) {
+            try { AliflixDuplex.diagnostic('send_err:' + String(error?.message || error).slice(0, 120)); } catch {}
+            return false;
+        }
+    }
+
+    function sendFunctionResult(callId, name, resultJson, isError) {
+        let result;
+        try { result = JSON.parse(resultJson); } catch { result = { status: 'invalid_json', raw: String(resultJson || '').slice(0, 2000) }; }
+        const ok = sendEvent({
+            event_type: 'function_result',
+            call_id: String(callId || ''),
+            name: String(name || ''),
+            is_error: !!isError,
+            result,
+        });
+        try { AliflixDuplex.diagnostic('fn_sent:' + String(name || '') + ':' + ok + ':' + String(resultJson || '').length); } catch {}
     }
 
     function startStats() {
@@ -89,6 +187,7 @@
             statsTimer = null;
         }
         clearSpeakingState(true);
+        setUserSpeaking(false);
         prevAudioEnergy = null;
         prevAudioDuration = null;
         try { AliflixDuplex.level(0); } catch {}
@@ -99,11 +198,11 @@
         try { audio.pause(); } catch {}
         audio.srcObject = null;
         transcriptSources.clear();
-        const channel = events?.readyState === 'open' ? events : remoteEvents;
-        if (complete && channel?.readyState === 'open') {
+        const channel = activeDataChannel();
+        if (complete && channel) {
             try {
-                channel.send(JSON.stringify({event_type: 'interaction.complete'}));
-                setTimeout(() => peer?.close(), 80);
+                channel.send(JSON.stringify({ event_type: 'interaction.complete' }));
+                setTimeout(() => peer?.close(), 120);
                 return;
             } catch { /* The other peer already disconnected. */ }
         }
@@ -112,14 +211,146 @@
 
     function fail(reason) {
         if (stopped) return;
-        stop(false);
+        stop(reason !== 'network');
         AliflixDuplex.status(reason);
+    }
+
+    function handleEvent(event) {
+        if (!event || typeof event !== 'object' || stopped) return;
+        const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
+        switch (event.event_type) {
+            case 'output.audio.start':
+                lastModelAudioAt = Date.now();
+                setSpeaking(true);
+                break;
+            case 'output.audio.stop':
+                clearSpeakingState(true);
+                try { AliflixDuplex.turnIdle(); } catch {}
+                break;
+            case 'output.interrupted':
+                clearSpeakingState(true);
+                try { AliflixDuplex.interrupted(); } catch {}
+                break;
+            case 'interaction.status_update': {
+                const usage = event.usage ?? event.interaction?.usage;
+                if (usage && typeof usage === 'object') {
+                    try { AliflixDuplex.diagnostic('usage:' + JSON.stringify(usage).slice(0, 140)); } catch {}
+                }
+                if (event.status === 'idle') {
+                    clearSpeakingState(true);
+                    try { AliflixDuplex.turnIdle(); } catch {}
+                }
+                break;
+            }
+            case 'function_call_cancellation':
+            case 'tool_call_cancellation': {
+                const ids = [];
+                if (typeof event.call_id === 'string' && event.call_id) ids.push(event.call_id);
+                if (Array.isArray(event.ids)) {
+                    for (const entry of event.ids) {
+                        if (typeof entry === 'string' && entry) ids.push(entry);
+                    }
+                }
+                if (ids.length > 0) {
+                    try { AliflixDuplex.toolCancelled(JSON.stringify(ids)); } catch {}
+                }
+                break;
+            }
+            case 'output.transcript.start': {
+                const source = event.source === 'user' || event.source === 'model' ? event.source : 'model';
+                if (id) {
+                    if (transcriptSources.size >= 48) transcriptSources.delete(transcriptSources.keys().next().value);
+                    transcriptSources.set(id, source);
+                }
+                if (source === 'user') {
+                    setUserSpeaking(true);
+                    clearSpeakingState(false);
+                } else {
+                    if (id) activeModelTranscripts.add(id);
+                    if (clearSpeakingTimer !== null) {
+                        clearTimeout(clearSpeakingTimer);
+                        clearSpeakingTimer = null;
+                    }
+                    if (!isSpeaking) lastModelAudioAt = Date.now();
+                    setSpeaking(true);
+                }
+                break;
+            }
+            case 'output.transcript.delta': {
+                const source = event.source ?? transcriptSources.get(id) ?? 'model';
+                const delta = typeof event.text === 'string' ? event.text : '';
+                if (source === 'model') {
+                    if (id) activeModelTranscripts.add(id);
+                    if (clearSpeakingTimer !== null) {
+                        clearTimeout(clearSpeakingTimer);
+                        clearSpeakingTimer = null;
+                    }
+                    if (!isSpeaking) lastModelAudioAt = Date.now();
+                    setSpeaking(true);
+                } else if (source === 'user') {
+                    setUserSpeaking(true);
+                    clearSpeakingState(false);
+                }
+                if (id && delta.length > 0) {
+                    try { AliflixDuplex.transcript(id, source, delta, false); } catch {}
+                }
+                break;
+            }
+            case 'output.transcript.stop': {
+                const source = event.source ?? transcriptSources.get(id) ?? 'model';
+                transcriptSources.delete(id);
+                if (id) {
+                    try { AliflixDuplex.transcript(id, source, '', true); } catch {}
+                }
+                if (source === 'user') {
+                    setUserSpeaking(false);
+                } else if (activeModelTranscripts.delete(id) && activeModelTranscripts.size === 0) {
+                    if (clearSpeakingTimer !== null) clearTimeout(clearSpeakingTimer);
+                    clearSpeakingTimer = setTimeout(() => {
+                        clearSpeakingTimer = null;
+                        if (!stopped && activeModelTranscripts.size === 0 && Date.now() - lastModelAudioAt >= 320) {
+                            setSpeaking(false);
+                        }
+                    }, 360);
+                }
+                break;
+            }
+            case 'function_call': {
+                const callId = typeof event.call_id === 'string' ? event.call_id : (typeof event.id === 'string' ? event.id : '');
+                const name = typeof event.name === 'string' ? event.name : '';
+                const args = event.arguments ?? event.args ?? {};
+                if (callId && name) {
+                    let argsJson = '{}';
+                    try { argsJson = JSON.stringify(args); } catch {}
+                    try { AliflixDuplex.functionCall(callId, name, argsJson); } catch {}
+                }
+                break;
+            }
+            case 'interaction.requires_reconnection':
+                fail('reconnect');
+                break;
+            case 'interaction.completed':
+                fail('ended');
+                break;
+            case 'interaction.cancelled':
+                try { AliflixDuplex.diagnostic('interaction_cancelled'); } catch {}
+                fail('service');
+                break;
+            case 'error':
+                try {
+                    const msg = typeof event.error?.message === 'string' ? event.error.message : JSON.stringify(event.error ?? {});
+                    AliflixDuplex.diagnostic('server_error:' + msg.slice(0, 160));
+                } catch {}
+                fail('service');
+                break;
+        }
     }
 
     async function start() {
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
-                audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}, video: false
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+                video: false,
             });
             if (stopped) {
                 stream.getTracks().forEach(track => track.stop());
@@ -127,21 +358,25 @@
             }
             mic = stream;
             mute(AliflixDuplex.initiallyMuted());
-            peer = new RTCPeerConnection();
+            peer = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
             for (const track of mic.getAudioTracks()) peer.addTrack(track, mic);
             peer.ontrack = event => {
                 if (!stopped && event.track.kind === 'audio') {
                     audio.srcObject = new MediaStream([event.track]);
-                    audio.play().catch(() => fail('audio'));
+                    audio.play()
+                        .then(() => { try { AliflixDuplex.audioReady(); } catch {} })
+                        .catch(() => fail('audio'));
                 }
             };
             peer.onconnectionstatechange = () => {
                 if (peer.connectionState === 'connected') startStats();
                 if (peer.connectionState === 'failed') fail('network');
                 if (peer.connectionState === 'disconnected') {
+                    let graceMs = 3500;
+                    try { graceMs = Math.max(2000, Number(AliflixDuplex.disconnectGraceMs()) || 3500); } catch {}
                     setTimeout(() => {
-                        if (peer.connectionState === 'disconnected') fail('network');
-                    }, 3500);
+                        if (peer && peer.connectionState === 'disconnected') fail('network');
+                    }, graceMs);
                 }
             };
             function watchChannel(channel) {
@@ -153,73 +388,24 @@
                     }
                 };
                 channel.onclose = () => {
-                    if (events?.readyState !== 'open' && remoteEvents?.readyState !== 'open') fail('network');
+                    if (!activeDataChannel()) fail('network');
                 };
-                channel.onmessage = ({data}) => {
-                    if (data instanceof ArrayBuffer && data.byteLength <= 24000) data = new TextDecoder().decode(data);
+                channel.onmessage = ({ data }) => {
+                    if (data instanceof ArrayBuffer) {
+                        if (data.byteLength > MAX_FRAME_BYTES) return;
+                        data = utf8Decoder.decode(data);
+                    }
                     receive(data);
                 };
             }
             function receive(data) {
-                if (stopped || typeof data !== 'string' || data.length > 24000) return;
-                let event;
-                try { event = JSON.parse(data); } catch { return; }
-                const id = typeof event.transcript_id === 'string' ? event.transcript_id : '';
-                switch (event.event_type) {
-                    case 'output.audio.start':
-                        break;
-                    case 'output.audio.stop':
-                        clearSpeakingState(true);
-                        break;
-                    case 'interaction.status_update':
-                        if (event.status === 'idle') clearSpeakingState(true);
-                        break;
-                    case 'output.transcript.start':
-                        if (event.source === 'user') clearSpeakingState(false);
-                        else if (event.source === 'model') {
-                            if (id) activeModelTranscripts.add(id);
-                            if (clearSpeakingTimer !== null) {
-                                clearTimeout(clearSpeakingTimer);
-                                clearSpeakingTimer = null;
-                            }
-                            if (!isSpeaking) lastModelAudioAt = Date.now();
-                            setSpeaking(true);
-                        }
-                        if (id && ['user', 'model'].includes(event.source)) {
-                            if (transcriptSources.size >= 24) transcriptSources.delete(transcriptSources.keys().next().value);
-                            transcriptSources.set(id, event.source);
-                        }
-                        break;
-                    case 'output.transcript.delta':
-                        const source = event.source ?? transcriptSources.get(id);
-                        if (source === 'model') {
-                            if (id) activeModelTranscripts.add(id);
-                            if (clearSpeakingTimer !== null) {
-                                clearTimeout(clearSpeakingTimer);
-                                clearSpeakingTimer = null;
-                            }
-                            if (!isSpeaking) lastModelAudioAt = Date.now();
-                            setSpeaking(true);
-                        } else if (source === 'user') clearSpeakingState(false);
-                        break;
-                    case 'output.transcript.stop':
-                        transcriptSources.delete(id);
-                        if (activeModelTranscripts.delete(id) && activeModelTranscripts.size === 0) {
-                            if (clearSpeakingTimer !== null) clearTimeout(clearSpeakingTimer);
-                            clearSpeakingTimer = setTimeout(() => {
-                                clearSpeakingTimer = null;
-                                if (!stopped && activeModelTranscripts.size === 0 && Date.now() - lastModelAudioAt >= 320) {
-                                    setSpeaking(false);
-                                }
-                            }, 360);
-                        }
-                        break;
-                    case 'interaction.requires_reconnection': fail('network'); break;
-                    case 'interaction.completed': fail('ended'); break;
-                    case 'interaction.cancelled': case 'error': fail('service'); break;
-                }
+                if (stopped || typeof data !== 'string' || data.length > MAX_FRAME_BYTES) return;
+                let decoded;
+                try { decoded = JSON.parse(data); } catch { return; }
+                const list = Array.isArray(decoded?.events) ? decoded.events : [decoded];
+                for (const event of list) handleEvent(event);
             }
-            peer.ondatachannel = ({channel}) => {
+            peer.ondatachannel = ({ channel }) => {
                 if (channel.label === 'events') {
                     remoteEvents = channel;
                     watchChannel(channel);
@@ -230,14 +416,24 @@
             await peer.setLocalDescription(await peer.createOffer());
             if (!stopped) AliflixDuplex.offer(peer.localDescription.sdp);
         } catch (error) {
+            try { AliflixDuplex.diagnostic('start_err:' + String(error?.name || error).slice(0, 80)); } catch {}
             fail(error.name === 'NotAllowedError' ? 'permission' : 'audio');
         }
     }
 
     async function accept(sdp) {
         if (stopped) return;
-        try { await peer.setRemoteDescription({type: 'answer', sdp}); }
-        catch { fail('service'); }
+        try {
+            let bitrate = 32000;
+            let ptime = 20;
+            try { bitrate = Number(AliflixDuplex.targetBitrate()) || 32000; } catch {}
+            try { ptime = Number(AliflixDuplex.targetPtime()) || 20; } catch {}
+            const patched = patchOpusFmtp(sdp, bitrate, ptime);
+            await peer.setRemoteDescription({ type: 'answer', sdp: patched });
+        } catch (error) {
+            try { AliflixDuplex.diagnostic('accept_err:' + String(error?.message || error).slice(0, 120)); } catch {}
+            fail('service');
+        }
     }
 
     function mute(muted) {
@@ -247,6 +443,7 @@
         });
     }
 
+    window.sendFunctionResult = sendFunctionResult;
     addEventListener('pagehide', () => stop());
     start();
 </script>

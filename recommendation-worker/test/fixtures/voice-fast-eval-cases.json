@@ -1,0 +1,135 @@
+[
+  {
+    "id": "std-submarine-thriller",
+    "bucket": "standard",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "tense claustrophobic submarine thrillers with naval warfare",
+    "expected": ["The Hunt for Red October", "Crimson Tide", "Das Boot", "U-571", "Hunter Killer", "Greyhound", "K-19: The Widowmaker"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "std-witty-heist",
+    "bucket": "standard",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "smart witty heist movies with sharp ensemble chemistry",
+    "expected": ["Ocean's Eleven", "Logan Lucky", "The Italian Job", "Inside Man", "Heat", "Baby Driver", "Now You See Me", "The Sting"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "std-scandi-crime-tv",
+    "bucket": "standard",
+    "mode": "describe",
+    "mediaType": "tv",
+    "query": "moody Scandinavian noir crime detective series",
+    "expected": ["The Bridge", "Bron/Broen", "The Killing", "Forbrydelsen", "Borgen", "Trapped", "The Chestnut Man", "Broadchurch", "Deadwind"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "anime-90s-cyberpunk",
+    "bucket": "anime-international",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "1990s philosophical Japanese cyberpunk anime films",
+    "expected": ["Ghost in the Shell", "Akira", "Perfect Blue", "Paprika", "Memories", "Angel's Egg", "Patlabor 2: The Movie", "Jin-Roh: The Wolf Brigade"],
+    "minimumExpectedHits": 2,
+    "minimumVerified": 4
+  },
+  {
+    "id": "anime-psychological-tv",
+    "bucket": "anime-international",
+    "mode": "describe",
+    "mediaType": "tv",
+    "query": "dark psychological mystery anime series for adults with no slapstick",
+    "expected": ["Monster", "Death Note", "Paranoia Agent", "Ergo Proxy", "Psycho-Pass", "Serial Experiments Lain", "Texhnolyze", "Steins;Gate", "Pluto"],
+    "minimumExpectedHits": 2,
+    "minimumVerified": 5
+  },
+  {
+    "id": "intl-korean-revenge",
+    "bucket": "anime-international",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "gripping Korean revenge thrillers with brutal twists",
+    "expected": ["Oldboy", "I Saw the Devil", "The Chaser", "The Man from Nowhere", "Sympathy for Mr. Vengeance", "Lady Vengeance", "Memories of Murder", "The Handmaiden", "Decision to Leave"],
+    "minimumExpectedHits": 2,
+    "minimumVerified": 5
+  },
+  {
+    "id": "intl-french-arthouse",
+    "bucket": "anime-international",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "stylish French New Wave and existential arthouse cinema",
+    "expected": ["Breathless", "The 400 Blows", "Cléo from 5 to 7", "Le Samouraï", "Contempt", "Pierrot le Fou", "Jules and Jim", "La Haine", "Vivre Sa Vie"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "filter-disliked-scifi",
+    "bucket": "filtering",
+    "mode": "describe",
+    "mediaType": "movie",
+    "query": "cerebral mind-bending sci-fi films about memory or artificial intelligence",
+    "filters": {
+      "excludedTitles": ["Ex Machina", "Arrival", "Blade Runner 2049", "Inception"]
+    },
+    "library": [
+      { "id": 264660, "type": "movie", "kind": "dislike" },
+      { "id": 329865, "type": "movie", "kind": "watched" }
+    ],
+    "forbiddenTitles": ["Ex Machina", "Arrival", "Blade Runner 2049", "Inception"],
+    "forbiddenIds": [264660, 329865],
+    "expected": ["Dark City", "Moon", "Her", "Upgrade", "Annihilation", "Coherence", "Primer", "Solaris", "Gattaca", "Ghost in the Shell", "Eternal Sunshine of the Spotless Mind", "Memento"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "filter-disliked-thriller-tv",
+    "bucket": "filtering",
+    "mode": "describe",
+    "mediaType": "tv",
+    "query": "twisty psychological thriller television series with unreliable reality",
+    "filters": {
+      "excludedTitles": ["Severance", "Dark", "Mr. Robot"]
+    },
+    "library": [
+      { "id": 95396, "type": "tv", "kind": "dislike" },
+      { "id": 70523, "type": "tv", "kind": "watched" }
+    ],
+    "forbiddenTitles": ["Severance", "Dark", "Mr. Robot"],
+    "forbiddenIds": [95396, 70523],
+    "expected": ["Homecoming", "Devs", "Maniac", "Twin Peaks", "Counterpart", "Black Mirror", "Westworld", "The OA", "Silo", "From", "Sharp Objects"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  },
+  {
+    "id": "constraint-similar-exmachina-short",
+    "bucket": "constraints",
+    "mode": "similar",
+    "mediaType": "movie",
+    "anchors": [{ "tmdbId": 264660, "mediaType": "movie", "title": "Ex Machina" }],
+    "query": "under 110 minutes with intimate unsettling atmosphere",
+    "filters": { "maximumRuntimeMinutes": 110 },
+    "forbiddenTitles": ["Ex Machina"],
+    "forbiddenIds": [264660],
+    "expected": ["Moon", "Under the Skin", "Upgrade", "Coherence", "Primer", "Morgan", "Tau", "Uncanny", "After Yang", "I Am Mother", "Archive", "Companion"],
+    "minimumExpectedHits": 0,
+    "minimumVerified": 4
+  },
+  {
+    "id": "constraint-recent-scifi-tv",
+    "bucket": "constraints",
+    "mode": "describe",
+    "mediaType": "tv",
+    "query": "smart cerebral sci-fi series released since 2018",
+    "filters": { "minimumYear": 2018 },
+    "expected": ["Severance", "Devs", "Silo", "Foundation", "For All Mankind", "3 Body Problem", "Scavengers Reign", "Pantheon", "Dark Matter", "Andor", "Tales from the Loop", "Station Eleven"],
+    "minimumExpectedHits": 1,
+    "minimumVerified": 5
+  }
+]

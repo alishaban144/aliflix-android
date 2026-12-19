@@ -94,7 +94,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
     var agentTasks by remember { mutableStateOf((titleContext as? android.app.Activity)?.intent?.getBooleanExtra("agentTasks",false)==true) }
     val localDraft=rememberSaveable(state.conversationId,stateSaver=TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var draft by (composerDraft ?: localDraft)
-    val chatLayout=state.textMode||showComposer||showTranscript
+    val chatLayout=duplex==null&&(state.textMode||showComposer||showTranscript)
     val composerFocus=remember{FocusRequester()}
     val keyboard=LocalSoftwareKeyboardController.current
     fun Modifier.playerMeasured(key:String)=if(!com.aliflix.app.BuildConfig.DEBUG||!playerOverlay)this else onGloballyPositioned{session.debugCardBounds[key]=it.findRootCoordinates().localBoundingBoxOf(it,clipBounds=false)}
@@ -200,6 +200,17 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 if (duplex != null) {
                     AliflixIconButton(onClick=duplex.switchToLive, modifier=Modifier.semantics { stateDescription=orbAppearance.label }) {
                         Icon(Icons.Rounded.GraphicEq, "Live 1 & tools", tint=AliflixAccentSecondary)
+                    }
+                    Box {
+                        AliflixIconButton(onClick={settings=true}) { Icon(Icons.Rounded.MoreHoriz,"Conversation settings",tint=AliflixContentSecondary) }
+                        DropdownMenu(expanded=settings,onDismissRequest={settings=false}) {
+                            DropdownMenuItem(text={Text("Recent chats")},onClick={recent=true;session.history.refresh();settings=false},leadingIcon={Icon(Icons.Rounded.History,null)},modifier=Modifier.testTag("talk-recent-chats"))
+                            DropdownMenuItem(text={Text("New chat")},onClick={duplex.newChat();draft=TextFieldValue();settings=false},leadingIcon={Icon(Icons.Rounded.AddComment,null)})
+                            DropdownMenuItem(text={Text("Choose voice")},onClick={voices=true;settings=false},leadingIcon={Icon(Icons.Rounded.GraphicEq,null)},modifier=Modifier.testTag("talk-voice-picker"))
+                            DropdownMenuItem(text={Text("Live 1")},onClick={settings=false;duplex.switchToLive()},leadingIcon={Icon(Icons.Rounded.RecordVoiceOver,null)},modifier=Modifier.testTag("talk-switch-live"))
+                            DropdownMenuItem(text={Text("Background work")},onClick={agentTasks=true;settings=false},leadingIcon={Icon(Icons.Rounded.Workspaces,null)})
+                            DropdownMenuItem(text={Text("Privacy")},onClick={privacy=true;settings=false},leadingIcon={Icon(Icons.Rounded.PrivacyTip,null)})
+                        }
                     }
                 } else {
                     AliflixIconButton(onClick={session.setTextMode(!state.textMode);onStart()},modifier=Modifier.testTag("talk-chat-mode").semantics { stateDescription=if(state.textMode)"Text chat selected" else "Voice selected" }) {
@@ -423,14 +434,14 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text(if(recent)"Recent chats" else if(voices)"Voice" else "Privacy",Modifier.weight(1f),color=AliflixContentPrimary,fontSize=22.sp,fontWeight=FontWeight.SemiBold)
                     AliflixIconButton(onClick={recent=false;privacy=false;voices=false}) { Icon(Icons.Rounded.Close,"Close panel",tint=AliflixContentSecondary) }
-                    if(recent)AliflixIconButton(onClick={session.newChat();session.setTextMode(true);recent=false;onStart()}) { Icon(Icons.Rounded.AddComment,"New chat",tint=AliflixAccentSecondary) }
+                    if(recent)AliflixIconButton(onClick={if(duplex!=null){duplex.switchToLive();session.newChat();session.setTextMode(true);recent=false}else{session.newChat();session.setTextMode(true);recent=false;onStart()}}) { Icon(Icons.Rounded.AddComment,"New chat",tint=AliflixAccentSecondary) }
                 }
                 if(recent) {
                     if(syncStatus.isNotBlank())TextButton(onClick={session.history.refresh()}) { Text(syncStatus,color=AliflixContentTertiary,fontSize=11.sp) }
                     LazyColumn(Modifier.heightIn(max=440.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         items(chats,key={it.id}) { chat ->
                             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                                AliflixSurface(onClick={session.openChat(chat.id);recent=false},modifier=Modifier.weight(1f),shape=RoundedCornerShape(18.dp)) {
+                                AliflixSurface(onClick={if(duplex!=null)duplex.switchToLive();session.openChat(chat.id);recent=false},modifier=Modifier.weight(1f),shape=RoundedCornerShape(18.dp)) {
                                     Column(Modifier.padding(16.dp)) {
                                         Text(chat.title,color=AliflixContentPrimary,fontSize=15.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
                                         Text(android.text.format.DateUtils.getRelativeTimeSpanString(chat.updatedAt,System.currentTimeMillis(),60000).toString(),color=AliflixContentTertiary,fontSize=11.sp,modifier=Modifier.padding(top=5.dp))
@@ -441,7 +452,7 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                         }
                     }
                 } else if(voices) VOICES.forEach { voice ->
-                    TextButton(onClick={session.selectVoice(voice);voices=false},modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) { Text(voice,Modifier.weight(1f),color=AliflixContentPrimary);if(state.voice==voice)Icon(Icons.Rounded.Check,"Selected",tint=AliflixAccentSecondary) }
+                    TextButton(onClick={session.selectVoice(voice,reconnectLive=duplex==null);voices=false},modifier=Modifier.fillMaxWidth().heightIn(min=56.dp)) { Text(voice,Modifier.weight(1f),color=AliflixContentPrimary);if(state.voice==voice)Icon(Icons.Rounded.Check,"Selected",tint=AliflixAccentSecondary) }
                 } else {
                     Row(Modifier.fillMaxWidth().heightIn(min=60.dp),verticalAlignment=Alignment.CenterVertically) { Text("Keep history",Modifier.weight(1f),color=AliflixContentPrimary);AliflixLiquidToggle(state.keepHistory,session::setHistory) }
                     TextButton(onClick={deleteHistory=true},modifier=Modifier.heightIn(min=48.dp)) { Icon(Icons.Rounded.DeleteOutline,null);Spacer(Modifier.width(8.dp));Text("Delete history") }

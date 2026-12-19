@@ -1,4 +1,5 @@
 import { gemini4LiveRecommendationPicks, liveRecommendationPicks } from './fastRecommendations';
+import { groqFastPicks } from './groq';
 import { candidateEvidence } from "./askEvidence";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
@@ -31,7 +32,7 @@ const Taste = z
   })
   .strict();
 export const AskRequestSchema = RecommendationRequestSchema.and(
-  z.object({ library: z.array(Taste).max(80).default([]), candidateHints:z.array(z.object({title:z.string().trim().min(1).max(180),year:z.number().int().min(1870).max(2200)})).max(8).optional() }),
+  z.object({ library: z.array(Taste).max(80).default([]), candidateHints:z.array(z.object({title:z.string().trim().min(1).max(180),year:z.number().int().min(1870).max(2200)})).max(8).optional(), voiceFast:z.boolean().optional() }),
 );
 /** Explicit quotas keep negative feedback from crowding every Favorite out of
  * the bounded taste snapshot. Saved intent and playback remain separate roles. */
@@ -56,7 +57,7 @@ export const WebResearchSchema = z
 type AskRequest = z.infer<typeof AskRequestSchema>;
 // Equivalent legacy provider aliases share research. The actual Hydrogen
 // pipeline has its own result identity so older cached results cannot win.
-export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined});
+export const researchCacheIdentity=(request:AskRequest)=>({...request,requestId:undefined,cursor:undefined,aiModel:undefined,geminiModel:undefined,voiceFast:undefined});
 export const ASK_RESULT_CACHE_PREFIX = 'stable-results-v17:';
 const usesGemini4Live=(request:AskRequest)=>!request.candidateHints?.length;
 export function catalogueDiscoveryPlan(query: string) {
@@ -1123,7 +1124,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       let research:Research={evidence:[],cached:false,credits:0,retrievedAt:Date.now()};
       const webPromise=(needsWebGrounding&&this.env.TAVILY_API_KEY)?(async()=>{
         const searchQuery=[anchors.length?'Best '+(request.mediaType==='tv'?'TV series':'films')+' similar to '+canonicalAnchors.map(a=>'"'+a.title+'" '+a.year+(a.originalTitle!==a.title?' '+a.originalTitle:'')+' '+(a.creators||[]).join(' ')).join(' and '):query||'Excellent distinctive films and series',anchors.length?query:'',anchors.length?'same creator tone atmosphere strongest related recommendations with release years':request.mediaType==='tv'?'released TV series recommendations with release years':'released film recommendations titles and release years',!request.filters.minimumYear&&!request.filters.maximumYear?'best matches across decades, not upcoming releases':'',request.filters.includedGenres.join(' '),request.filters.minimumYear?'since '+request.filters.minimumYear:'',request.filters.maximumYear?'before '+request.filters.maximumYear:'',...request.filters.excludedTitles.slice(0,3).map(t=>'-"'+t+'"')].filter(Boolean).join(' ').slice(0,600);
-        const searchSignal=AbortSignal.any([signal,AbortSignal.timeout(recentRequested?1600:950)]);
+        const searchSignal=AbortSignal.any([signal,AbortSignal.timeout(recentRequested?1600:800)]);
         try{return await this.web({query:searchQuery,recent:false},searchSignal);}
         catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));return research;}
       })():Promise.resolve(research);
@@ -1145,7 +1146,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const published:RecommendationResult[]=[];
       const reasons=new Map<number,string>();
       const snapshot=()=>published.slice(0,Math.min(24,request.pageSize));
-      const lanes=Array.from({length:6},()=>Promise.resolve());
+      const lanes=Array.from({length:request.voiceFast?10:6},()=>Promise.resolve());
       const pending:Array<{pick:{title:string;year:number;id?:number;why?:string};index:number}>=[];
       let scheduled=false,batchNumber=0;
       const apply=(m:ResearchMedia|null,index:number)=>{
@@ -1163,6 +1164,19 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       };
       const flush=()=>{
         scheduled=false;
+        if(request.voiceFast){
+          while(pending.length){
+            const item=pending.shift()!,lane=batchNumber++%lanes.length;
+            lanes[lane]=lanes[lane].then(async()=>{
+              remaining(signal);
+              const shard=await digest([request.mediaType,item.pick.title,item.pick.year]);
+              const row=await this.env.ASK_RESEARCH.getByName('identity:'+shard).identity(request.mediaType,item.pick.title,item.pick.year,item.pick.id,Math.min(started+38000,Date.now()+4500),fastResolve).catch(()=>null);
+              apply(row,item.index);
+            });
+            void lanes[lane].catch(()=>{});
+          }
+          return;
+        }
         while(pending.length){
           // The first ranked identities should not wait for a slow search in
           // the same batch. The remaining lookups still share resolver calls.
@@ -1195,15 +1209,67 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
             sources:research.evidence.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
             catalogueConnections:relatedRows.slice(0,8).map(({title,year,why})=>({title,year,why}))};
           usage.pipeline=research.evidence.length?'tavily-gemini-4-live-tmdb':'gemini-4-live-tmdb';
-          const generation=await gemini4LiveRecommendationPicks(this.env,input,signal,(pick,index)=>{
-            streamedAny=true;
-            enqueue(pick,index);
-          });
-          picks=generation.picks;
-          usage.generationModel=generation.model;
-          usage.generationProject=generation.keySlot;
-          usage.geminiCalls=1;
-          if(!streamedAny)picks.forEach(enqueue);
+          if(request.voiceFast&&this.env.GROQ_API_KEY){
+            const groqController=new AbortController();
+            const geminiController=new AbortController();
+            const groqSignal=AbortSignal.any([signal,groqController.signal,AbortSignal.timeout(7_500)]);
+            const geminiSignal=AbortSignal.any([signal,geminiController.signal]);
+            let groqTimer:number|null=null;
+            const groqInput={
+              query,mode:request.mode,mediaType:request.mediaType,anchors:canonicalAnchors,
+              filters:effectiveFilters,favorites,count:input.count,
+              searchAnswer:research.answer?.slice(0,700),
+              sources:research.evidence.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
+              catalogueConnections:relatedRows.slice(0,8).map(({title,year,why})=>({title,year,why})),
+            };
+            const geminiTask=gemini4LiveRecommendationPicks(this.env,input,geminiSignal,(pick,index)=>{
+              streamedAny=true;
+              enqueue(pick,index);
+            }).then(res=>({kind:'gemini' as const,res}));
+            const groqTask=new Promise<{kind:'groq';picks:Array<{title:string;year:number;why:string}>}>((resolve,reject)=>{
+              const startGroq=()=>{
+                if(groqSignal.aborted){reject(groqSignal.reason??new Error('GROQ_ABORTED'));return;}
+                groqFastPicks(this.env,groqInput,groqSignal)
+                  .then(list=>list.length?resolve({kind:'groq',picks:list}):reject(new Error('GROQ_EMPTY')))
+                  .catch(reject);
+              };
+              groqTimer=setTimeout(startGroq,350);
+              groqSignal.addEventListener('abort',()=>{clearTimeout(groqTimer);reject(groqSignal.reason??new Error('GROQ_ABORTED'));},{once:true});
+            });
+            try {
+              const winner=await Promise.any([geminiTask,groqTask]);
+              if(winner.kind==='gemini'){
+                groqController.abort();
+                picks=winner.res.picks;
+                usage.generationModel=winner.res.model;
+                usage.generationProject=winner.res.keySlot;
+                usage.geminiCalls=1;
+                if(!streamedAny)picks.forEach(enqueue);
+              } else {
+                geminiController.abort();
+                picks=winner.picks;
+                usage.geminiCalls=0;
+                usage.gptCalls=1;
+                usage.generationModel='groq-gpt-oss-120b';
+                usage.pipeline=research.evidence.length?'tavily-groq-tmdb':'groq-tmdb';
+                picks.forEach(enqueue);
+              }
+            } finally {
+              clearTimeout(groqTimer);
+              groqController.abort();
+              geminiController.abort();
+            }
+          } else {
+            const generation=await gemini4LiveRecommendationPicks(this.env,input,signal,(pick,index)=>{
+              streamedAny=true;
+              enqueue(pick,index);
+            });
+            picks=generation.picks;
+            usage.generationModel=generation.model;
+            usage.generationProject=generation.keySlot;
+            usage.geminiCalls=1;
+            if(!streamedAny)picks.forEach(enqueue);
+          }
           if (input.count>=6 && picks.length<input.count) {
             const titleKey = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
             const seen = new Set(picks.map(pick=>titleKey(pick.title)));
@@ -1236,19 +1302,58 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       }
       catch(error){
         remaining(signal);
-        const relationships = relatedRows;
-        if (!relationships.length) {
-          const results = await catalogue;
-          if (!results?.length) throw error;
-          const elapsedMs = Date.now() - started;
-          return { results, cached: false, metrics: { ...usage, pipeline: 'tmdb-catalogue', elapsedMs, verified: results.length, accepted: results.length } };
+        if (!request.candidateHints?.length && this.env.GROQ_API_KEY) {
+          try {
+            const groqInput = {
+              query, mode: request.mode, mediaType: request.mediaType, anchors: canonicalAnchors,
+              filters: effectiveFilters, favorites, count: Math.min(24, request.pageSize),
+              searchAnswer: research.answer?.slice(0, 700),
+              catalogueConnections: relatedRows.slice(0, 8).map(({ title, year, why }) => ({ title, year, why })),
+            };
+            const fallbackPicks = await groqFastPicks(this.env, groqInput, AbortSignal.any([signal, AbortSignal.timeout(9_000)]));
+            if (fallbackPicks.length) {
+              picks = fallbackPicks;
+              usage.gptCalls = 1;
+              usage.generationModel = 'groq-gpt-oss-120b';
+              usage.pipeline = research.evidence.length ? 'tavily-groq-tmdb' : 'groq-tmdb';
+              picks.forEach(enqueue);
+              console.warn(JSON.stringify({ event: 'ask_groq_fallback_used', count: picks.length }));
+            }
+          } catch {
+            remaining(signal);
+          }
         }
-        picks=[];
-        usage.pipeline=research.evidence.length?'tavily-tmdb':'tmdb-related';
-        relationships.forEach((pick, index) => enqueue(pick, index));
-        console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:relationships.length}));
+        if (!picks.length) {
+          const relationships = relatedRows;
+          if (!relationships.length) {
+            const results = await catalogue;
+            if (!results?.length) throw error;
+            const elapsedMs = Date.now() - started;
+            return { results, cached: false, metrics: { ...usage, pipeline: 'tmdb-catalogue', elapsedMs, verified: results.length, accepted: results.length } };
+          }
+          picks=[];
+          usage.pipeline=research.evidence.length?'tavily-tmdb':'tmdb-related';
+          relationships.forEach((pick, index) => enqueue(pick, index));
+          console.warn(JSON.stringify({event:'ask_catalogue_relationship_recovery',count:relationships.length}));
+        }
       }
-      flush();await Promise.allSettled(lanes);
+      flush();
+      if(request.voiceFast){
+        const target=Math.min(request.pageSize,request.pageSize<=8?request.pageSize:8);
+        const softTarget=Math.min(request.pageSize,5);
+        const settleStart=Date.now();
+        const allDone=Promise.allSettled(lanes);
+        await new Promise<void>(resolve=>{
+          let finished=false;
+          const done=()=>{if(finished)return;finished=true;clearInterval(poll);resolve();};
+          allDone.then(done);
+          const poll=setInterval(()=>{
+            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=1_400&&matched.size>=softTarget))done();
+          },40);
+        });
+      } else {
+        await Promise.allSettled(lanes);
+      }
       if(!request.candidateHints?.length&&request.pageSize>=6&&matched.size<Math.min(request.pageSize,8)&&picks.length>0&&Date.now()-started<12_000){
         const titleKey=(title:string)=>title.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
         const seen=new Set(picks.map(p=>titleKey(p.title)));
@@ -1267,7 +1372,23 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
             enqueue(pick,picks.length);
             picks.push(pick);
           }
-          flush();await Promise.allSettled(lanes);
+          flush();
+      if(request.voiceFast){
+        const target=Math.min(request.pageSize,request.pageSize<=8?request.pageSize:8);
+        const softTarget=Math.min(request.pageSize,5);
+        const settleStart=Date.now();
+        const allDone=Promise.allSettled(lanes);
+        await new Promise<void>(resolve=>{
+          let finished=false;
+          const done=()=>{if(finished)return;finished=true;clearInterval(poll);resolve();};
+          allDone.then(done);
+          const poll=setInterval(()=>{
+            if(signal.aborted||matched.size>=target||(Date.now()-settleStart>=1_400&&matched.size>=softTarget))done();
+          },40);
+        });
+      } else {
+        await Promise.allSettled(lanes);
+      }
         }
       }
       usage.generated=picks.length;

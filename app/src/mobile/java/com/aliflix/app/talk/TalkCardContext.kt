@@ -44,8 +44,9 @@ internal data class TalkCardContext(
         val nameWithoutYear=if(exactName)name else name.replace(Regex("\\s*\\(?(?:18|19|20)\\d{2}\\)?$"),"")
         val matches=pool.filter{it.key==name||listOfNotNull(it.title,it.originalTitle).any{title->cardName(title)==cardName(nameWithoutYear)}}
             .filter{statedYear==0||it.year.toIntOrNull()==statedYear}
-        // The active recommendation wins over an older same-name edition.
-        return matches.take(1)
+        if(matches.isNotEmpty())return matches.take(1)
+        val yearFiltered=if(statedYear>0)pool.filter{it.year.toIntOrNull()==statedYear}else pool
+        return listOfNotNull(TalkTitleMatcher.matchBestCard(nameWithoutYear,yearFiltered,visible.map{it.key}.toSet(),group.map{it.key}.toSet()))
     }
     fun select(names: List<String>): List<TalkTitleCard> = names.flatMap { resolve(it) }.distinctBy { it.key }.take(16)
     fun snapshot(): org.json.JSONObject {
@@ -118,7 +119,7 @@ internal data class TalkCardContext(
             return visible.ifEmpty { group }.take(16)
         }
         if(explicitYear(question)==0&&Regex("(?i)\\b(?:it|its|this film|that film|this movie|that movie|this series|that series|that one|this one)\\b").containsMatchIn(question))return listOfNotNull(visible.singleOrNull())
-        return emptyList()
+        return TalkTitleMatcher.findFuzzyReferences(question,visible,group,known)
     }
     private fun explicitYear(question:String):Int {
         val withoutTitles=(visible+group+known).flatMap{listOfNotNull(it.title,it.originalTitle)}.distinct().sortedByDescending{it.length}

@@ -3,7 +3,6 @@ package com.aliflix.app.talk
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
@@ -17,16 +16,18 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.requiredSize
-import androidx.compose.ui.draw.alpha
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -35,20 +36,245 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aliflix.app.BuildConfig
+import com.aliflix.app.player.NetworkPlaybackProfile
+import com.aliflix.app.player.NetworkTier
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+
+internal class DuplexToolCoordinator {
+    private data class ActiveCall(
+        val callId: String,
+        val name: String,
+        val epoch: Long,
+        val job: Job,
+        val cancellableOnInterrupt: Boolean,
+    )
+
+    private val lock = Any()
+    private val active = LinkedHashMap<String, ActiveCall>()
+    private val cancelledIds = LinkedHashSet<String>()
+    @Volatile var epoch: Long = 0L
+        private set
+
+    val activeCount: Int
+        get() = synchronized(lock) { active.size }
+
+    fun begin(callId: String, name: String, cancellableOnInterrupt: Boolean, job: Job): Long = synchronized(lock) {
+        active[callId] = ActiveCall(callId, name, epoch, job, cancellableOnInterrupt)
+        epoch
+    }
+
+    fun onInterrupted(): List<String> {
+        val toCancel = mutableListOf<ActiveCall>()
+        synchronized(lock) {
+            epoch++
+            val iterator = active.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next().value
+                if (entry.cancellableOnInterrupt) {
+                    toCancel.add(entry)
+                    cancelledIds.add(entry.callId)
+                    iterator.remove()
+                }
+            }
+            while (cancelledIds.size > 64) cancelledIds.remove(cancelledIds.first())
+        }
+        toCancel.forEach { it.job.cancel() }
+        return toCancel.map { it.callId }
+    }
+
+    fun onToolCancelled(callIds: Collection<String>): List<String> {
+        val toCancel = mutableListOf<ActiveCall>()
+        synchronized(lock) {
+            for (id in callIds) {
+                if (id.isBlank()) continue
+                cancelledIds.add(id)
+                active.remove(id)?.let { toCancel.add(it) }
+            }
+            while (cancelledIds.size > 64) cancelledIds.remove(cancelledIds.first())
+        }
+        toCancel.forEach { it.job.cancel() }
+        return toCancel.map { it.callId }
+    }
+
+    fun shouldDeliverResult(callId: String, callEpoch: Long): Boolean = synchronized(lock) {
+        callEpoch == epoch && callId !in cancelledIds
+    }
+
+    fun finish(callId: String, job: Job): Int = synchronized(lock) {
+        if (active[callId]?.job === job) active.remove(callId)
+        active.size
+    }
+
+    fun cancelAll() {
+        val jobs = synchronized(lock) {
+            epoch++
+            val copy = active.values.map { it.job }
+            active.clear()
+            cancelledIds.clear()
+            copy
+        }
+        jobs.forEach { it.cancel() }
+    }
+
+    companion object {
+        private val READ_ONLY_TOOLS = setOf(
+            "recommendations",
+            "web_research",
+            "film_knowledge",
+            "title_facts",
+            "show_title_cards",
+            "viewing_context",
+            "aliflix_app",
+            "scene_recall",
+        )
+        private val READ_ONLY_APP_ACTIONS = setOf(
+            "scene_recall",
+            "scene_story",
+            "title_state",
+            "library_state",
+            "player_state",
+        )
+
+        fun isCancellableOnInterrupt(name: String, args: JSONObject): Boolean =
+            name in READ_ONLY_TOOLS ||
+                (name == "app_control" && args.optString("action") in READ_ONLY_APP_ACTIONS) ||
+                (name == "player_control" && args.optString("action") == "player_state")
+    }
+}
+
+internal class DuplexNavigationGuard {
+    @Volatile var epoch: Long = 0L
+        private set
+    @Volatile var lastUserText: String = ""
+        private set
+    @Volatile var lastUserTextAt: Long = 0L
+        private set
+    @Volatile var lastUserTextEpoch: Long = -1L
+        private set
+    @Volatile var pending: Pair<Long, () -> Unit>? = null
+    @Volatile var spokeAfterQueued: Boolean = false
+    var navJob: Job? = null
+
+    fun recordUserText(text: String, nowMs: Long) {
+        if (text.isBlank()) return
+        lastUserText = text
+        lastUserTextAt = nowMs
+        lastUserTextEpoch = epoch
+    }
+
+    fun freshUserText(nowMs: Long, maxAgeMs: Long = 30_000L): String =
+        if (lastUserTextEpoch == epoch && nowMs - lastUserTextAt <= maxAgeMs) lastUserText else ""
+
+    fun onInterrupted() {
+        epoch++
+        navJob?.cancel()
+        navJob = null
+        pending = null
+        spokeAfterQueued = false
+    }
+
+    fun clear() {
+        navJob?.cancel()
+        navJob = null
+        pending = null
+        spokeAfterQueued = false
+        lastUserText = ""
+        lastUserTextAt = 0L
+        lastUserTextEpoch = -1L
+    }
+}
+
+internal data class DuplexFallbackCommand(
+    val toolName: String,
+    val args: JSONObject,
+)
+
+internal fun duplexFallbackIntent(
+    userText: String,
+    hasActivePlayer: Boolean,
+    candidates: List<TalkTitleCard>,
+): DuplexFallbackCommand? {
+    val trimmed = userText.trim()
+    if (trimmed.length < 3) return null
+    val lower = trimmed.lowercase(Locale.ROOT)
+
+    if (hasActivePlayer) {
+        val negated = lower.contains("don't") || lower.contains("do not") || lower.contains("never ")
+        if (!negated) {
+            if (Regex("\\b(resume|unpause|continue watching|play again|start playing|keep playing|play the (movie|film|show|episode|video))\\b").containsMatchIn(lower)) {
+                return DuplexFallbackCommand("player_control", JSONObject().put("action", "resume"))
+            }
+            if (!lower.contains("unpause") && Regex("\\b(pause|pause the (movie|film|show|episode|video)|pause playback)\\b").containsMatchIn(lower)) {
+                return DuplexFallbackCommand("player_control", JSONObject().put("action", "pause"))
+            }
+            if (Regex("\\b(replay (that|the scene|last)|rewind)\\b").containsMatchIn(lower)) {
+                return DuplexFallbackCommand("player_control", JSONObject().put("action", "replay_scene"))
+            }
+        }
+    }
+
+    val openMatch = Regex(
+        "^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|go to|take me to|show me the page for|open the page for)\\s+(.+)$",
+        RegexOption.IGNORE_CASE,
+    ).find(trimmed)
+    if (openMatch != null) {
+        val rawTarget = openMatch.groupValues[1]
+            .trim()
+            .replace(
+                Regex("(?:\\s+(?:detail\\s+page|details\\s+page|title\\s+page|page|details|movie|film|show|series|for me|please))+[?.!,]*$", RegexOption.IGNORE_CASE),
+                "",
+            )
+            .trimEnd('.', '?', '!', ',', ' ')
+        if (rawTarget.length >= 2) {
+            val matched = candidates.firstOrNull { it.title.equals(rawTarget, ignoreCase = true) }
+                ?: TalkTitleMatcher.matchBestCard(rawTarget, candidates)
+            if (matched != null) {
+                return DuplexFallbackCommand(
+                    "app_control",
+                    JSONObject()
+                        .put("action", "open_title")
+                        .put("title", matched.title)
+                        .put("tmdbId", matched.id)
+                        .put("kind", matched.type.routeName),
+                )
+            }
+        }
+    }
+
+    val blockedDiscovery = Regex("\\b(favorites?|my list|watchlist|watched|history|earlier|what did|who said|logogram|scene|pause|resume|open)\\b")
+    if (!blockedDiscovery.containsMatchIn(lower)) {
+        val explicitDiscovery =
+            Regex("\\b(recommend|suggest|give me|find me|show me)\\b.*\\b(movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|mystery|action|romance|something to watch|like\\s+\\w+)\\b")
+                .containsMatchIn(lower) ||
+                Regex("\\b(movies?|films?|shows?|series)\\s+(like|similar to)\\b").containsMatchIn(lower)
+        if (explicitDiscovery) {
+            val mediaType = if (Regex("\\b(tv|show|shows|series|anime|sitcom|season|episode|kdrama)\\b").containsMatchIn(lower)) "tv" else "movie"
+            return DuplexFallbackCommand(
+                "recommendations",
+                JSONObject()
+                    .put("query", trimmed)
+                    .put("mediaType", mediaType),
+            )
+        }
+    }
+
+    return null
+}
 
 private const val DUPLEX_ORIGIN = "https://aliflix-duplex.invalid"
 private const val DUPLEX_PAGE = "$DUPLEX_ORIGIN/"
 
-private enum class DuplexState { Ready, Connecting, Connected, Permission, Audio, Network, Service, Ended }
+private enum class DuplexState { Ready, Connecting, Connected, Permission, Audio, Network, Reconnect, Service, Ended }
 
-/** WebRTC owns audio only. Both surfaces keep their existing orb and controls. */
+/** WebRTC owns full-duplex audio + tool events. Both surfaces keep their existing orb, cards, and controls. */
 internal fun duplexOrbPhase(
     switchingToLive: Boolean,
     connected: Boolean,
@@ -74,16 +300,24 @@ internal class DuplexAudio(
     val switchToLive: () -> Unit,
     val level: () -> Float = { 0f },
     val prosody: () -> TalkVoiceProsody = { TalkVoiceProsody.SILENT },
+    val userSpeaking: Boolean = false,
+    val toolRunning: Boolean = false,
+    val newChat: () -> Unit = {},
 ) {
-    fun presentation(live: TalkVoiceState) = TalkVoiceState(
-        phase = phase, muted = muted, microphoneReady = ready, voice = live.voice,
-        conversationId = live.conversationId,
+    fun presentation(live: TalkVoiceState) = live.copy(
+        phase = phase,
+        muted = muted,
+        microphoneReady = ready,
+        userSpeaking = userSpeaking,
+        sending = toolRunning,
+        answerComplete = !toolRunning,
     )
 }
 
 @Composable
 internal fun rememberDuplexAudio(
     answer: suspend (offer: String, previous: String?, rotate: Boolean) -> DuplexAnswerResult,
+    session: TalkVoiceSession? = null,
     onLiveMode: () -> Unit,
 ): DuplexAudio {
     val context = LocalContext.current
@@ -95,20 +329,30 @@ internal fun rememberDuplexAudio(
     var connectingJob by remember { mutableStateOf<Job?>(null) }
     var muted by remember { mutableStateOf(false) }
     var modelSpeaking by remember { mutableStateOf(false) }
+    var userSpeaking by remember { mutableStateOf(false) }
+    var activeTools by remember { mutableIntStateOf(0) }
     var switchingToLive by remember { mutableStateOf(false) }
     var duplexSessionId by remember { mutableStateOf<String?>(null) }
     var retryRotate by remember { mutableStateOf(false) }
+    var seamlessReconnect by remember { mutableStateOf(false) }
     var started by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var autoStarted by remember { mutableStateOf(false) }
     var recoveryAttempts by remember { mutableStateOf(0) }
     val levelRef = remember { AtomicReference(0f) }
+    val toolCoordinator = remember { DuplexToolCoordinator() }
+    val selectedVoice by (session?.state?.collectAsState() ?: remember { mutableStateOf(TalkVoiceState()) })
+    var connectedVoice by remember { mutableStateOf(selectedVoice.voice) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     fun end(next: DuplexState) {
         connectingJob?.cancel()
         connectingJob = null
+        toolCoordinator.cancelAll()
         connection?.stop()
         connection = null
         modelSpeaking = false
+        userSpeaking = false
+        activeTools = 0
         levelRef.set(0f)
         status = next
     }
@@ -118,13 +362,33 @@ internal fun rememberDuplexAudio(
         val previousSession = duplexSessionId
         val rotate = retryRotate && !previousSession.isNullOrBlank()
         retryRotate = false
+        seamlessReconnect = false
         modelSpeaking = false
+        userSpeaking = false
+        activeTools = 0
+        connectedVoice = selectedVoice.voice
         status = DuplexState.Connecting
         val view = WebView(context)
         val active = DuplexConnection(view)
         connection = active
+        val tier = NetworkPlaybackProfile.current(context).tier
+        val bitrate = when (tier) {
+            NetworkTier.SLOW -> 16_000
+            NetworkTier.MODERATE -> 24_000
+            NetworkTier.FAST -> 36_000
+        }
+        val ptime = if (tier == NetworkTier.SLOW) 40 else 20
+        val graceMs = when (tier) {
+            NetworkTier.SLOW -> 6_000
+            NetworkTier.MODERATE -> 4_500
+            NetworkTier.FAST -> 3_500
+        }
         active.start(page, object : DuplexBridge(view) {
             override val mutedAtStart = muted
+            override val targetBitrate = bitrate
+            override val targetPtime = ptime
+            override val disconnectGraceMs = graceMs
+
             override fun onOffer(sdp: String) {
                 if (connection !== active || connectingJob != null || sdp.length !in 64..16_384) return
                 connectingJob = scope.launch {
@@ -135,7 +399,10 @@ internal fun rememberDuplexAudio(
                     } catch (cancelled: CancellationException) {
                         if (connection === active) end(DuplexState.Service)
                         throw cancelled
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        if (BuildConfig.DEBUG) {
+                            session?.debugDuplexEvents?.add("offer_err:${error.javaClass.simpleName}:${error.message?.take(140)}")
+                        }
                         if (connection === active) {
                             duplexSessionId = null
                             end(DuplexState.Service)
@@ -149,8 +416,16 @@ internal fun rememberDuplexAudio(
                 when (value) {
                     "connected" -> {
                         retryRotate = false
+                        recoveryAttempts = 0
+                        active.enforceAudioRoute()
+                        mainHandler.postDelayed({ if (connection === active) active.enforceAudioRoute() }, 200L)
                         view.evaluateJavascript("mute($muted)", null)
                         status = DuplexState.Connected
+                    }
+                    "reconnect" -> {
+                        seamlessReconnect = true
+                        retryRotate = false
+                        end(DuplexState.Reconnect)
                     }
                     "permission" -> end(DuplexState.Permission)
                     "audio" -> end(DuplexState.Audio)
@@ -169,10 +444,104 @@ internal fun rememberDuplexAudio(
                 }
             }
 
+            override fun onAudioReady() {
+                if (connection !== active) return
+                active.enforceAudioRoute()
+                mainHandler.postDelayed({ if (connection === active) active.enforceAudioRoute() }, 200L)
+            }
+
             override fun onSpeaking(speaking: Boolean) {
                 if (connection !== active) return
                 modelSpeaking = speaking
                 if (!speaking) levelRef.set(0f)
+                session?.onDuplexSpeakingChanged(speaking)
+            }
+
+            override fun onTurnIdle() {
+                if (connection !== active) return
+                session?.onDuplexTurnIdle()
+            }
+
+            override fun onUserSpeaking(speaking: Boolean) {
+                if (connection !== active) return
+                userSpeaking = speaking
+            }
+
+            override fun onInterrupted() {
+                if (connection !== active) return
+                toolCoordinator.onInterrupted()
+                activeTools = toolCoordinator.activeCount
+                modelSpeaking = false
+                levelRef.set(0f)
+                session?.onDuplexInterrupted()
+            }
+
+            override fun onToolCancelled(ids: List<String>) {
+                if (connection !== active) return
+                toolCoordinator.onToolCancelled(ids)
+                activeTools = toolCoordinator.activeCount
+            }
+
+            override fun onTranscript(id: String, source: String, delta: String, stopped: Boolean) {
+                if (connection !== active) return
+                session?.recordDuplexTranscript(id, source, delta, stopped)
+            }
+
+            override fun onFunctionCall(callId: String, name: String, argsJson: String) {
+                if (connection !== active) return
+                val hostSession = session ?: run {
+                    val err = JSONObject().put("status", "unavailable").toString()
+                    view.evaluateJavascript(
+                        "sendFunctionResult(${JSONObject.quote(callId)}, ${JSONObject.quote(name)}, ${JSONObject.quote(err)}, true)",
+                        null,
+                    )
+                    return
+                }
+                val args = runCatching { JSONObject(argsJson) }.getOrElse { JSONObject() }
+                val cancellable = DuplexToolCoordinator.isCancellableOnInterrupt(name, args)
+                var callEpoch = toolCoordinator.epoch
+                val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    try {
+                        val (result, isError) = hostSession.executeDuplexTool(
+                            callId = callId,
+                            name = name,
+                            args = args,
+                            isStale = { connection !== active || !toolCoordinator.shouldDeliverResult(callId, callEpoch) },
+                        )
+                        if (connection === active && toolCoordinator.shouldDeliverResult(callId, callEpoch)) {
+                            view.evaluateJavascript(
+                                "sendFunctionResult(${JSONObject.quote(callId)}, ${JSONObject.quote(name)}, ${JSONObject.quote(result.toString())}, $isError)",
+                                null,
+                            )
+                        } else if (BuildConfig.DEBUG && connection === active) {
+                            hostSession.debugDuplexEvents.add("fn_drop:$name")
+                            while (hostSession.debugDuplexEvents.size > 80) hostSession.debugDuplexEvents.pollFirst()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (connection === active && toolCoordinator.shouldDeliverResult(callId, callEpoch)) {
+                            val err = JSONObject().put("status", "failed").put("error", error.javaClass.simpleName).toString()
+                            view.evaluateJavascript(
+                                "sendFunctionResult(${JSONObject.quote(callId)}, ${JSONObject.quote(name)}, ${JSONObject.quote(err)}, true)",
+                                null,
+                            )
+                        }
+                    } finally {
+                        val remaining = toolCoordinator.finish(callId, coroutineContext[Job]!!)
+                        if (connection === active) activeTools = remaining
+                    }
+                }
+                callEpoch = toolCoordinator.begin(callId, name, cancellable, job)
+                activeTools = toolCoordinator.activeCount
+                job.start()
+            }
+
+            override fun onDiagnostic(message: String) {
+                if (BuildConfig.DEBUG && session != null) {
+                    session.debugDuplexEvents.add("diag:${message.take(160)}")
+                    while (session.debugDuplexEvents.size > 80) session.debugDuplexEvents.pollFirst()
+                }
             }
 
             override fun onLevel(value: Float) {
@@ -213,6 +582,21 @@ internal fun rememberDuplexAudio(
         }
     }
 
+    // Reconnect seamlessly if the user switches voice while in Duplex mode.
+    LaunchedEffect(selectedVoice.voice, status, started) {
+        if (started && session != null && !switchingToLive && autoStarted &&
+            selectedVoice.voice != connectedVoice && status in setOf(DuplexState.Connected, DuplexState.Connecting)) {
+            delay(180)
+            if (selectedVoice.voice != connectedVoice && !switchingToLive) {
+                duplexSessionId = null
+                retryRotate = false
+                end(DuplexState.Reconnect)
+                TalkAudioLease.awaitOwnRelease(context)
+                startWithPermission()
+            }
+        }
+    }
+
     DisposableEffect(lifecycle) {
         val auth = FirebaseAuth.getInstance()
         var owner = auth.currentUser?.uid
@@ -227,6 +611,7 @@ internal fun rememberDuplexAudio(
                     started = false
                     switchingToLive = false
                     retryRotate = false
+                    seamlessReconnect = false
                     end(DuplexState.Ready)
                 }
                 else -> Unit
@@ -243,19 +628,30 @@ internal fun rememberDuplexAudio(
 
     LaunchedEffect(status) {
         when (status) {
-            DuplexState.Connecting -> { delay(25_000); retryRotate = true; end(DuplexState.Network) }
+            DuplexState.Connecting -> {
+                val timeoutMs = if (NetworkPlaybackProfile.current(context).tier == NetworkTier.SLOW) 32_000L else 25_000L
+                delay(timeoutMs)
+                retryRotate = true
+                end(DuplexState.Network)
+            }
             DuplexState.Connected -> { delay(20 * 60_000L); end(DuplexState.Ended) }
             else -> Unit
         }
     }
 
     LaunchedEffect(status, started) {
-        if (started && retryRotate && !switchingToLive && recoveryAttempts < 2 &&
-            (status == DuplexState.Network || status == DuplexState.Service)) {
-            recoveryAttempts++
-            delay(300L * recoveryAttempts)
-            TalkAudioLease.awaitOwnRelease(context)
-            startWithPermission()
+        if (started && !switchingToLive) {
+            if (status == DuplexState.Reconnect && seamlessReconnect) {
+                delay(220L)
+                TalkAudioLease.awaitOwnRelease(context)
+                startWithPermission()
+            } else if (retryRotate && recoveryAttempts < 2 &&
+                (status == DuplexState.Network || status == DuplexState.Service)) {
+                recoveryAttempts++
+                delay(300L * recoveryAttempts)
+                TalkAudioLease.awaitOwnRelease(context)
+                startWithPermission()
+            }
         }
     }
 
@@ -267,61 +663,128 @@ internal fun rememberDuplexAudio(
         }
     }
     val ready = status == DuplexState.Connected
-    val phase = duplexOrbPhase(
-        switchingToLive = switchingToLive,
-        connected = ready,
-        connecting = status == DuplexState.Connecting || (status == DuplexState.Ready && !autoStarted),
-        autoStarted = autoStarted,
-        modelSpeaking = modelSpeaking,
-        muted = muted,
-    )
+    val phase = when {
+        ready && activeTools > 0 && !modelSpeaking -> "Thinking"
+        else -> duplexOrbPhase(
+            switchingToLive = switchingToLive,
+            connected = ready,
+            connecting = status == DuplexState.Connecting || status == DuplexState.Reconnect || (status == DuplexState.Ready && !autoStarted),
+            autoStarted = autoStarted,
+            modelSpeaking = modelSpeaking,
+            muted = muted,
+        )
+    }
     val level: () -> Float = { if (ready) levelRef.get() else 0f }
     val prosody: () -> TalkVoiceProsody = {
         val rms = if (ready && modelSpeaking) levelRef.get() else 0f
         if (rms > 0.01f) TalkVoiceProsody(rms = rms, accent = (rms * 0.7f).coerceIn(0f, 1f)) else TalkVoiceProsody.SILENT
     }
-    return DuplexAudio(phase, muted, ready, toggleMute = {
-        muted = !muted
-        connection?.view?.evaluateJavascript("mute($muted)", null)
-    }, retry = {
-        recoveryAttempts = 0
-        startWithPermission()
-    }, switchToLive = ::switchToLive, level = level, prosody = prosody)
+    return DuplexAudio(
+        phase = phase,
+        muted = muted,
+        ready = ready,
+        toggleMute = {
+            muted = !muted
+            connection?.view?.evaluateJavascript("mute($muted)", null)
+        },
+        retry = {
+            recoveryAttempts = 0
+            startWithPermission()
+        },
+        switchToLive = ::switchToLive,
+        level = level,
+        prosody = prosody,
+        userSpeaking = ready && userSpeaking,
+        toolRunning = ready && activeTools > 0,
+        newChat = {
+            session?.clearDuplexChat()
+            duplexSessionId = null
+            retryRotate = false
+            seamlessReconnect = true
+            end(DuplexState.Reconnect)
+        },
+    )
 }
 
 private abstract class DuplexBridge(private val view: WebView) {
     abstract val mutedAtStart: Boolean
+    abstract val targetBitrate: Int
+    abstract val targetPtime: Int
+    abstract val disconnectGraceMs: Int
     @JavascriptInterface fun initiallyMuted() = mutedAtStart
+    @JavascriptInterface fun targetBitrate(): Int = targetBitrate
+    @JavascriptInterface fun targetPtime(): Int = targetPtime
+    @JavascriptInterface fun disconnectGraceMs(): Int = disconnectGraceMs
     abstract fun onOffer(sdp: String)
     abstract fun onStatus(value: String)
+    abstract fun onAudioReady()
     abstract fun onSpeaking(speaking: Boolean)
+    abstract fun onTurnIdle()
+    abstract fun onUserSpeaking(speaking: Boolean)
+    abstract fun onInterrupted()
+    abstract fun onToolCancelled(ids: List<String>)
+    abstract fun onTranscript(id: String, source: String, delta: String, stopped: Boolean)
+    abstract fun onFunctionCall(callId: String, name: String, argsJson: String)
+    abstract fun onDiagnostic(message: String)
     abstract fun onLevel(value: Float)
 
     @JavascriptInterface fun offer(value: String) { view.post { onOffer(value) } }
     @JavascriptInterface fun status(value: String) { view.post { onStatus(value) } }
+    @JavascriptInterface fun audioReady() { view.post { onAudioReady() } }
     @JavascriptInterface fun speaking(speaking: Boolean) { view.post { onSpeaking(speaking) } }
+    @JavascriptInterface fun turnIdle() { view.post { onTurnIdle() } }
+    @JavascriptInterface fun userSpeaking(speaking: Boolean) { view.post { onUserSpeaking(speaking) } }
+    @JavascriptInterface fun interrupted() { view.post { onInterrupted() } }
+    @JavascriptInterface fun toolCancelled(idsJson: String) {
+        val ids = runCatching {
+            val arr = JSONArray(idsJson)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+        }.getOrDefault(emptyList())
+        if (ids.isNotEmpty()) view.post { onToolCancelled(ids) }
+    }
+    @JavascriptInterface fun transcript(id: String, source: String, delta: String, stopped: Boolean) {
+        view.post { onTranscript(id, source, delta, stopped) }
+    }
+    @JavascriptInterface fun functionCall(callId: String, name: String, argsJson: String) {
+        view.post { onFunctionCall(callId, name, argsJson) }
+    }
+    @JavascriptInterface fun diagnostic(message: String) { view.post { onDiagnostic(message) } }
     @JavascriptInterface fun level(value: Float) { onLevel(value) }
 }
 
 private class DuplexConnection(val view: WebView) {
     private var stopped = false
-    private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var audioLease: TalkAudioLease? = null
+
+    fun enforceAudioRoute() {
+        if (stopped) return
+        audioLease?.reassertRoute()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     fun start(page: String, bridge: DuplexBridge, onFocusLoss: () -> Unit) {
-        val manager = view.context.getSystemService(AudioManager::class.java)
-        val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(talkAudioAttributes())
-            .setOnAudioFocusChangeListener({ change ->
-                if (!stopped && (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
+        val lease = TalkAudioLease(
+            context = view.context,
+            onFocus = { owner, change ->
+                if (!stopped && audioLease === owner &&
+                    (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
                     onFocusLoss()
                 }
-            }, Handler(Looper.getMainLooper()))
-            .build()
-        if (manager?.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            audioManager = manager
-            focusRequest = focus
+            },
+            onRoute = { _, _ -> },
+            onUnavailable = { owner ->
+                if (!stopped && audioLease === owner) onFocusLoss()
+            },
+            communication = true,
+        )
+        if (lease.reserve()) {
+            audioLease = lease
+            runCatching { lease.activate() }.onFailure {
+                lease.close()
+                audioLease = null
+            }
+        } else {
+            lease.close()
         }
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -357,17 +820,17 @@ private class DuplexConnection(val view: WebView) {
     fun stop() {
         if (stopped) return
         stopped = true
-        focusRequest?.let { request -> runCatching { audioManager?.abandonAudioFocusRequest(request) } }
-        focusRequest = null
-        audioManager = null
+        val lease = audioLease
+        audioLease = null
+        lease?.close()
         TalkAudioLease.markExternalRelease()
         // Let the page finish its DataChannel close after turning off the mic.
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+        Handler(Looper.getMainLooper()).postDelayed({
             (view.parent as? android.view.ViewGroup)?.removeView(view)
             view.removeJavascriptInterface("AliflixDuplex")
             view.onPause()
             view.destroy()
-        }, 120)
+        }, 220)
         view.evaluateJavascript("stop()", null)
     }
 }

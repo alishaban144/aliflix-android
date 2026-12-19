@@ -24,7 +24,7 @@ import {
   ServiceError,
   SimilarAnchorDocument,
 } from './types';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 export const GROQ_MODEL = 'openai/gpt-oss-120b';
@@ -435,6 +435,92 @@ export async function assessPremiseCandidatesWithGroq(
   ).assessments;
   return alignAssessmentsToCandidateOrder(assessments, candidates)
     .filter(assessment => validIndexes.has(assessment.index));
+}
+
+const GroqFastPicksSchema = z.object({
+  candidates: z.array(z.object({
+    title: z.string().trim().min(1).max(180),
+    year: z.number().int().min(1870).max(2200),
+    why: z.string().trim().min(1).max(180),
+  })).max(24),
+});
+
+const GroqFastPicksJsonSchema = {
+  type: 'OBJECT',
+  properties: {
+    candidates: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          year: { type: 'INTEGER' },
+          why: { type: 'STRING' },
+        },
+        required: ['title', 'year', 'why'],
+      },
+    },
+  },
+  required: ['candidates'],
+};
+
+/** Fast fallback curator using Groq when every Gemini 4 Live slot fails or times out. */
+export async function groqFastPicks(
+  env: RecommendationEnv,
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Array<{ title: string; year: number; why: string }>> {
+  if (!env.GROQ_API_KEY) {
+    throw new ServiceError('GROQ_NOT_CONFIGURED', 'Groq is not configured.', 503, false);
+  }
+  const count = Math.min(24, Math.max(1, Number(input.count) || 12));
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(9_000)]);
+  const response = await fetch(GROQ_API_URL, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${env.GROQ_API_KEY}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      messages: [{
+        role: 'user',
+        content:
+          "You are Aliflix's cinema and television curator. Return real, released films or TV series matching the complete viewer request (mediaType, tone, era, setting, exclusions). " +
+          'For Similar, prioritize closest creative/narrative/tonal matches and exclude anchors. Never repeat alreadySelected or excludedTitles. ' +
+          `Aim for at least ${count} distinct titles. Each item needs canonical title, integer release year, and a crisp spoiler-free 4-8 word hook in the viewer's language.\n\nInput JSON:\n${JSON.stringify({ ...input, requestedCount: count })}`,
+      }],
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'fast_picks',
+          strict: true,
+          schema: strictJsonSchema(GroqFastPicksJsonSchema),
+        },
+      },
+      reasoning_effort: 'low',
+      include_reasoning: false,
+      temperature: 0.6,
+      max_completion_tokens: Math.min(2_800, Math.max(900, count * 140)),
+    }),
+    signal: timeout,
+  });
+  if (!response.ok) {
+    throw new ServiceError('GROQ_UNAVAILABLE', 'Groq fallback unavailable.', 503, true);
+  }
+  const body = await response.json() as GroqChatCompletionResponse;
+  const content = body.choices?.[0]?.message?.content;
+  if (typeof content !== 'string') {
+    throw new ServiceError('GROQ_UNAVAILABLE', 'Groq returned empty picks.', 502, true);
+  }
+  const parsed = GroqFastPicksSchema.parse(JSON.parse(cleanJsonText(content)));
+  const seen = new Set<string>();
+  return parsed.candidates.filter(item => {
+    const key = `${item.title.toLowerCase()}:${item.year}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export async function assessSimilarCandidatesWithGroq(
