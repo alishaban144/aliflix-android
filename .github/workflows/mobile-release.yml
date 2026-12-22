@@ -251,6 +251,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          (yes | sdkmanager --licenses >/dev/null) || true
           sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - uses: reactivecircus/android-emulator-runner@v2
         with:
