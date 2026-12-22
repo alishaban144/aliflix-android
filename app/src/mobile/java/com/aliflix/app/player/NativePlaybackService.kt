@@ -171,7 +171,7 @@ class NativePlaybackService : MediaSessionService() {
                 .clearOverridesOfType(C.TRACK_TYPE_AUDIO).setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
                 .setOverrideForType(choice).build()
         }
-    }, { speechCapture.generation to speechCapture.decodedFrameCount }, { localPlayer.audioFormat }, ::saveAudioChoice) }
+    }, { speechCapture.generation to speechCapture.decodedFrameCount }, { localPlayer.audioFormat }, persist = ::saveAudioChoice) }
     private val captionTask = object : Runnable {
         override fun run() {
             if (releasing) return
@@ -244,7 +244,7 @@ class NativePlaybackService : MediaSessionService() {
                     val upstream = HlsPlaylistCompatDataSource(rawUpstream)
                     val current = request
                     if (current != null && current.referer == CineJoyNativeCatalog.REFERER)
-                        CineJoyManifestDataSource(upstream, current,
+                        CineJoyManifestDataSource(upstream, current.url, current.preferredVideoWidth, current.preferredVideoHeight,
                             adaptiveVideo = (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW,
                         ) else upstream
                     }

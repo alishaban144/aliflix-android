@@ -17,3 +17,5 @@ dependencyResolutionManagement {
 rootProject.name = "Aliflix"
 include(":app")
 include(":benchmark")
+
+include(":tv-link", ":tv")

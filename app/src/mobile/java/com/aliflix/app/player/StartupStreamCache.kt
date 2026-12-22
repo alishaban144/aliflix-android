@@ -63,7 +63,7 @@ internal object StartupStreamCache {
         val upstream = factory(context, DefaultDataSource.Factory(context, playlists))
         return androidx.media3.datasource.DataSource.Factory {
             val source = HlsPlaylistCompatDataSource(upstream.createDataSource())
-            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(source, request, adaptiveVideo = adaptiveVideo) else source
+            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(source, request.url, request.preferredVideoWidth, request.preferredVideoHeight, adaptiveVideo) else source
         }
     }
 

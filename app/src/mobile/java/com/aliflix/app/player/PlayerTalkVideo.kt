@@ -78,7 +78,7 @@ internal class PlayerTalkVideo(private val context: Context) {
                             DefaultDataSource(context, com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory().createDataSource())
                         else -> DefaultDataSource(context, playlists.createDataSource())
                     }
-                    if (!request.isLocalMedia && request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(upstream, request) else upstream
+                    if (!request.isLocalMedia && request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(upstream, request.url, request.preferredVideoWidth, request.preferredVideoHeight) else upstream
                 }
                 val factory = DefaultMediaSourceFactory(data)
                 FrameExtractor.Builder(context, item).setMediaSourceFactory(factory)

@@ -21,7 +21,7 @@ private val mediaSequenceRegex = Regex("""^#EXT-X-MEDIA-SEQUENCE\s*:\s*(\d+)""",
  * on encrypted initialization segments, whereas browser players implicitly derive the init IV from
  * `#EXT-X-MEDIA-SEQUENCE` while continuing to increment per-segment IVs afterwards.
  */
-internal fun normalizeHlsMediaPlaylist(playlist: String): String {
+fun normalizeHlsMediaPlaylist(playlist: String): String {
     val trimmed = playlist.trimStart()
     if (!trimmed.startsWith("#EXTM3U") ||
         trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
@@ -89,7 +89,7 @@ internal fun normalizeHlsMediaPlaylist(playlist: String): String {
 }
 
 @UnstableApi
-internal class HlsPlaylistCompatDataSource(
+class HlsPlaylistCompatDataSource(
     private val upstream: DataSource,
 ) : DataSource {
     private var buffered: ByteArrayInputStream? = null

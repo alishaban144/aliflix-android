@@ -3,7 +3,7 @@ package com.aliflix.app.player
 import java.net.URI
 
 /** The master alone is insufficient: CineJoy can return 200 for a playlist and 502 for its media. */
-internal object CineJoyHlsProbe {
+object CineJoyHlsProbe {
     data class Rendition(val url: String, val label: String, val default: Boolean)
     data class Video(val url: String, val width: Int, val height: Int, val codecs: String)
     data class Master(val audio: List<Rendition>, val video: List<Video>)

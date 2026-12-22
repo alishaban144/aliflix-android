@@ -16,7 +16,7 @@ import kotlin.math.ceil
 
 /** Repair only CineJoy's indexed VOD audio layout when a declared playlist returns 502. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class CineJoyAudioPlaylistDataSource(
+class CineJoyAudioPlaylistDataSource(
     private val upstream: DataSource,
     private val masterUrl: String,
     private val fetchFactory: DataSource.Factory,
@@ -61,7 +61,7 @@ internal class CineJoyAudioPlaylistDataSource(
     override fun close() { try { (repaired ?: upstream).close() } finally { repaired = null } }
 }
 
-internal object CineJoyAudioPlaylistRepair {
+object CineJoyAudioPlaylistRepair {
     private val playlist = Regex("(.*/hls/[^/]+/)audio_(\\d+)\\.m3u8")
     private val media = Regex("(.*/hls/[^/]+/)audio_(\\d+)_(init|\\d+)\\.html")
     private data class Template(val number: String, val init: String, val urls: List<String>, val durations: List<Double>) {
@@ -140,7 +140,7 @@ internal object CineJoyAudioPlaylistRepair {
 }
 
 /** Minimal bounded ISO-BMFF timing reader; no media samples are stored. */
-internal object AudioFragmentTiming {
+object AudioFragmentTiming {
     private data class Box(val type: String, val data: Int, val end: Int)
     private fun uint(bytes: ByteArray, offset: Int): Long {
         require(offset >= 0 && offset + 4 <= bytes.size)

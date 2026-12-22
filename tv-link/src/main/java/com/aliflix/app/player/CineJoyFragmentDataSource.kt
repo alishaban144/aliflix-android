@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Retry a failed CineJoy CDN fragment through a fresh cache key, retaining its byte range. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class CineJoyFragmentDataSource(
+class CineJoyFragmentDataSource(
     private val upstream: DataSource,
     private val masterUrl: String,
 ) : DataSource {

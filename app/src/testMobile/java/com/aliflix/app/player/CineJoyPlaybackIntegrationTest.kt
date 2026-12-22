@@ -73,7 +73,7 @@ class CineJoyPlaybackIntegrationTest {
                 override fun getUri(): Uri? = delegate?.uri
                 override fun close() { delegate?.close(); delegate = null }
                 override fun addTransferListener(listener: TransferListener) {}
-            }, request, adaptiveVideo = adaptiveVideo)
+            }, request.url, request.preferredVideoWidth, request.preferredVideoHeight, adaptiveVideo = adaptiveVideo)
         }
         val player = ExoPlayer.Builder(RuntimeEnvironment.getApplication(),
             androidx.media3.exoplayer.RenderersFactory { _, _, _, _, _ -> arrayOf(video, audio) })
@@ -144,7 +144,7 @@ class CineJoyPlaybackIntegrationTest {
         val saved = mutableListOf<String?>()
         val selection = NativeAudioSelection(f.player, { override ->
             f.player.trackSelectionParameters = f.player.trackSelectionParameters.buildUpon().setOverrideForType(override).build()
-        }, { 1L to decoded }, { decoder }) { _, label -> saved.add(label) }
+        }, { 1L to decoded }, { decoder }, elapsedRealtime = { 0L }) { _, label -> saved.add(label) }
         f.player.play()
         assertTrue(selection.select(next.mediaTrackGroup, 0))
         f.settle(); decoded++

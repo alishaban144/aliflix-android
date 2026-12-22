@@ -30,6 +30,7 @@ internal class NativeAudioSelection(
     private val apply: (TrackSelectionOverride) -> Unit,
     private val decoded: () -> Pair<Long, Long>,
     private val inputFormat: () -> Format?,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
     private val persist: (String?, String?) -> Unit,
 ) {
     private val mutable = MutableStateFlow(AudioSelectionState())
@@ -47,7 +48,7 @@ internal class NativeAudioSelection(
         if (choice == mapped) return true
         if (choice == null && selected() == mapped && player.playbackState == Player.STATE_READY) { mutable.value = AudioSelectionState(selected = nativeAudioKey(mapped.mediaTrackGroup.getFormat(mapped.trackIndices.first()))); return true }
         if (choice == null) previous = selected()
-        choice = mapped; started = SystemClock.elapsedRealtime(); baseline = decoded()
+        choice = mapped; started = elapsedRealtime(); baseline = decoded()
         mutable.value = AudioSelectionState(pending = nativeAudioKey(mapped.mediaTrackGroup.getFormat(mapped.trackIndices.first())),
             selected = mutable.value.selected)
         apply(mapped)
@@ -61,11 +62,11 @@ internal class NativeAudioSelection(
         val decoderMatches = inputFormat()?.let { nativeAudioDecoderMatches(format,it) } == true
         if (selected() == pending && player.playbackState == Player.STATE_READY &&
             (!player.playWhenReady || (decoderMatches && decodedNewAudio) ||
-                (decoderMatches && SystemClock.elapsedRealtime() - started >= 800))) {
+                (decoderMatches && elapsedRealtime() - started >= 800))) {
             persist(format.language, format.label); choice = null; previous = null
             mutable.value = AudioSelectionState(selected = nativeAudioKey(format)); return
         }
-        if (player.playerError != null || SystemClock.elapsedRealtime() - started >= 12000) {
+        if (player.playerError != null || elapsedRealtime() - started >= 12000) {
             val rollback = previous
             choice = null; previous = null
             if (rollback != null && player.currentTracks.groups.any { it.mediaTrackGroup == rollback.mediaTrackGroup }) apply(rollback)

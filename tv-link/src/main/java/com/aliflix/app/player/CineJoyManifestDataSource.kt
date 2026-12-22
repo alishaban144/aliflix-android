@@ -10,9 +10,11 @@ import java.io.ByteArrayInputStream
 
 /** Applied outside the byte cache: cached masters also respect this playback's video choice. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class CineJoyManifestDataSource(
+class CineJoyManifestDataSource(
     private val upstream: DataSource,
-    private val request: NativePlaybackRequest,
+    private val masterUrl: String,
+    private val preferredVideoWidth: Int,
+    private val preferredVideoHeight: Int,
     private val adaptiveVideo: Boolean = false,
 ) : DataSource {
     private var manifest: ByteArrayInputStream? = null
@@ -22,12 +24,12 @@ internal class CineJoyManifestDataSource(
     override fun addTransferListener(listener: TransferListener) = upstream.addTransferListener(listener)
 
     override fun open(dataSpec: DataSpec): Long {
-        if (dataSpec.uri.toString() != request.url || dataSpec.position != 0L) return upstream.open(dataSpec)
+        if (dataSpec.uri.toString() != masterUrl || dataSpec.position != 0L) return upstream.open(dataSpec)
         buffered = true
         manifestUri = dataSpec.uri
         val body = DataSourceInputStream(upstream, dataSpec).use { it.readBytes().toString(Charsets.UTF_8) }
         val bytes = (if (adaptiveVideo) CineJoyHlsProbe.adaptiveVideo(body)
-            else CineJoyHlsProbe.pinVideo(body, request.preferredVideoWidth, request.preferredVideoHeight))
+            else CineJoyHlsProbe.pinVideo(body, preferredVideoWidth, preferredVideoHeight))
             .toByteArray(Charsets.UTF_8)
         manifest = ByteArrayInputStream(bytes)
         return bytes.size.toLong()

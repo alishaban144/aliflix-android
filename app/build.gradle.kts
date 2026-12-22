@@ -5,8 +5,8 @@ plugins {
 }
 
 val compatibilityBridge = providers.gradleProperty("aliflix.mobileCompatBridge").orNull == "true"
-val mobileVersionCode = 330
-val mobileVersionName = "3.1.240"
+val mobileVersionCode = 331
+val mobileVersionName = "3.1.241"
 val recommendationBaseUrl = providers.gradleProperty("ALIFLIX_RECOMMENDATION_BASE_URL")
     .orElse("https://aliflix-recommendations.equable-equipment.workers.dev")
     .get()
@@ -171,6 +171,8 @@ tasks.withType<Test>().matching { it.name.startsWith("testMobile") }.configureEa
 }
 
 dependencies {
+    implementation(project(":tv-link"))
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     add("mobileImplementation", "com.squareup.okhttp3:okhttp:4.12.0")
     add("mobileImplementation", files("libs/webrtc-vad-2.0.10.aar"))
     add("mobileImplementation", "com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
