@@ -127,7 +127,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(f"at {self.tag} with reuse_run set to 123", (self.bundle / "summary").read_text())
 
     def test_manifests_keep_both_updater_routes(self):
-        for name in (release.MOBILE, release.BRIDGE, "native-parity.json"):
+        for name in (release.MOBILE, release.BRIDGE, release.TV, "native-parity.json"):
             (self.bundle / name).write_bytes(name.encode())
         with patch.dict(os.environ, {"REQUESTED_NOTES": self.notes}), \
                 patch.object(release, "upload_changed_assets"), patch.object(release, "verify_bundle"), \

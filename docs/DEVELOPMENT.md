@@ -31,6 +31,15 @@ For a debug install on a device that already has the signed production app, supp
 
 Phone CI uses [the emulator harness](../.github/scripts/test-phone-casting.sh). Many device tests need real streams, Cast, accounts, or voice input. Treat JVM tests and device compilation as separate evidence from end-to-end playback.
 
+## Aliflix TV
+
+The TV companion has its own package, `com.aliflix.tv`, and runs on Android 10 or later. Open it on the TV on the same local network as your phone. In Aliflix Settings, select **Link TV** and scan the TV QR. During a streaming movie or episode, select **More → Play on TV**. The TV resolves its own requests using the supplied media URL, provider headers, and selected playback settings. The phone pauses at the requested position while the TV prepares the stream, and resumes if the handoff fails. The TV remote handles play, pause, seek and Back independently. The phone can close without stopping playback. When external subtitles are present, open the TV controls with the D-pad and select **Sync subtitles**. The matching paused phone player can supply corrected cues while the TV continues playing.
+
+Build and test the TV companion with
+`bash gradlew :tv:assembleDebug :tv-link:testDebugUnitTest :tv:lintDebug`.
+With an Android TV emulator running, use `bash gradlew :tv:connectedDebugAndroidTest`.
+The TV device test uses a local fixture and verifies QR decoding, pinned TLS, one-time pairing, first-frame readiness, corrected subtitles and remote media keys.
+
 ## Recommendation Worker
 
 Use Node.js 24 and run `npm ci`, `npm run typecheck` and `npm test` from `recommendation-worker/`. The test configuration is `wrangler.test.jsonc`. Regenerate binding types with `npm run types` when changing the bindings. See `src/types.ts`, `src/talkProviders.ts`, and `wrangler.jsonc` for the current capability and credential requirements. Keep real credentials in local ignored files or deployment secrets.

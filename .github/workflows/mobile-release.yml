@@ -118,7 +118,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        apk: [aliflix-mobile.apk, aliflix-mobile-compat.apk]
+        apk: [aliflix-mobile.apk, aliflix-mobile-compat.apk, aliflix-tv.apk]
     env:
       RELEASE_APK: ${{ matrix.apk }}
     steps:
@@ -175,7 +175,7 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           (yes | sdkmanager --licenses >/dev/null) || true
           sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
-      - run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug
+      - run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :tv-link:testDebugUnitTest :tv:lintDebug
 
   playback-device-tests:
     name: Phone playback tests
@@ -230,6 +230,43 @@ jobs:
             .validation/network-state.txt
             .validation/instrumentation.txt
             .validation/ui-screenshots/
+
+  tv-device-tests:
+    name: Android 11 TV handoff tests
+    needs: prepare
+    if: ${{ !inputs.backend_only && !inputs.skip_device_tests && needs.prepare.outputs.reuse_run == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: android-tv
+          arch: x86
+          profile: tv_1080p
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash gradlew :tv:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tv-device-test-reports-api-30
+          path: |
+            tv/build/reports/androidTests/
+            tv/build/outputs/androidTest-results/
 
   worker:
     name: Validate or deploy Worker
@@ -293,13 +330,15 @@ jobs:
 
   verify-draft:
     name: Verify native parity and both updater manifests
-    needs: [prepare, package, android-checks, playback-device-tests]
+    needs: [prepare, package, android-checks, playback-device-tests, tv-device-tests]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' &&
       (needs.android-checks.result == 'success' ||
        (inputs.skip_tests && needs.android-checks.result == 'skipped')) &&
       (needs.playback-device-tests.result == 'success' ||
-       (inputs.skip_device_tests && needs.playback-device-tests.result == 'skipped'))
+       (inputs.skip_device_tests && needs.playback-device-tests.result == 'skipped')) &&
+      (needs.tv-device-tests.result == 'success' ||
+       (inputs.skip_device_tests && needs.tv-device-tests.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -320,8 +359,8 @@ jobs:
           REQUESTED_NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
-          gh release download "$RELEASE_TAG" --pattern aliflix-mobile.apk --pattern aliflix-mobile-compat.apk --dir release-bundle
-          (cd release-bundle && sha256sum --check aliflix-mobile.apk.sha256 aliflix-mobile-compat.apk.sha256)
+          gh release download "$RELEASE_TAG" --pattern aliflix-mobile.apk --pattern aliflix-mobile-compat.apk --pattern aliflix-tv.apk --dir release-bundle
+          (cd release-bundle && sha256sum --check aliflix-mobile.apk.sha256 aliflix-mobile-compat.apk.sha256 aliflix-tv.apk.sha256)
           gh release download v3.1.164 --pattern aliflix-mobile.apk --output baseline-mobile.apk
           python .github/scripts/verify-mobile-native.py baseline-mobile.apk release-bundle/aliflix-mobile.apk \
             --bridge release-bundle/aliflix-mobile-compat.apk --report release-bundle/native-parity.json

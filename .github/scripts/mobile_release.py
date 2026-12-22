@@ -14,9 +14,11 @@ WORKFLOW = ".github/workflows/mobile-release.yml"
 BUNDLE = Path("release-bundle")
 MOBILE = "aliflix-mobile.apk"
 BRIDGE = "aliflix-mobile-compat.apk"
+TV = "aliflix-tv.apk"
 ASSETS = (
     MOBILE,
     BRIDGE,
+    TV,
     "update-mobile-arm64.json",
     "update-mobile.json",
     "native-parity.json",
@@ -155,7 +157,7 @@ def open_draft():
 def upload_apk():
     tag, sha = source()
     apk = os.environ["RELEASE_APK"]
-    if apk not in (MOBILE, BRIDGE):
+    if apk not in (MOBILE, BRIDGE, TV):
         raise ValueError(f"Unexpected APK name: {apk}")
     release = require_draft(tag, sha)
     upload_changed_assets(release, tag, Path.cwd(), (apk,))
@@ -202,7 +204,7 @@ def make_bundle():
         "files": {file: f"sha256:{sha256(BUNDLE / file)}" for file in ASSETS},
         "notes_sha256": hashlib.sha256(notes.encode("utf-8")).hexdigest(),
     })
-    upload_changed_assets(release, tag, BUNDLE, ASSETS[2:])
+    upload_changed_assets(release, tag, BUNDLE, ASSETS[3:])
     command("gh", "release", "edit", tag, "--repo", repository(), "--title", f"Aliflix {name}",
             "--notes-file", str(BUNDLE / "release-notes.md"))
     verify_bundle()

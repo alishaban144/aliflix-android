@@ -40,7 +40,7 @@ jobs:
       - name: Install Android SDK packages
         run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Build, test, and lint mobile
-        run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :app:assembleMobileDebug
+        run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :app:assembleMobileDebug :tv-link:testDebugUnitTest :tv:lintDebug :tv:assembleDebug
 
   worker:
     runs-on: ubuntu-latest

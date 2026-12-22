@@ -33,6 +33,7 @@ GitHub Releases serves these assets under `releases/latest/download/`:
 | Asset | Consumers |
 | --- | --- |
 | `aliflix-mobile.apk` | ARM64 phones |
+| `aliflix-tv.apk` | Android TV companion (Android 10 and newer) |
 | `update-mobile-arm64.json` | Current updater, with minimum SDK, ABI, checksum, and APK size |
 | `aliflix-mobile-compat.apk` | Universal migration APK for older updater clients, version 3.1.175 / code 265 |
 | `update-mobile.json` | Legacy updater clients. Points at the universal migration APK. |
