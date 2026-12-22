@@ -550,6 +550,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private var germanPrepared: Pair<PlaybackSelection, NativePlaybackRequest>? = null
     private var germanWarmKey: String? = null
     private val surfaceOwner = java.util.UUID.randomUUID().toString()
+    private var tvHandoffRequestId: String? = null
+    private var resumeAfterTvFailure = false
+    private var tvCaptionWatch: Job? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller by mutableStateOf<MediaController?>(null)
     private var ui by mutableStateOf(NativePlayerUi())
@@ -788,6 +791,26 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         root.addView(ComposeView(this).apply {
             setContent { AliflixMobileTheme {
                 val playerSettings by settingsStore.settings.collectAsState()
+                var tvLinkVisible by remember { mutableStateOf(false) }
+                if (tvLinkVisible) com.aliflix.app.tv.TvLinkDialog(
+                    onDismiss = { tvLinkVisible = false }, playback = ::captureTvPlayback,
+                    onPreparing = {
+                        resumeAfterTvFailure = controller?.playWhenReady == true
+                        controller?.pause()
+                    },
+                    onTransferFailed = {
+                        if (resumeAfterTvFailure && tvHandoffRequestId == NativePlaybackService.activeRequestId)
+                            controller?.play()
+                        resumeAfterTvFailure = false
+                    },
+                    onStarted = {
+                        if (tvHandoffRequestId == NativePlaybackService.activeRequestId) {
+                            controller?.pause()
+                            resumeAfterTvFailure = false
+                            ui = ui.copy(message = "Playing on Aliflix TV")
+                        }
+                    },
+                )
                 if (showProviderVerification) providerVerification?.let { verification ->
                     SerienstreamVerificationDialog(verification.episodeUrl, verification.language, verification.playUrl, { embed ->
                         selection?.let { SerienstreamNativeCatalog.recordVerifiedEmbed(this@NativePlayerActivity, it, verification.language, embed) }
@@ -855,6 +878,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     onStop = ::stopPlayback,
                     onStopCast = {
                         controller?.sendCustomCommand(SessionCommand(NativePlaybackService.ACTION_STOP_CAST, Bundle.EMPTY), Bundle.EMPTY)
+                    },
+                    onPlayOnTv = {
+                        if (party.state.value.active) ui = ui.copy(message = "Leave Watch Together to play on TV")
+                        else tvLinkVisible = true
                     },
                     onWireless = {
                         if (party.state.value.active) ui = ui.copy(message = "Leave Watch Together to cast")
@@ -4071,6 +4098,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
 
     override fun onStart() {
         super.onStart()
+        tvCaptionWatch?.cancel()
+        tvCaptionWatch = lifecycleScope.launch {
+            com.aliflix.app.tv.watchTvCaptions(this@NativePlayerActivity, ::currentTvPayload, ::syncTvCaptionsAt)
+        }
         if(talkCreated)talkVoice.restoreRoutedConversation()
         com.aliflix.app.talk.TalkPlayerConnection.attach(this)
         startSubtitleRenderLoop()
@@ -4186,6 +4217,47 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
     }
 
+    private fun captureTvPlayback(): com.aliflix.tvlink.TvPlayback? {
+        val payload = currentTvPayload() ?: return null
+        tvHandoffRequestId = NativePlaybackService.activeRequestId
+        return payload
+    }
+
+    private fun currentTvPayload(): com.aliflix.tvlink.TvPlayback? {
+        val request = NativePlaybackService.activeRequest ?: return null
+        val player = controller ?: return null
+        if (!NativePlaybackService.playbackReady || sceneRange != null || ui.external || party.state.value.active) return null
+        val settings = settingsStore.settings.value
+        val vtt = activeSubtitleCuesJson?.let { renderSubtitleVtt(it, settings.subtitleDelaySeconds) }
+            ?: request.subtitlesVtt
+        val title = selection?.let { current ->
+            listOfNotNull(current.media.title,
+                current.episodeTitle?.takeIf { it.isNotBlank() } ?: if (current.media.type == com.aliflix.app.model.MediaType.TV)
+                    "S${current.seasonNumber} E${current.episodeNumber}" else null).joinToString(" · ")
+        } ?: request.title
+        return request.toTvPlayback(settings, player.currentPosition, title, player, vtt,
+            NativePlaybackService.embeddedSubtitlesActive)
+    }
+
+    private suspend fun syncTvCaptionsAt(positionMs: Long): com.aliflix.tvlink.TvPlayback? {
+        val active = NativePlaybackService.activeRequestId
+        val player = controller ?: return null
+        if (player.playWhenReady || !ui.audioSyncAvailable || currentTvPayload()?.subtitlesVtt.isNullOrBlank()) return null
+        if (audioSyncJob?.isActive != true) {
+            player.seekTo(positionMs.coerceAtLeast(0))
+            val positioned = withTimeoutOrNull(3_000) {
+                while (kotlin.math.abs(player.currentPosition - positionMs) > 1_500) delay(100)
+                true
+            } == true
+            if (!positioned || NativePlaybackService.activeRequestId != active) return null
+            syncWithAudio(waitForDialogue = false)
+        }
+        val job = audioSyncJob ?: return null
+        val completed = withTimeoutOrNull(75_000) { job.join(); true } ?: false
+        return if (completed && NativePlaybackService.activeRequestId == active && ui.audioSyncState == "Synced")
+            currentTvPayload() else null
+    }
+
     private fun openReceiverPicker() {
         if (isActiveLocalMedia()) return
         if (party.state.value.active) { ui = ui.copy(message = "Leave Watch Together to cast"); return }
@@ -4212,6 +4284,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         startService(Intent(this, NativePlaybackService::class.java).setAction(NativePlaybackService.ACTION_STOP)); finish()
     }
     override fun onStop() {
+        tvCaptionWatch?.cancel(); tvCaptionWatch = null
         cancelProviderTrial()
         talkPreparationJob?.cancel(); talkPreparationJob=null
         if (talkCreated) talkVoice.cancelPlayerPreparation()

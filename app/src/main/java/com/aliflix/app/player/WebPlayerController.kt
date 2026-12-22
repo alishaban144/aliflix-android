@@ -188,6 +188,7 @@ class WebPlayerController(
     private var activeSubtitleCuesJson: String? = null
     private var activeSubtitleDelaySeconds = 0.0
     private var activeSubtitleFontPercent = 100
+    private var tvPlaybackSpeed = 1f
     private var activeSubtitleLanguage = ""
     private var activeSubtitleLabel = "Aliflix"
     private val _loading = MutableStateFlow(false)
@@ -490,6 +491,20 @@ class WebPlayerController(
         }
     }
 
+    internal fun captureTvPlayback(): com.aliflix.tvlink.TvPlayback? {
+        val current = activeSelection ?: return null
+        val request = preparedNativeRequest(0L, (latestPositionSeconds * 1000).toLong()) ?: return null
+        val settings = (activity.application as com.aliflix.app.AliflixApplication).playerSettingsStore.settings.value
+        val title = listOfNotNull(current.media.title, current.episodeTitle?.takeIf { it.isNotBlank() }
+            ?: if (current.media.type == com.aliflix.app.model.MediaType.TV)
+                "S${current.seasonNumber} E${current.episodeNumber}" else null).joinToString(" · ")
+        return request.copy(subtitleLanguage = activeSubtitleLanguage,
+            subtitlesVtt = nativeSubtitlesVtt(activeSubtitleCuesJson, activeSubtitleDelaySeconds))
+            .toTvPlayback(settings.copy(subtitleFontSizeSp = subtitleFontSizeSpForPercent(activeSubtitleFontPercent),
+                playbackSpeed = tvPlaybackSpeed),
+                request.positionMs, title)
+    }
+
     fun openCastPicker() {
         val selection = activeSelection ?: return
         val view = webView ?: return
@@ -645,6 +660,7 @@ class WebPlayerController(
     fun setPlaybackSpeed(speed: Float) {
         val view = webView ?: return
         val clampedSpeed = speed.coerceIn(0.25f, 3.0f)
+        tvPlaybackSpeed = clampedSpeed
         val command = JSONObject()
             .put("type", "aliflix-speed")
             .put("speed", clampedSpeed.toDouble())

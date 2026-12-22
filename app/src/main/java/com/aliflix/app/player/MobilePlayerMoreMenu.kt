@@ -71,6 +71,7 @@ internal fun MobilePlayerMoreSheet(
     onOpenWirelessDisplay: (() -> Unit)? = null,
     castActive: Boolean = false,
     onCast: (() -> Unit)? = null,
+    onPlayOnTv: (() -> Unit)? = null,
     providers: List<StreamingSourceOption> = emptyList(),
     onSelectProvider: (PlaybackProvider) -> Unit = {},
     providerDiscovery: ProviderServerDiscovery = ProviderServerDiscovery(),
@@ -214,6 +215,9 @@ internal fun MobilePlayerMoreSheet(
                                     }
                                 }
                             }
+                        }
+                        onPlayOnTv?.let { action ->
+                            MoreOptionRow(Icons.Rounded.Tv, "Play on TV", "", onClick = { onDismiss(); action() })
                         }
                         onCast?.let { action ->
                             MoreOptionRow(Icons.Rounded.Cast, "Cast", if (castActive) "Connected" else "",

@@ -55,6 +55,8 @@ internal fun MobileSettingsDialog(
     val store = (LocalContext.current.applicationContext as AliflixApplication).playerSettingsStore
     val playerSettings by store.settings.collectAsState()
     val context = LocalContext.current
+    var tvLinkVisible by remember { mutableStateOf(false) }
+    if (tvLinkVisible) com.aliflix.app.tv.TvLinkDialog(onDismiss = { tvLinkVisible = false })
     var contactCard by remember { mutableStateOf(false) }
     var clearConfirmation by remember { mutableStateOf(false) }
     if (clearConfirmation) AlertDialog(
@@ -144,6 +146,10 @@ internal fun MobileSettingsDialog(
                                     }
                                 }
                             }
+                        }
+                        SettingsDivider()
+                        SettingsRow(Icons.Rounded.Tv, "Link TV", "", onClick = { tvLinkVisible = true }) {
+                            Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary)
                         }
                         SettingsDivider()
                         SettingsToggle(Icons.Rounded.SkipNext, "Play Next Episode", "", playerSettings.playNextEpisode, "settings-next-episode-switch", store::updatePlayNextEpisode)

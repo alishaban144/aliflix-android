@@ -279,6 +279,7 @@ internal fun NativePlayerScreen(
     onStop: () -> Unit = {},
     onStopCast: () -> Unit = {},
     onWireless: () -> Unit = {},
+    onPlayOnTv: (() -> Unit)? = null,
     onFit: (Boolean) -> Unit = {},
     onRotate: () -> Unit = {},
     onSubtitleSearch: () -> Unit = {},
@@ -1021,6 +1022,7 @@ internal fun NativePlayerScreen(
                 moreVisible = false
                 onWireless()
             }).takeIf { sceneRange == null },
+            onPlayOnTv = onPlayOnTv.takeIf { sceneRange == null && !state.external },
             castActive = state.external,
             onCast = ({
                 moreVisible = false

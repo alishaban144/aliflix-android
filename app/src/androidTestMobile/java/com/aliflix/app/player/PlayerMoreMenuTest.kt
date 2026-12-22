@@ -74,6 +74,22 @@ class PlayerMoreMenuTest {
         compose.onNodeWithTag("player-audio-boost-switch").assertIsOn()
     }
 
+    @Test fun playOnTvOpensHandoffFromMore() {
+        var opened = false
+        var dismissed = false
+        compose.setContent {
+            AliflixMobileTheme {
+                MobilePlayerMoreSheet(true, selection, emptyList(), false, null, {}, {}, {}, {}, { dismissed = true },
+                    onPlayOnTv = { opened = true })
+            }
+        }
+        compose.onNodeWithText("Play on TV").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(dismissed)
+            assertTrue(opened)
+        }
+    }
+
     private fun captureMenu(name: String) {
         compose.mainClock.advanceTimeBy(500)
         compose.waitForIdle()

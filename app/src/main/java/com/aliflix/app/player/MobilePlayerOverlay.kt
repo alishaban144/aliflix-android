@@ -80,6 +80,19 @@ internal fun MobilePlayerOverlay(
     var isScrubbing by remember { mutableStateOf(false) }
     var episodesSheetVisible by remember { mutableStateOf(false) }
     var moreSheetVisible by remember { mutableStateOf(false) }
+    var tvLinkVisible by remember(selection.key) { mutableStateOf(false) }
+    val tvContext = androidx.compose.ui.platform.LocalContext.current
+    val tvResumed = com.aliflix.app.ui.common.rememberMobileResumed()
+    LaunchedEffect(selection.key, controller, tvResumed) {
+        if (tvResumed) com.aliflix.app.tv.watchTvCaptions(tvContext, controller::captureTvPlayback)
+    }
+    var resumeAfterTvFailure by remember(selection.key) { mutableStateOf(false) }
+    if (tvLinkVisible) com.aliflix.app.tv.TvLinkDialog(
+        onDismiss = { tvLinkVisible = false }, playback = controller::captureTvPlayback,
+        onPreparing = { resumeAfterTvFailure = controller.isPlaying.value; controller.pause() },
+        onTransferFailed = { if (resumeAfterTvFailure) controller.play(); resumeAfterTvFailure = false },
+        onStarted = { resumeAfterTvFailure = false; controller.pause() },
+    )
     var interactionToken by remember { mutableIntStateOf(0) }
 
     val seekFeedback = remember { SeekFeedbackController() }
@@ -227,6 +240,7 @@ internal fun MobilePlayerOverlay(
                 controller.showProviderOptions()
                 interactionToken++
             },
+            onPlayOnTv = { tvLinkVisible = true },
             onDismiss = { moreSheetVisible = false },
         )
     }
