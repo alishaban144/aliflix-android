@@ -40,6 +40,7 @@ import com.aliflix.tvlink.*
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.util.concurrent.FutureTask
@@ -336,12 +337,17 @@ class TvActivity : ComponentActivity() {
                 if (pairedSecret != null) primary("Cancel") { showPairing = false; showHome() }
                 val code = TvEndpoint(address, TV_PORT, activeReceiver.fingerprint, pairingCode).encode()
                 val side = minOf(dp(218), resources.displayMetrics.heightPixels * 42 / 100)
-                val qr = QRCodeWriter().encode(code, BarcodeFormat.QR_CODE, 320, 320, mapOf(EncodeHintType.MARGIN to 4))
+                val qr = QRCodeWriter().encode(code, BarcodeFormat.QR_CODE, side, side, mapOf(
+                    EncodeHintType.MARGIN to 4,
+                    EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+                ))
                 val pixels = IntArray(qr.width * qr.height) { index ->
                     if (qr[index % qr.width, index / qr.width]) Color.BLACK else Color.WHITE
                 }
                 val image = ImageView(this).apply {
-                    setImageBitmap(Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888))
+                    setImageBitmap(Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888).apply {
+                        density = Bitmap.DENSITY_NONE
+                    })
                     contentDescription = "Aliflix TV pairing QR code"
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
