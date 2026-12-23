@@ -101,8 +101,10 @@ class HlsPlaylistCompatDataSource(
         upstream.addTransferListener(transferListener)
 
     override fun open(dataSpec: DataSpec): Long {
-        val upstreamLength = upstream.open(dataSpec)
+        // Mark open before delegating so close() always releases upstream even if open() throws
+        // mid-handshake (for example InterruptedIOException from Loader cancellation during seek).
         upstreamOpen = true
+        val upstreamLength = upstream.open(dataSpec)
         resolvedUri = upstream.uri ?: dataSpec.uri
         resolvedHeaders = upstream.responseHeaders
 

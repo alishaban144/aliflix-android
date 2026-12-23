@@ -109,4 +109,35 @@ class HlsPlaylistCompatTest {
         assertEquals(unencrypted, normalizeHlsMediaPlaylist(unencrypted))
         assertTrue(normalizeHlsMediaPlaylist("binary-bytes").startsWith("binary-bytes"))
     }
+
+    @Test
+    fun closesUpstreamWhenOpenThrows() {
+        var closedCount = 0
+        val failingUpstream = object : androidx.media3.datasource.DataSource {
+            private var open = false
+            override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) = Unit
+            override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                open = true
+                throw java.io.InterruptedIOException("thread interrupted")
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = -1
+            override fun getUri(): Uri? = null
+            override fun getResponseHeaders(): Map<String, List<String>> = emptyMap()
+            override fun close() {
+                if (open) {
+                    open = false
+                    closedCount++
+                }
+            }
+        }
+        val source = HlsPlaylistCompatDataSource(failingUpstream)
+        val spec = androidx.media3.datasource.DataSpec(Uri.parse("http://127.0.0.1/video.mkv"))
+        try {
+            source.open(spec)
+            throw AssertionError("Expected InterruptedIOException")
+        } catch (_: java.io.InterruptedIOException) {
+            source.close()
+        }
+        assertEquals(1, closedCount)
+    }
 }
