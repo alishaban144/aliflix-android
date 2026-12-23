@@ -33,11 +33,12 @@ GitHub Releases serves these assets under `releases/latest/download/`:
 | Asset | Consumers |
 | --- | --- |
 | `aliflix-mobile.apk` | ARM64 phones |
-| `aliflix-tv.apk` | Android TV companion (Android 10 and newer) |
+| `aliflix-tv.apk` | Aliflix Companion (Android TV 10 and newer) |
+| `update-tv.json` | Companion updater, with version, APK SHA-256, size and minimum SDK |
 | `update-mobile-arm64.json` | Current updater, with minimum SDK, ABI, checksum, and APK size |
 | `aliflix-mobile-compat.apk` | Universal migration APK for older updater clients, version 3.1.175 / code 265 |
 | `update-mobile.json` | Legacy updater clients. Points at the universal migration APK. |
 
-The workflow generates both manifests from the signed APKs. Keep these paths stable for installed clients. The bridge shares the app package and certificate with production. `-Paliflix.mobileCompatBridge=true` selects its version and universal native packaging.
+The workflow generates the three update manifests from the signed APKs. Increase the Companion version in `tv/build.gradle.kts` whenever publishing changes to the TV app. Keep these paths stable for installed clients. The bridge shares the app package and certificate with production. `-Paliflix.mobileCompatBridge=true` selects its version and universal native packaging.
 
 Production Gradle packaging accepts `ALIFLIX_KEYSTORE_FILE`, `ALIFLIX_KEYSTORE_PASSWORD`, `ALIFLIX_KEY_ALIAS`, and `ALIFLIX_KEY_PASSWORD`. CI restores the key from `ALIFLIX_KEYSTORE_BASE64`, verifies the established certificate on each APK, and checks package name, version, and minimum SDK. Native libraries and the original model are checked against the pinned release baseline.

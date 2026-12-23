@@ -38,6 +38,7 @@ class ReleaseTest(unittest.TestCase):
             "REQUESTED_NOTES": "",
         }))
         self.start(patch.object(release, "version", return_value=("3.1.210", 300)))
+        self.start(patch.object(release, "tv_version", return_value=("1.1.0", 2)))
         self.gh = self.start(patch.object(release, "release_for_tag", return_value=self.draft))
         self.shell = self.start(patch.object(release, "command", side_effect=self.command))
 
@@ -142,6 +143,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn("supportedAbis", bridge)
         self.assertTrue(bridge["apkUrl"].endswith(f"/{self.tag}/{release.BRIDGE}"))
         self.assertEqual(bridge["sha256"], release.sha256(self.bundle / release.BRIDGE))
+        companion = json.loads((self.bundle / "update-tv.json").read_text())
+        self.assertEqual(companion["versionCode"], 2)
+        self.assertEqual(companion["versionName"], "1.1.0")
+        self.assertEqual(companion["sha256"], release.sha256(self.bundle / release.TV))
+        self.assertTrue(companion["apkUrl"].endswith(f"/{self.tag}/{release.TV}"))
 
 
 if __name__ == "__main__":

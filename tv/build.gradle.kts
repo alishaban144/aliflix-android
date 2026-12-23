@@ -12,8 +12,8 @@ android {
         applicationId = "com.aliflix.tv"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("app/src/androidTestMobile/assets"))
@@ -49,6 +49,8 @@ dependencies {
     listOf("exoplayer", "exoplayer-hls", "session", "ui").forEach {
         implementation("androidx.media3:media3-$it:1.11.0")
     }
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250107")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
 }

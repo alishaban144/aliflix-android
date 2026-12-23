@@ -16,6 +16,9 @@ import com.aliflix.tvlink.TvCaptions
 internal class TvExternalCaptions(private val view: SubtitleView) {
     private var timeline = emptyList<CuesWithTiming>()
     private var active = emptyList<Cue>()
+    private var previousPositionUs = Long.MIN_VALUE
+    private var nextBoundaryUs = Long.MIN_VALUE
+    private var prefixEnd = LongArray(0)
     var settings: TvCaptions? = null
         private set
 
@@ -27,6 +30,13 @@ internal class TvExternalCaptions(private val view: SubtitleView) {
             WebvttParser().parse(bytes, 0, bytes.size, SubtitleParser.OutputOptions.allCues()) { parsed.add(it) }
         }
         timeline = parsed.sortedBy { it.startTimeUs }
+        var latestEnd = Long.MIN_VALUE
+        prefixEnd = LongArray(timeline.size) { i ->
+            latestEnd = maxOf(latestEnd, timeline[i].endTimeUs)
+            latestEnd
+        }
+        previousPositionUs = Long.MIN_VALUE
+        nextBoundaryUs = Long.MIN_VALUE
         settings = next
         active = emptyList()
         view.setCues(active)
@@ -47,8 +57,32 @@ internal class TvExternalCaptions(private val view: SubtitleView) {
 
     fun render(positionMs: Long) {
         val now = positionMs * 1_000
-        val cues = timeline.asSequence().takeWhile { it.startTimeUs <= now }
-            .filter { now < it.endTimeUs }.flatMap { it.cues.asSequence() }.toList()
+        if (now >= previousPositionUs && now < nextBoundaryUs) {
+            previousPositionUs = now
+            return
+        }
+        previousPositionUs = now
+        // Search the first prefix that could still contain a visible cue. Overlapping
+        // subtitle groups remain supported without scanning the entire movie each tick.
+        var left = 0
+        var right = prefixEnd.size
+        while (left < right) {
+            val middle = (left + right) ushr 1
+            if (prefixEnd[middle] <= now) left = middle + 1 else right = middle
+        }
+        val cues = ArrayList<Cue>()
+        nextBoundaryUs = Long.MAX_VALUE
+        for (index in left until timeline.size) {
+            val timed = timeline[index]
+            if (timed.startTimeUs > now) {
+                nextBoundaryUs = minOf(nextBoundaryUs, timed.startTimeUs)
+                break
+            }
+            if (timed.endTimeUs > now) {
+                cues.addAll(timed.cues)
+                nextBoundaryUs = minOf(nextBoundaryUs, timed.endTimeUs)
+            }
+        }
         if (cues != active) {
             active = cues
             view.setCues(cues)

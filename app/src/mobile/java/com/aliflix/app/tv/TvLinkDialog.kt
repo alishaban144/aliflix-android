@@ -81,7 +81,7 @@ private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = wi
                 "unlinked" -> error("The TV was unlinked. Scan its QR code again.")
                 "error" -> error("The TV could not open this stream. Try another streaming source.")
                 "ready" -> Unit
-                else -> error("The TV is unavailable. Open Aliflix TV and try again.")
+                else -> error("The TV is unavailable. Open Aliflix Companion and try again.")
             }
             startRequested = true
             val result = try { exchange("start") } catch (_: java.io.IOException) { exchange("status") }
@@ -141,7 +141,7 @@ internal fun TvLinkDialog(
                 latestFailed()
                 busy = false
                 message = if (error is IllegalStateException) error.message else
-                    "Couldn't reach the TV. Keep Aliflix TV open and connect both devices to the same network."
+                    "Couldn't reach the TV. Keep Aliflix Companion open and connect both devices to the same network."
             }
         }
     }
@@ -150,7 +150,7 @@ internal fun TvLinkDialog(
         val raw = result.contents ?: return@rememberLauncherForActivityResult
         val endpoint = runCatching { TvEndpoint.parse(raw) }.getOrNull()
         if (endpoint == null) {
-            message = "Scan the QR code displayed by Aliflix TV."
+            message = "Scan the QR code displayed by Aliflix Companion."
             return@rememberLauncherForActivityResult
         }
         busy = true
@@ -179,7 +179,7 @@ internal fun TvLinkDialog(
 
     fun scan() {
         scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            .setPrompt("Scan the Aliflix TV QR code").setBeepEnabled(false).setOrientationLocked(false))
+            .setPrompt("Scan the Aliflix Companion QR code").setBeepEnabled(false).setOrientationLocked(false))
     }
 
     var pendingScan by remember { mutableStateOf(false) }
@@ -202,8 +202,8 @@ internal fun TvLinkDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (busy) CircularProgressIndicator(Modifier.size(24.dp))
-                Text(message ?: if (linked != null) "Aliflix TV is linked." else
-                    "Open Aliflix TV on the same Wi-Fi or home network, then scan its QR code.")
+                Text(message ?: if (linked != null) "Aliflix Companion is linked." else
+                    "Open Aliflix Companion on the same Wi-Fi or home network, then scan its QR code.")
                 if (!busy && linked != null) {
                     TextButton(onClick = { withNetworkAccess(true) }) { Text("Scan another TV") }
                     if (!playing) TextButton(onClick = {

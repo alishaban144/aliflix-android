@@ -175,7 +175,7 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           (yes | sdkmanager --licenses >/dev/null) || true
           sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
-      - run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :tv-link:testDebugUnitTest :tv:lintDebug
+      - run: bash gradlew :app:testMobileDebugUnitTest :app:lintMobileDebug :tv-link:testDebugUnitTest :tv:testDebugUnitTest :tv:lintDebug
 
   playback-device-tests:
     name: Phone playback tests

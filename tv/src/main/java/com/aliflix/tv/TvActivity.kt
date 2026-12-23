@@ -49,6 +49,13 @@ class TvActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("tv-link", MODE_PRIVATE) }
     private lateinit var root: FrameLayout
+    private lateinit var updater: TvUpdater
+    private var updateButton: Button? = null
+    private var updateDetail: TextView? = null
+    private var initialUpdateChecked = false
+    private var launchComplete = false
+    private var launchView: TvLaunchView? = null
+    private var lastControlUpdate = 0L
     private var receiver: TvReceiver? = null
     private var pairedSecret: String? = null
     private var pairingCode = ""
@@ -88,8 +95,12 @@ class TvActivity : ComponentActivity() {
                     syncStatus = "Open this title in Aliflix on your phone to sync."
                 }
             }
-            updatePlaybackControls()
-            main.postDelayed(this, 80)
+            val now = SystemClock.elapsedRealtime()
+            if (remoteControls?.visibility == View.VISIBLE && now - lastControlUpdate >= 250) {
+                lastControlUpdate = now
+                updatePlaybackControls()
+            }
+            main.postDelayed(this, 100)
         }
     }
     @Volatile private var foreground = false
@@ -100,8 +111,9 @@ class TvActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        root = FrameLayout(this).apply { setBackgroundColor(Color.rgb(16, 16, 24)) }
+        root = FrameLayout(this).apply { setBackgroundColor(TvStyle.background) }
         setContentView(root)
+        updater = TvUpdater(this) { refreshUpdateControls(it) }
         onBackPressedDispatcher.addCallback(this) {
             if (remoteControls?.visibility == View.VISIBLE) hidePlaybackControls()
             else if (current != null) { releasePlayback(); showHome() } else finish()
@@ -113,8 +125,45 @@ class TvActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+        if (!launchComplete) {
+            val splash = TvLaunchView(this) {
+                if (foreground && !isDestroyed && !launchComplete) {
+                    launchComplete = true
+                    launchView?.let(root::removeView)
+                    launchView = null
+                    beginHome()
+                }
+            }
+            launchView = splash
+            root.addView(splash, FrameLayout.LayoutParams(-1, -1))
+        } else beginHome()
+    }
+
+    private fun beginHome() {
         startReceiver()
         main.post(tick)
+        if (!initialUpdateChecked) {
+            initialUpdateChecked = true
+            updater.check()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::updater.isInitialized) updater.onResume(::startActivity)
+    }
+
+    override fun onDestroy() {
+        if (::updater.isInitialized) updater.close()
+        super.onDestroy()
+    }
+
+    private fun refreshUpdateControls(state: TvUpdateUi) {
+        updateButton?.apply {
+            text = state.action
+            isEnabled = !state.busy
+        }
+        updateDetail?.text = state.detail
     }
 
     private fun startReceiver() {
@@ -146,6 +195,8 @@ class TvActivity : ComponentActivity() {
 
     override fun onStop() {
         foreground = false
+        launchView?.let(root::removeView)
+        launchView = null
         receiverGeneration++
         main.removeCallbacks(tick)
         receiver?.close()
@@ -181,25 +232,7 @@ class TvActivity : ComponentActivity() {
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
 
-    private fun action(text: String, click: () -> Unit): Button = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 17f
-        setTextColor(Color.WHITE)
-        minHeight = dp(48)
-        background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), buttonShape(Color.rgb(104, 76, 195), Color.WHITE))
-            addState(intArrayOf(), buttonShape(Color.rgb(47, 42, 64), Color.rgb(88, 81, 113)))
-        }
-        setPadding(dp(24), dp(10), dp(24), dp(10))
-        setOnClickListener { click() }
-    }
-
-    private fun buttonShape(fill: Int, stroke: Int) = GradientDrawable().apply {
-        setColor(fill)
-        cornerRadius = dp(12).toFloat()
-        setStroke(dp(2), stroke)
-    }
+    private fun action(text: String, click: () -> Unit) = TvStyle.button(this, text, click)
 
     private fun column() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -216,61 +249,136 @@ class TvActivity : ComponentActivity() {
         currentState = "idle"
         val address = localAddress()
         lastAddress = address
-        val content = column()
-        root.addView(content, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
-        add(content, label("Aliflix TV", 34f, Color.rgb(188, 165, 255), true), 0)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(42), dp(28), dp(42), dp(26))
+        }
+        root.addView(content, FrameLayout.LayoutParams(-1, -1))
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val mark = ImageView(this).apply {
+            setImageResource(R.drawable.aliflix_logo)
+            contentDescription = null
+        }
+        header.addView(mark, LinearLayout.LayoutParams(dp(54), dp(54)))
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        brand.addView(TvStyle.text(this, "Aliflix", 27f, true))
+        brand.addView(TvStyle.text(this, "COMPANION", 12f, true, TvStyle.purple).apply { letterSpacing = .18f })
+        header.addView(brand, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+        val updateColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        updateButton = action("Check for updates") { updater.activate(::startActivity) }.apply { textSize = 15f }
+        updateDetail = TvStyle.text(this, "", 12f, color = TvStyle.secondary).apply {
+            gravity = Gravity.END
+            maxLines = 2
+            maxWidth = dp(340)
+        }
+        updateColumn.addView(updateButton, LinearLayout.LayoutParams(-2, -2))
+        updateColumn.addView(updateDetail, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(5) })
+        header.addView(updateColumn, LinearLayout.LayoutParams(-2, -2))
+        content.addView(header, LinearLayout.LayoutParams(-1, -2))
+        refreshUpdateControls(updater.state)
+
+        val body = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        content.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(18), dp(26), dp(18))
+        }
+        body.addView(left, LinearLayout.LayoutParams(0, -1, 1.15f))
+        fun heading(value: String) {
+            left.addView(TvStyle.text(this, value, 34f, true).apply { maxLines = 2 })
+        }
+        fun copy(value: String, gap: Int = 12) {
+            left.addView(TvStyle.text(this, value, 19f, color = TvStyle.secondary),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(gap) })
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun primary(title: String, click: () -> Unit): Button {
+            val button = action(title, click)
+            actions.addView(button, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            return button
+        }
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(22), dp(20), dp(22), dp(20))
+            background = TvStyle.surface(this@TvActivity)
+        }
+        body.addView(right, LinearLayout.LayoutParams(0, -1, .9f).apply { topMargin = dp(18); bottomMargin = dp(18) })
         val activeReceiver = receiver
+        val focusTarget: Button
         when {
             activeReceiver == null && receiverFailure -> {
-                add(content, label("Could not start TV link", 22f))
-                val retry = action("Retry") { startReceiver() }
-                add(content, retry); retry.requestFocus()
+                heading("Link unavailable")
+                copy("Try starting the Companion again.")
+                focusTarget = primary("Retry") { startReceiver() }
             }
             activeReceiver == null -> {
-                add(content, label("Starting TV link...", 20f))
-                add(content, action("Close") { finish() }).also { content.getChildAt(content.childCount - 1).requestFocus() }
+                heading("Getting ready")
+                copy("Starting your Companion…")
+                focusTarget = primary("Close") { finish() }
             }
             address == null -> {
-                add(content, label("Connect the TV to Wi-Fi or Ethernet", 22f))
-                add(content, label("Use the same network as your phone.", 17f))
-                add(content, action("Retry") { showHome() })
-                content.getChildAt(content.childCount - 1).requestFocus()
+                heading("Connect to your network")
+                copy("Use Wi-Fi or Ethernet on the same network as your phone.")
+                focusTarget = primary("Retry") { showHome() }
             }
             showPairing -> {
                 if (SystemClock.elapsedRealtime() >= pairingExpires) {
                     pairingCode = tvSecret()
                     pairingExpires = SystemClock.elapsedRealtime() + 5 * 60_000
                 }
-                add(content, label("Link your phone", 22f, bold = true))
+                heading("Link your phone")
+                copy("Open Aliflix on your phone.")
+                copy("Settings  →  Link TV  →  Scan QR code", 14)
+                copy("Keep both devices on the same network.", 12)
+                focusTarget = primary("Refresh code") { pairingExpires = 0; showHome() }
+                if (pairedSecret != null) primary("Cancel") { showPairing = false; showHome() }
                 val code = TvEndpoint(address, TV_PORT, activeReceiver.fingerprint, pairingCode).encode()
-                val side = minOf(dp(225), resources.displayMetrics.heightPixels / 2)
-                val qr = QRCodeWriter().encode(code, BarcodeFormat.QR_CODE, side, side, mapOf(EncodeHintType.MARGIN to 4))
+                val side = minOf(dp(218), resources.displayMetrics.heightPixels * 42 / 100)
+                val qr = QRCodeWriter().encode(code, BarcodeFormat.QR_CODE, 320, 320, mapOf(EncodeHintType.MARGIN to 4))
                 val pixels = IntArray(qr.width * qr.height) { index ->
                     if (qr[index % qr.width, index / qr.width]) Color.BLACK else Color.WHITE
                 }
                 val image = ImageView(this).apply {
                     setImageBitmap(Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888))
                     contentDescription = "Aliflix TV pairing QR code"
+                    scaleType = ImageView.ScaleType.FIT_CENTER
                 }
-                content.addView(image, LinearLayout.LayoutParams(side, side).apply { topMargin = dp(10) })
-                add(content, label("Aliflix on your phone  ·  Settings  ·  Link TV", 17f), 10)
-                val button = action(if (pairedSecret == null) "Refresh code" else "Cancel") {
-                    if (pairedSecret == null) pairingExpires = 0 else showPairing = false
-                    showHome()
-                }
-                add(content, button, 12); button.requestFocus()
+                right.addView(image, LinearLayout.LayoutParams(side, side))
+                right.addView(TvStyle.text(this, "Scan with Aliflix", 15f, true, TvStyle.purple),
+                    LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(14) })
             }
             else -> {
-                add(content, label("Phone linked", 26f, bold = true), 20)
-                add(content, label("Choose a movie or episode on your phone, then Play on TV.", 18f))
-                val link = action("Link another phone") { showPairing = true; pairingExpires = 0; showHome() }
-                add(content, link, 24); link.requestFocus()
-                add(content, action("Unlink phone") {
+                heading("Ready to play")
+                copy("Choose a movie or episode on your phone, then select Play on TV from More.")
+                copy("You can lock or close your phone after playback starts.")
+                focusTarget = primary("Link another phone") { showPairing = true; pairingExpires = 0; showHome() }
+                primary("Unlink phone") {
                     pairedSecret = null; prefs.edit().remove("secret").apply()
                     showPairing = true; pairingExpires = 0; showHome()
-                })
+                }
+                right.addView(TvStyle.text(this, "✓", 38f, true, Color.rgb(147, 220, 182)).apply {
+                    gravity = Gravity.CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(dp(74), dp(74)).apply { bottomMargin = dp(12) })
+                right.addView(TvStyle.text(this, "Phone linked", 23f, true, Color.rgb(147, 220, 182)).apply {
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(-1, -2))
+                right.addView(TvStyle.text(this, "Waiting for playback", 16f, color = TvStyle.secondary),
+                    LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
             }
         }
+        if (right.childCount == 0) {
+            right.addView(ImageView(this).apply {
+                setImageResource(R.drawable.aliflix_logo)
+                contentDescription = null
+            }, LinearLayout.LayoutParams(dp(152), dp(152)))
+        }
+        left.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+        updateButton?.nextFocusDownId = focusTarget.id
+        focusTarget.nextFocusUpId = updateButton?.id ?: View.NO_ID
+        focusTarget.requestFocus()
     }
 
     private fun onCommand(message: JSONObject): JSONObject {
@@ -374,6 +482,7 @@ class TvActivity : ComponentActivity() {
         current = payload; currentId = id; currentState = "preparing"
         firstFrame = false; appliedTracks = false; started = false
         root.removeAllViews()
+        updateButton = null; updateDetail = null
         val nativeView = PlayerView(this).apply {
             useController = false
             resizeMode = if (payload.zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT

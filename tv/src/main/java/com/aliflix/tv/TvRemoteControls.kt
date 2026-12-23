@@ -7,7 +7,6 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.StateListDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -29,7 +28,7 @@ internal class TvRemoteControls(
     private val time = text("", 15f)
     private val status = text("", 15f)
     private val seek = SeekBar(context)
-    private val controls = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+    private val controls = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL }
     private val playButton: Button
     private val syncButton: Button
 
@@ -57,10 +56,11 @@ internal class TvRemoteControls(
             override fun onStopTrackingTouch(view: SeekBar) = Unit
         })
         addView(seek, LayoutParams(-1, dp(36)))
+        time.gravity = Gravity.END
         addView(time, LayoutParams(-1, -2))
-        val rewind = button("−15s") { seekBy(-15_000) }
+        val rewind = button("−15 s") { seekBy(-15_000) }.apply { contentDescription = "Back 15 seconds" }
         playButton = button("Pause") { if (player.playWhenReady) player.pause() else player.play() }
-        val forward = button("+15s") { seekBy(15_000) }
+        val forward = button("+15 s") { seekBy(15_000) }.apply { contentDescription = "Forward 15 seconds" }
         syncButton = button("Sync subtitles", onSync)
         listOf(rewind, playButton, forward, syncButton).forEach {
             controls.addView(it, LayoutParams(-2, dp(48)).apply { marginEnd = dp(12) })
@@ -76,18 +76,12 @@ internal class TvRemoteControls(
         text = value; textSize = size; setTextColor(Color.WHITE)
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
-    private fun button(label: String, action: () -> Unit) = Button(context).apply {
-        text = label; isAllCaps = false; textSize = 16f; setTextColor(Color.WHITE)
-        setPadding(dp(18), 0, dp(18), 0)
-        background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), shape(Color.rgb(104, 76, 195), Color.WHITE))
-            addState(intArrayOf(), shape(Color.rgb(47, 42, 64), Color.rgb(88, 81, 113)))
-        }
+    private fun button(label: String, action: () -> Unit) = TvStyle.button(context, label) {
+        onInteraction()
+        action()
+    }.apply {
+        textSize = 16f
         setOnKeyListener { _, _, _ -> onInteraction(); false }
-        setOnClickListener { onInteraction(); action() }
-    }
-    private fun shape(fill: Int, border: Int) = GradientDrawable().apply {
-        setColor(fill); setStroke(dp(2), border); cornerRadius = dp(12).toFloat()
     }
     private fun format(ms: Long): String {
         val seconds = ms.coerceAtLeast(0) / 1000
@@ -104,12 +98,16 @@ internal class TvRemoteControls(
         val duration = player.duration
         seek.isEnabled = duration > 0
         seek.progress = if (duration > 0) (player.currentPosition * 1000 / duration).toInt().coerceIn(0, 1000) else 0
-        time.text = if (duration > 0) "${format(player.currentPosition)}  /  ${format(duration)}" else format(player.currentPosition)
-        playButton.text = if (player.playWhenReady) "Pause" else "Play"
-        playButton.contentDescription = playButton.text
+        val positionText = if (duration > 0) "${format(player.currentPosition)}  /  ${format(duration)}" else format(player.currentPosition)
+        if (time.text != positionText) time.text = positionText
+        val playbackLabel = if (player.playWhenReady) "Pause" else "Play"
+        if (playButton.text != playbackLabel) {
+            playButton.text = playbackLabel
+            playButton.contentDescription = playbackLabel
+        }
         syncButton.visibility = if (hasCaptions) View.VISIBLE else View.GONE
         syncButton.isEnabled = !syncing
-        status.text = syncStatus
+        if (status.text != syncStatus) status.text = syncStatus
         status.visibility = if (syncStatus.isBlank()) View.GONE else View.VISIBLE
     }
 

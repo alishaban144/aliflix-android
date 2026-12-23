@@ -21,6 +21,7 @@ ASSETS = (
     TV,
     "update-mobile-arm64.json",
     "update-mobile.json",
+    "update-tv.json",
     "native-parity.json",
 )
 
@@ -63,6 +64,15 @@ def version():
     if len(codes) != 1 or len(names) != 1:
         raise ValueError("Expected one mobile version code and name in app/build.gradle.kts")
     return names[0], int(codes[0])
+
+
+def tv_version():
+    gradle = Path("tv/build.gradle.kts").read_text(encoding="utf-8")
+    code = re.search(r"^\s*versionCode = ([1-9][0-9]*)\s*$", gradle, re.M)
+    name = re.search(r'^\s*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$', gradle, re.M)
+    if not code or not name:
+        raise ValueError("Expected the Companion version in tv/build.gradle.kts")
+    return name.group(1), int(code.group(1))
 
 
 def source():
@@ -198,6 +208,8 @@ def make_bundle():
     (BUNDLE / "release-notes.md").write_text(notes + "\n", encoding="utf-8", newline="\n")
     write_json(BUNDLE / "update-mobile-arm64.json", manifest(MOBILE, tag, name, code, notes, ["arm64-v8a"]))
     write_json(BUNDLE / "update-mobile.json", manifest(BRIDGE, tag, "3.1.175", 265, ""))
+    companion_name, companion_code = tv_version()
+    write_json(BUNDLE / "update-tv.json", manifest(TV, tag, companion_name, companion_code, notes))
     write_json(BUNDLE / "receipt.json", {
         "commit": sha,
         "tag": tag,

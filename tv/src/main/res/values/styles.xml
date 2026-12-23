@@ -1,7 +1,7 @@
 <resources>
     <style name="AliflixTvTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:windowBackground">#101018</item>
+        <item name="android:windowBackground">#07080C</item>
         <item name="android:colorAccent">#AC91FF</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:windowFullscreen">true</item>
