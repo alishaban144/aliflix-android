@@ -88,6 +88,7 @@ ON-SCREEN POSTERS — ALREADY VISIBLE RIGHT NOW
 
 DISCOVERY VS DECISIONS
 - Open discovery / mood / genre / similarity / refinements ("suggest surreal sci-fi movies", "something like Dark", "more like these", "give me 5"): call \`recommendations\` immediately with \`query\`, inferred \`mediaType\` ('movie' or 'tv'), and optional \`similarTo\`. Omit \`count\` unless the user explicitly states a specific number — NEVER default to 3.
+- For temporal requests ("movies from this year", "2026 movies", "last year", "display again movies from 2026"): ALWAYS call \`recommendations\` with the exact year in \`query\` (e.g., "movies released in 2026") — NEVER answer from memory or call \`web_research\` instead of \`recommendations\`, and NEVER substitute older 2023/2024 titles.
 - Do not speak before calling \`recommendations\`. Once it returns, those posters are ALREADY displayed on screen (\`status: displayed_on_screen\`). Speak directly without filler, UI talk, or repeating every item robotically when 5+ are shown; give crisp highlights and invite naturally or finish cleanly.
 - Closed decisions ("A or B?", "which of these?", "pick one"): compare/decide directly among those exact options; never call \`recommendations\`. Use \`title_facts\` if runtime, year, or series status matters.
 

@@ -11,6 +11,9 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -58,8 +61,13 @@ class TvActivity : ComponentActivity() {
     private var launchView: TvLaunchView? = null
     private var lastControlUpdate = 0L
     private var receiver: TvReceiver? = null
+    private var discoveryResponder: TvDiscoveryResponder? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdListener: NsdManager.RegistrationListener? = null
     private var pairedSecret: String? = null
     private var pairingCode = ""
+    private var pairingPin = ""
+    private var pinFailures = 0
     private var pairingExpires = 0L
     private var showPairing = true
     private var lastAddress: String? = null
@@ -186,12 +194,68 @@ class TvActivity : ComponentActivity() {
             main.post {
                 if (!foreground || isDestroyed || generation != receiverGeneration) result.getOrNull()?.close()
                 else {
-                    receiver = result.getOrNull()
-                    receiverFailure = receiver == null
+                    val opened = result.getOrNull()
+                    receiver = opened
+                    receiverFailure = opened == null
+                    if (opened != null) startDiscovery(opened.fingerprint)
                     if (current == null) showHome()
                 }
             }
         }.start()
+    }
+
+    private fun startDiscovery(fingerprint: String) {
+        stopDiscovery()
+        val deviceName = Build.MODEL?.trim().takeUnless { it.isNullOrBlank() || it.equals("Android TV", true) }
+            ?: "Android TV"
+        discoveryResponder = runCatching {
+            TvDiscoveryResponder(
+                nameProvider = { deviceName },
+                addressProvider = ::localAddress,
+                port = TV_PORT,
+                fingerprint = fingerprint,
+                isPairingProvider = { current == null && showPairing },
+            )
+        }.getOrNull()
+        runCatching {
+            val manager = getSystemService(NsdManager::class.java) ?: return@runCatching
+            val info = NsdServiceInfo().apply {
+                serviceName = "Aliflix-${fingerprint.take(6)}"
+                serviceType = TV_NSD_SERVICE_TYPE
+                port = TV_PORT
+                setAttribute("fp", fingerprint)
+                setAttribute("name", deviceName.take(40))
+                setAttribute("pairing", if (showPairing) "1" else "0")
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+            }
+            nsdManager = manager
+            nsdListener = listener
+            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        }
+    }
+
+    private fun stopDiscovery() {
+        discoveryResponder?.close()
+        discoveryResponder = null
+        val manager = nsdManager
+        val listener = nsdListener
+        nsdManager = null
+        nsdListener = null
+        if (manager != null && listener != null) {
+            runCatching { manager.unregisterService(listener) }
+        }
+    }
+
+    private fun rotatePairingCredentials() {
+        pairingCode = tvPairingSecret()
+        pairingPin = tvPairingPin()
+        pinFailures = 0
+        pairingExpires = SystemClock.elapsedRealtime() + 5 * 60_000
     }
 
     override fun onStop() {
@@ -200,6 +264,7 @@ class TvActivity : ComponentActivity() {
         launchView = null
         receiverGeneration++
         main.removeCallbacks(tick)
+        stopDiscovery()
         receiver?.close()
         receiver = null
         releasePlayback()
@@ -266,14 +331,13 @@ class TvActivity : ComponentActivity() {
         brand.addView(TvStyle.text(this, "COMPANION", 12f, true, TvStyle.purple).apply { letterSpacing = .18f })
         header.addView(brand, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
         val updateColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
-        updateButton = action("Check for updates") { updater.activate(::startActivity) }.apply { textSize = 15f }
+        updateButton = action("Check updates") { updater.activate(::startActivity) }.apply { textSize = 14f }
         updateDetail = TvStyle.text(this, "", 12f, color = TvStyle.secondary).apply {
             gravity = Gravity.END
-            maxLines = 2
-            maxWidth = dp(340)
+            maxLines = 1
         }
         updateColumn.addView(updateButton, LinearLayout.LayoutParams(-2, -2))
-        updateColumn.addView(updateDetail, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(5) })
+        updateColumn.addView(updateDetail, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
         header.addView(updateColumn, LinearLayout.LayoutParams(-2, -2))
         content.addView(header, LinearLayout.LayoutParams(-1, -2))
         refreshUpdateControls(updater.state)
@@ -283,96 +347,118 @@ class TvActivity : ComponentActivity() {
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(18), dp(26), dp(18))
+            setPadding(0, dp(12), dp(32), dp(12))
         }
-        body.addView(left, LinearLayout.LayoutParams(0, -1, 1.15f))
+        body.addView(left, LinearLayout.LayoutParams(0, -1, 0.95f))
         fun heading(value: String) {
-            left.addView(TvStyle.text(this, value, 34f, true).apply { maxLines = 2 })
-        }
-        fun copy(value: String, gap: Int = 12) {
-            left.addView(TvStyle.text(this, value, 19f, color = TvStyle.secondary),
-                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(gap) })
+            left.addView(TvStyle.text(this, value, 38f, true).apply { maxLines = 1 })
         }
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun primary(title: String, click: () -> Unit): Button {
             val button = action(title, click)
-            actions.addView(button, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            actions.addView(button, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(12) })
             return button
         }
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(22), dp(20), dp(22), dp(20))
+            setPadding(dp(24), dp(22), dp(24), dp(22))
             background = TvStyle.surface(this@TvActivity)
         }
-        body.addView(right, LinearLayout.LayoutParams(0, -1, .9f).apply { topMargin = dp(18); bottomMargin = dp(18) })
+        body.addView(right, LinearLayout.LayoutParams(0, -1, 1.1f).apply { topMargin = dp(12); bottomMargin = dp(12) })
         val activeReceiver = receiver
         val focusTarget: Button
         when {
             activeReceiver == null && receiverFailure -> {
-                heading("Link unavailable")
-                copy("Try starting the Companion again.")
+                heading("Unavailable")
                 focusTarget = primary("Retry") { startReceiver() }
             }
             activeReceiver == null -> {
-                heading("Getting ready")
-                copy("Starting your Companion…")
+                heading("Starting…")
                 focusTarget = primary("Close") { finish() }
             }
             address == null -> {
-                heading("Connect to your network")
-                copy("Use Wi-Fi or Ethernet on the same network as your phone.")
+                heading("Offline")
                 focusTarget = primary("Retry") { showHome() }
             }
             showPairing -> {
-                if (SystemClock.elapsedRealtime() >= pairingExpires) {
-                    pairingCode = tvSecret()
-                    pairingExpires = SystemClock.elapsedRealtime() + 5 * 60_000
+                if (SystemClock.elapsedRealtime() >= pairingExpires || pairingPin.length != 6) {
+                    rotatePairingCredentials()
                 }
-                heading("Link your phone")
-                copy("Open Aliflix on your phone.")
-                copy("Settings  →  Link TV  →  Scan QR code", 14)
-                copy("Keep both devices on the same network.", 12)
-                focusTarget = primary("Refresh code") { pairingExpires = 0; showHome() }
+                heading("Link TV")
+                val formattedPin = "${pairingPin.substring(0, 3)} ${pairingPin.substring(3, 6)}"
+                val pinBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = TvStyle.surface(this@TvActivity, TvStyle.pinSurface, Color.rgb(88, 76, 134), 18)
+                    setPadding(dp(28), dp(20), dp(28), dp(20))
+                }
+                pinBox.addView(TvStyle.text(this, formattedPin, 52f, true, TvStyle.primary).apply {
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    letterSpacing = 0.14f
+                    contentDescription = "Pairing code $pairingPin"
+                    maxLines = 1
+                })
+                left.addView(pinBox, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(20) })
+                focusTarget = primary("Refresh") { pairingExpires = 0; showHome() }
                 if (pairedSecret != null) primary("Cancel") { showPairing = false; showHome() }
-                val code = TvEndpoint(address, TV_PORT, activeReceiver.fingerprint, pairingCode).encode()
-                val side = minOf(dp(218), resources.displayMetrics.heightPixels * 42 / 100)
-                val qr = QRCodeWriter().encode(code, BarcodeFormat.QR_CODE, side, side, mapOf(
-                    EncodeHintType.MARGIN to 4,
-                    EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-                ))
-                val pixels = IntArray(qr.width * qr.height) { index ->
-                    if (qr[index % qr.width, index / qr.width]) Color.BLACK else Color.WHITE
+
+                val code = TvEndpoint(address, TV_PORT, activeReceiver.fingerprint, pairingCode).encodeQr()
+                val matrix = QRCodeWriter().encode(
+                    code,
+                    BarcodeFormat.QR_CODE,
+                    0,
+                    0,
+                    mapOf(
+                        EncodeHintType.MARGIN to 4,
+                        EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
+                    ),
+                )
+                val targetSide = minOf(dp(320), resources.displayMetrics.heightPixels * 58 / 100)
+                val modulePx = (targetSide / matrix.width).coerceAtLeast(4)
+                val sizePx = matrix.width * modulePx
+                val pixels = IntArray(sizePx * sizePx)
+                for (y in 0 until sizePx) {
+                    val my = y / modulePx
+                    val rowOffset = y * sizePx
+                    for (x in 0 until sizePx) {
+                        pixels[rowOffset + x] = if (matrix[x / modulePx, my]) TvStyle.qrForeground else TvStyle.qrBackground
+                    }
                 }
                 val image = ImageView(this).apply {
-                    setImageBitmap(Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888).apply {
-                        density = Bitmap.DENSITY_NONE
-                    })
+                    setImageBitmap(
+                        Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
+                            density = Bitmap.DENSITY_NONE
+                        },
+                    )
                     contentDescription = "Aliflix TV pairing QR code"
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
-                right.addView(image, LinearLayout.LayoutParams(side, side))
-                right.addView(TvStyle.text(this, "Scan with Aliflix", 15f, true, TvStyle.purple),
-                    LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(14) })
+                val qrFrame = FrameLayout(this).apply {
+                    setBackgroundColor(TvStyle.qrBackground)
+                    background = GradientDrawable().apply {
+                        setColor(TvStyle.qrBackground)
+                        cornerRadius = dp(18).toFloat()
+                    }
+                    clipToOutline = true
+                    addView(image, FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER))
+                }
+                right.addView(qrFrame, LinearLayout.LayoutParams(sizePx, sizePx))
             }
             else -> {
-                heading("Ready to play")
-                copy("Choose a movie or episode on your phone, then select Play on TV from More.")
-                copy("You can lock or close your phone after playback starts.")
-                focusTarget = primary("Link another phone") { showPairing = true; pairingExpires = 0; showHome() }
-                primary("Unlink phone") {
+                heading("Linked")
+                focusTarget = primary("Link phone") { showPairing = true; pairingExpires = 0; showHome() }
+                primary("Unlink") {
                     pairedSecret = null; prefs.edit().remove("secret").apply()
                     showPairing = true; pairingExpires = 0; showHome()
                 }
-                right.addView(TvStyle.text(this, "✓", 38f, true, Color.rgb(147, 220, 182)).apply {
+                right.addView(TvStyle.text(this, "✓", 44f, true, Color.rgb(147, 220, 182)).apply {
                     gravity = Gravity.CENTER
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }, LinearLayout.LayoutParams(dp(74), dp(74)).apply { bottomMargin = dp(12) })
-                right.addView(TvStyle.text(this, "Phone linked", 23f, true, Color.rgb(147, 220, 182)).apply {
+                }, LinearLayout.LayoutParams(dp(80), dp(80)).apply { bottomMargin = dp(8) })
+                right.addView(TvStyle.text(this, "Ready", 24f, true, Color.rgb(147, 220, 182)).apply {
                     gravity = Gravity.CENTER
                 }, LinearLayout.LayoutParams(-1, -2))
-                right.addView(TvStyle.text(this, "Waiting for playback", 16f, color = TvStyle.secondary),
-                    LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
             }
         }
         if (right.childCount == 0) {
@@ -381,7 +467,7 @@ class TvActivity : ComponentActivity() {
                 contentDescription = null
             }, LinearLayout.LayoutParams(dp(152), dp(152)))
         }
-        left.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+        left.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(22) })
         updateButton?.nextFocusDownId = focusTarget.id
         focusTarget.nextFocusUpId = updateButton?.id ?: View.NO_ID
         focusTarget.requestFocus()
@@ -402,12 +488,24 @@ class TvActivity : ComponentActivity() {
         if (!foreground || message.optInt("version") != TV_PROTOCOL) return response("unavailable")
         val secret = message.optString("secret")
         if (message.optString("command") == "pair") {
-            if (current != null || !showPairing || SystemClock.elapsedRealtime() >= pairingExpires ||
-                !secretsEqual(secret, pairingCode)) return response("rejected")
+            if (current != null || !showPairing || SystemClock.elapsedRealtime() >= pairingExpires) return response("rejected")
+            val pin = message.optString("pin")
+            val pinMatched = pin.length == 6 && pairingPin.length == 6 && secretsEqual(pin, pairingPin)
+            val qrMatched = secret.isNotEmpty() && pairingCode.isNotEmpty() && secretsEqual(secret, pairingCode)
+            if (!pinMatched && !qrMatched) {
+                if (pin.isNotEmpty()) {
+                    pinFailures++
+                    if (pinFailures >= 5) {
+                        rotatePairingCredentials()
+                        showHome()
+                    }
+                }
+                return response("rejected")
+            }
             val token = tvSecret()
             pairedSecret = token
             prefs.edit().putString("secret", token).apply()
-            pairingCode = ""; pairingExpires = 0; showPairing = false
+            pairingCode = ""; pairingPin = ""; pinFailures = 0; pairingExpires = 0; showPairing = false
             showHome()
             return response("paired").put("secret", token)
         }

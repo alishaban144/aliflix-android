@@ -1392,6 +1392,13 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     @Volatile private var duplexActiveRecResult: Pair<JSONObject, Boolean>? = null
     @Volatile private var duplexFallbackJob: Job? = null
     @Volatile private var duplexLiveReconcileJob: Job? = null
+    private val duplexCardLock = Any()
+    private val duplexTurnEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val duplexInFlightLookups = java.util.concurrent.atomic.AtomicInteger(0)
+    private val duplexTurnTextBuffer = StringBuilder()
+    private val duplexQueriedNames = linkedSetOf<String>()
+    private val duplexTurnCards = mutableListOf<TalkTitleCard>()
+    private val duplexCardJobs = mutableListOf<Job>()
     private var duplexActiveTitles: List<TalkTitleCard> = emptyList()
     private var phoneticHintTurn = -1L
     internal val debugDuplexToolCalls = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -1797,7 +1804,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                                             words = topicWords(question, "", it.words),
                                                         )
                                                     }
-                                                    hydrateCards(shownPartial.filter { it.posterPath == null }, userTurn.get(), epoch)
+                                                    hydrateCards(shownPartial.filter { it.posterPath == null || it.rating == null }, userTurn.get(), epoch)
                                                 }
                                             }
                                             if (BuildConfig.DEBUG) {
@@ -1869,7 +1876,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                                         }
                                     }
                                 }
-                                hydrateCards(shown.filter { it.posterPath == null }, userTurn.get(), epoch)
+                                hydrateCards(shown.filter { it.posterPath == null || it.rating == null }, userTurn.get(), epoch)
                                 shown.forEach { rememberFilmTopic(it.title) }
                                 if (state.value.keepHistory) {
                                     prefs.edit()
@@ -1949,7 +1956,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         withContext(Dispatchers.Main) {
                             update { it.copy(cards = it.cards.show(cards, limit = 16)) }
                         }
-                        hydrateCards(cards.filter { it.posterPath == null }, userTurn.get(), epoch)
+                        hydrateCards(cards.filter { it.posterPath == null || it.rating == null }, userTurn.get(), epoch)
                     }
                     JSONObject()
                         .put("status", if (cards.isNotEmpty()) "displayed" else "not_found")
@@ -2155,6 +2162,152 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
     }
 
+    private fun resetDuplexCardTurn() {
+        duplexTurnEpoch.incrementAndGet()
+        duplexLiveReconcileJob?.cancel()
+        duplexLiveReconcileJob = null
+        val jobs = synchronized(duplexCardLock) {
+            duplexTurnTextBuffer.setLength(0)
+            duplexQueriedNames.clear()
+            duplexTurnCards.clear()
+            duplexCardJobs.toList().also { duplexCardJobs.clear() }
+        }
+        jobs.forEach { it.cancel() }
+        duplexInFlightLookups.set(0)
+    }
+
+    private fun applyResolvedDuplexCard(resolved: TalkTitleCard, turnEpoch: Long, targetTranscriptId: String) {
+        if (closed || duplexTurnEpoch.get() != turnEpoch) return
+        val snapshot = synchronized(duplexCardLock) {
+            if (duplexTurnEpoch.get() != turnEpoch) return
+            val existingIdx = duplexTurnCards.indexOfFirst { it.key == resolved.key }
+            if (existingIdx >= 0) {
+                val prev = duplexTurnCards[existingIdx]
+                duplexTurnCards[existingIdx] = prev.copy(
+                    posterPath = prev.posterPath ?: resolved.posterPath,
+                    rating = prev.rating ?: resolved.rating,
+                    genres = prev.genres.ifEmpty { resolved.genres },
+                    runtimeMinutes = prev.runtimeMinutes ?: resolved.runtimeMinutes,
+                    originalLanguage = prev.originalLanguage ?: resolved.originalLanguage,
+                )
+            } else {
+                duplexTurnCards.add(resolved)
+            }
+            duplexTurnCards.toList().take(24)
+        }
+        duplexLastCardPaintAtMs.set(SystemClock.elapsedRealtime())
+        duplexActiveTitles = snapshot
+        rememberFilmTopic(resolved.title)
+        val replaceFresh = snapshot.size >= 2 &&
+            duplexNavGuard.freshUserText(SystemClock.elapsedRealtime()).let { userText ->
+                userText.isNotBlank() && duplexFallbackIntent(userText, TalkPlayerConnection.current() != null, state.value.cards.visible)?.toolName == "recommendations"
+            }
+        update { current ->
+            val targetIdx = duplexTranscriptLineIds[targetTranscriptId]
+                ?.takeIf { it in current.lines.indices && current.lines[it].role == "assistant" }
+                ?: current.lines.indexOfLast { it.role == "assistant" }
+            val updatedLines = if (targetIdx >= 0) {
+                current.lines.mapIndexed { idx, line ->
+                    if (idx == targetIdx) line.copy(titles = snapshot) else line
+                }
+            } else current.lines
+            current.copy(
+                lines = updatedLines,
+                cards = current.cards.show(snapshot, replaceGroup = replaceFresh, limit = 24),
+                spokenCardKey = resolved.key,
+            )
+        }
+        if (resolved.posterPath == null || resolved.rating == null) {
+            hydrateCards(listOf(resolved), userTurn.get(), epoch)
+        }
+    }
+
+    private fun resolveDuplexMentionsIncremental(
+        segmentText: String,
+        finalFlush: Boolean,
+        targetTranscriptId: String,
+    ) {
+        val turnEpoch = duplexTurnEpoch.get()
+        val fullText = synchronized(duplexCardLock) {
+            val existing = duplexTurnTextBuffer.toString()
+            if (finalFlush) {
+                if (segmentText.isNotBlank() && !existing.contains(segmentText)) {
+                    if (existing.isNotEmpty() && !existing.endsWith(' ') && !existing.endsWith('\n')) {
+                        duplexTurnTextBuffer.append(' ')
+                    }
+                    duplexTurnTextBuffer.append(segmentText)
+                }
+                duplexTurnTextBuffer.toString()
+            } else {
+                when {
+                    existing.isEmpty() -> segmentText
+                    segmentText.startsWith(existing) -> segmentText
+                    else -> "$existing $segmentText"
+                }
+            }
+        }
+        val scanText = if (finalFlush) {
+            fullText
+        } else {
+            val trimmed = fullText.trimEnd()
+            val lastChar = trimmed.lastOrNull()
+            when {
+                lastChar in setOf('.', '!', '?') -> trimmed
+                trimmed.contains(',') -> trimmed.substringBeforeLast(',').trim()
+                trimmed.contains(' ') -> trimmed.substringBeforeLast(' ').trim()
+                else -> ""
+            }
+        }
+        if (scanText.length < 4) return
+        val app = context.applicationContext as AliflixApplication
+        val localKnown = (
+            state.value.cards.known +
+                state.value.cards.visible +
+                app.libraryStore.likes.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath, rating = it.rating.takeIf { r -> r > 0.0 }) } +
+                app.libraryStore.myList.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath, rating = it.rating.takeIf { r -> r > 0.0 }) }
+            ).distinctBy { it.key }
+        val candidates = talkAnswerTitleNames(scanText, localKnown)
+        if (candidates.isEmpty()) return
+        val expectedYear = talkRequestedExactYear(duplexNavGuard.freshUserText(SystemClock.elapsedRealtime()))
+        val newNames = synchronized(duplexCardLock) {
+            if (duplexTurnEpoch.get() != turnEpoch) return
+            candidates.filter { name ->
+                val norm = name.trim().lowercase(Locale.ROOT)
+                norm.isNotEmpty() && duplexQueriedNames.add(norm)
+            }
+        }
+        for (name in newNames) {
+            val normName = name.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]"), "")
+            val localMatch = localKnown.firstOrNull { card ->
+                (expectedYear == null || card.year == expectedYear.toString()) &&
+                    listOfNotNull(card.title, card.originalTitle).any {
+                        it.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]"), "") == normName
+                    }
+            }
+            if (localMatch != null) {
+                applyResolvedDuplexCard(localMatch, turnEpoch, targetTranscriptId)
+                continue
+            }
+            duplexInFlightLookups.incrementAndGet()
+            val lookupJob = scope.launch {
+                try {
+                    val found = runCatching { catalogue.findMention(name, expectedYear) }.getOrNull()
+                    if (found != null) {
+                        val ready = if (found.posterPath == null || found.rating == null) {
+                            runCatching { catalogue.hydrate(found) }.getOrDefault(found)
+                        } else found
+                        applyResolvedDuplexCard(ready, turnEpoch, targetTranscriptId)
+                    }
+                } finally {
+                    duplexInFlightLookups.decrementAndGet()
+                }
+            }
+            synchronized(duplexCardLock) {
+                if (duplexTurnEpoch.get() == turnEpoch) duplexCardJobs.add(lookupJob) else lookupJob.cancel()
+            }
+        }
+    }
+
     internal fun recordDuplexTranscript(transcriptId: String, source: String, delta: String, stopped: Boolean) {
         if (transcriptId.isBlank()) return
         val role = if (source == "user") "user" else "assistant"
@@ -2164,6 +2317,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
             duplexTurnToolCount.set(0)
             duplexFallbackJob?.cancel()
             duplexFallbackJob = null
+            resetDuplexCardTurn()
         }
         if (delta.isNotEmpty() && entry.second.length < 6000) {
             entry.second.append(delta.take(6000 - entry.second.length))
@@ -2174,7 +2328,9 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
         if (text.isNotBlank()) {
             val existingIndex = duplexTranscriptLineIds[transcriptId]
-            val lineTitles = if (role == "assistant") duplexActiveTitles else emptyList()
+            val lineTitles = if (role == "assistant") {
+                synchronized(duplexCardLock) { duplexTurnCards.toList() }.ifEmpty { duplexActiveTitles }
+            } else emptyList()
             update { current ->
                 val list = current.lines.toMutableList()
                 val newLine = TalkLine(role, if (role == "assistant") talkVisibleAnswer(text) else text, titles = lineTitles)
@@ -2202,24 +2358,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                 val mention = talkOrbMention(text, visible.map { listOfNotNull(it.title, it.originalTitle) })
                 val key = visible.getOrNull(mention)?.key
                 if (key != state.value.spokenCardKey) update { it.copy(spokenCardKey = key) }
-                if (text.length >= 18 && duplexTurnToolCount.get() == 0) {
-                    val isCompleteSentence = text.trimEnd().lastOrNull() in setOf('.', '!', '?')
-                    val safeSnapshot = if (isCompleteSentence) {
-                        text
-                    } else if (text.contains(',')) {
-                        text.substringBeforeLast(',').trim()
-                    } else {
-                        ""
-                    }
-                    if (safeSnapshot.length >= 16) {
-                        duplexLiveReconcileJob?.cancel()
-                        duplexLiveReconcileJob = scope.launch {
-                            delay(250L)
-                            if (!closed && duplexTurnToolCount.get() == 0) {
-                                reconcileAnswerCards(safeSnapshot)
-                            }
-                        }
-                    }
+                if (text.length >= 6) {
+                    resolveDuplexMentionsIncremental(text, finalFlush = false, targetTranscriptId = transcriptId)
                 }
             }
         }
@@ -2261,17 +2401,33 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     val candidates = (
                         state.value.cards.visible +
                             state.value.cards.group +
-                            app.libraryStore.likes.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) } +
-                            app.libraryStore.myList.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath) }
+                            app.libraryStore.likes.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath, rating = it.rating.takeIf { r -> r > 0.0 }) } +
+                            app.libraryStore.myList.value.map { TalkTitleCard(it.id, it.type, it.title, it.year, it.posterPath, rating = it.rating.takeIf { r -> r > 0.0 }) }
                         ).distinctBy { it.key }
                     val command = duplexFallbackIntent(combinedUserText, TalkPlayerConnection.current() != null, candidates)
                         ?: return@launch
                     if (command.toolName == "recommendations") {
-                        // Give Duplex's live spoken list ~2.2s to paint matching cards first.
-                        delay(1_850L)
+                        val requestedYear = talkRequestedExactYear(combinedUserText)
+                        val waitStart = SystemClock.elapsedRealtime()
+                        while (SystemClock.elapsedRealtime() - waitStart < 3_200L) {
+                            delay(160L)
+                            if (closed || duplexNavGuard.epoch != startEpoch) return@launch
+                            if (duplexTurnToolCount.get() > 0) return@launch
+                            val turnResolved = synchronized(duplexCardLock) { duplexTurnCards.toList() }
+                            if (turnResolved.isNotEmpty() && duplexInFlightLookups.get() == 0) {
+                                if (requestedYear == null || turnResolved.any { it.year == requestedYear.toString() }) return@launch
+                                break
+                            }
+                        }
+                        if (duplexInFlightLookups.get() > 0) {
+                            delay(1_200L)
+                        }
                         if (closed || duplexNavGuard.epoch != startEpoch) return@launch
                         if (duplexTurnToolCount.get() > 0) return@launch
-                        if (SystemClock.elapsedRealtime() - duplexLastCardPaintAtMs.get() < 5_000L && state.value.cards.visible.size >= 2) return@launch
+                        val turnResolved = synchronized(duplexCardLock) { duplexTurnCards.toList() }
+                        if (turnResolved.isNotEmpty()) {
+                            if (requestedYear == null || turnResolved.any { it.year == requestedYear.toString() }) return@launch
+                        }
                     } else if (SystemClock.elapsedRealtime() - duplexLastToolAtMs.get() <= 4_000L) {
                         return@launch
                     }
@@ -2292,11 +2448,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     duplexRollingUserText = ""
                     duplexRollingUserAtMs = 0L
                 }
-                duplexLiveReconcileJob?.cancel()
-                duplexLiveReconcileJob = null
-                duplexActiveTitles = emptyList()
+                resolveDuplexMentionsIncremental(text, finalFlush = true, targetTranscriptId = transcriptId)
                 update { it.copy(words = completedTalkTopic(text, it.words, synchronized(knownFilmTopics) { knownFilmTopics.toList() }), spokenCardKey = null) }
-                reconcileAnswerCards(text)
                 persistHistory()
                 if (BuildConfig.DEBUG) {
                     debugDuplexEvents.add("model_tx:${text.take(120)}")
@@ -2329,8 +2482,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         persistHistory()
         duplexFallbackJob?.cancel()
         duplexFallbackJob = null
-        duplexLiveReconcileJob?.cancel()
-        duplexLiveReconcileJob = null
+        resetDuplexCardTurn()
         duplexTurnToolCount.set(0)
         synchronized(duplexRollingUserLock) {
             duplexRollingUserText = ""
@@ -2355,8 +2507,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     internal fun onDuplexInterrupted() {
         duplexFallbackJob?.cancel()
         duplexFallbackJob = null
-        duplexLiveReconcileJob?.cancel()
-        duplexLiveReconcileJob = null
+        resetDuplexCardTurn()
         duplexTurnToolCount.set(0)
         synchronized(duplexRollingUserLock) {
             duplexRollingUserText = ""
@@ -3140,7 +3291,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         pendingTitles=plan.cards;recommendationResultTurn=userTurn.get();cardsCommittedTurn=userTurn.get()
                         debugPresentationCommits++
                         update{it.copy(cards=it.cards.show(plan.cards,replaceGroup=true))}
-                        hydrateCards(plan.cards.filter{it.posterPath==null},userTurn.get(),ticket)
+                        hydrateCards(plan.cards.filter{it.posterPath==null||it.rating==null},userTurn.get(),ticket)
                         debugRecommendationCount=plan.cards.size
                         JSONObject().put("status","approved").put("results",JSONArray(plan.cards.map{it.json()})).put("speechText",plan.speechText)
                             .put("instruction","Read EXACTLY speechText as the entire brief recommendation answer. No introduction, additions, alternatives, rephrasing or closing question. These exact IDs own both the poster cards and the speech. Continue naturally for later follow-ups. Do not announce card display or on-screen visibility.")
@@ -3404,12 +3555,16 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             cardsCommittedTurn=toolTurn
                             pendingTitles=committed
                             update{
-                                val compared=call.optString("name") in setOf("title_facts","show_title_cards")&&talkConversationIntent(toolQuestion,it.cards.group.size)==TalkIntent.DECISION
-                                val keepCompared=comparisonTurn==toolTurn&&it.cards.visible.size>1&&committed.size==1&&call.optString("name")=="show_title_cards"
-                                val cards=if(keepCompared)it.cards else it.cards.show(committed,replaceGroup=call.optString("name")=="recommendations"||compared,limit=maxCards)
-                                it.copy(cards=if(compared)cards.compared(committed)else cards)
+                            val isComparison = call.optString("name") in setOf("title_facts", "show_title_cards") &&
+                                committed.size >= 2 &&
+                                (talkConversationIntent(toolQuestion, it.cards.group.size) == TalkIntent.DECISION ||
+                                    talkExplicitComparisonTitles(toolQuestion).size == 2 ||
+                                    Regex("(?i)\\b(?:compare|vs\\.?|versus)\\b").containsMatchIn(toolQuestion))
+                            val keepCompared = comparisonTurn == toolTurn && it.cards.visible.size > 1 && committed.size == 1 && call.optString("name") == "show_title_cards"
+                            val cards = if (keepCompared) it.cards else it.cards.show(committed, replaceGroup = call.optString("name") == "recommendations" || isComparison, limit = maxCards)
+                            it.copy(cards = if (isComparison) cards.compared(committed) else cards)
                             }
-                            hydrateCards(committed.filter{it.posterPath==null},toolTurn,ticket)
+                            hydrateCards(committed.filter{it.posterPath==null||it.rating==null},toolTurn,ticket)
                         }
                         if(visualOnly) {
                             val lines=state.value.lines
@@ -3418,8 +3573,13 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                             val hasAnswer=questionIndex>=0&&replyIndex>questionIndex&&lines[replyIndex].text.isNotBlank()
                             if(hasAnswer && returnedTitles.isNotEmpty()) {
                                 val line=lines[replyIndex]
-                                val titles=(line.titles+returnedTitles).distinctBy{it.key}.take(24)
-                                if(state.value.textMode)chatReply.reconcileNamedCards(titles,line.titles)
+                                val replaceLineTitles = call.optString("name") in setOf("title_facts", "show_title_cards") &&
+                                    returnedTitles.size >= 2 &&
+                                    (talkExplicitComparisonTitles(toolQuestion).size == 2 ||
+                                        Regex("(?i)\\b(?:compare|vs\\.?|versus)\\b").containsMatchIn(toolQuestion))
+                                val titles = if (replaceLineTitles) returnedTitles.distinctBy { it.key }.take(24)
+                                    else (line.titles + returnedTitles).distinctBy { it.key }.take(24)
+                                if(state.value.textMode)chatReply.reconcileNamedCards(titles, if (replaceLineTitles) emptyList() else line.titles)
                                 update{it.copy(lines=it.lines.mapIndexed { index,item ->
                                     if(index==replyIndex)item.copy(titles=titles) else item
                                 })}
@@ -3808,8 +3968,12 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         timeout = if(networkTier()==com.aliflix.app.player.NetworkTier.SLOW)35_000L else 30_000L,
                         onPartial = { partial, reqCount ->
                             scope.launch(Dispatchers.Main) {
-                                if (!state.value.textMode && TalkPlayerConnection.current() == null && turn == userTurn.get() && !closed && permitted) {
-                                    publishVoiceCards(turn, partial, reqCount)
+                                if (TalkPlayerConnection.current() == null && turn == userTurn.get() && !closed && (directChat || permitted)) {
+                                    if (state.value.textMode) {
+                                        publishChatPartialCards(turn, partial, reqCount)
+                                    } else {
+                                        publishVoiceCards(turn, partial, reqCount)
+                                    }
                                 }
                             }
                         },
@@ -3833,6 +3997,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                     pendingTitles=discovered.take(recommendationCount)
                     if(pendingTitles.isNotEmpty()){recommendationResultTurn=turn;cardsCommittedTurn=turn}
                     update{it.copy(cards=it.cards.show(pendingTitles,replaceGroup=true,limit=24))}
+                    hydrateCards(pendingTitles.filter { it.posterPath == null || it.rating == null }, turn, epoch)
                     finalReferences=result.optJSONArray("evidence")?.let{rows->(0 until rows.length()).map{rows.getJSONObject(it).let{row->TalkReference(row.getString("title"),row.getString("url"),row.optString("license",row.optString("attribution","Source")))}}}.orEmpty()
                     awaitingToolAnswer=true;pendingAnswerNeedsTitle=false;pendingToolReply=result;toolAnswerNudges=0
                     tools.remove(key)
@@ -3881,7 +4046,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
                         awaitingToolAnswer = true
                         pendingToolReply = result
                         toolAnswerNudges = 0
-                        hydrateCards(chosen.filter { it.posterPath == null }, turn, epoch)
+                        hydrateCards(chosen.filter { it.posterPath == null || it.rating == null }, turn, epoch)
                         val visibleJson = state.value.cards.snapshot().optJSONArray("visibleOnScreen")?.toString().orEmpty().take(12000)
                         val prompt = if (!inPlayer) {
                             "All ${chosen.size} verified posters for \"$question\" are ALREADY DISPLAYED on the viewer's screen in visibleOnScreen (1..${chosen.size}). Speak directly with zero intro filler or UI narration: highlight 3-4 distinctive standouts (or briefly cover each if 4 or fewer) and leave the full list ready on screen. Never say 'once they appear'.\nVisible posters: $visibleJson"
@@ -3931,6 +4096,21 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         update { it.copy(cards = it.cards.show(shown, replaceGroup = true, limit = 16)) }
     }
 
+    private fun publishChatPartialCards(turn: Long, cards: List<TalkTitleCard>, count: Int) {
+        val shown = cards.take(count.coerceIn(1, 24))
+        if (shown.isEmpty() || !state.value.textMode) return
+        pendingTitles = shown
+        recommendationResultTurn = turn
+        cardsCommittedTurn = turn
+        chatReply.attach(shown, finalReferences)
+        val canonical = chatReply.line()
+        update { value ->
+            val lines = chatReply.upsert(value.lines)
+            assistantLine = lines.indexOfLast { it.role == "assistant" }
+            value.copy(lines = lines, cards = value.cards.show(canonical.titles, replaceGroup = true, limit = 24))
+        }
+    }
+
     private fun stopWaitingForRecommendationSpeech(): Boolean {
         if (state.value.textMode || !awaitingToolAnswer || recommendationResultTurn != userTurn.get() ||
             pendingTitles.isEmpty() || TalkPlayerConnection.current() != null) return false
@@ -3963,7 +4143,36 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
     private fun hydrateCards(cards:List<TalkTitleCard>,turn:Long,ticket:Long) {
         cards.forEach{card->scope.launch {
             val hydrated=runCatching{catalogue.hydrate(card)}.getOrNull()?:return@launch
-            if(ticket==epoch&&turn==userTurn.get())update{it.copy(cards=it.cards.hydrate(listOf(hydrated)))}
+            synchronized(duplexCardLock) {
+                val idx = duplexTurnCards.indexOfFirst { it.key == hydrated.key }
+                if (idx >= 0) {
+                    val prev = duplexTurnCards[idx]
+                    duplexTurnCards[idx] = prev.copy(
+                        posterPath = prev.posterPath ?: hydrated.posterPath,
+                        rating = prev.rating ?: hydrated.rating,
+                        genres = prev.genres.ifEmpty { hydrated.genres },
+                        runtimeMinutes = prev.runtimeMinutes ?: hydrated.runtimeMinutes,
+                        originalLanguage = prev.originalLanguage ?: hydrated.originalLanguage,
+                    )
+                }
+            }
+            if (duplexActiveTitles.any { it.key == hydrated.key }) {
+                duplexActiveTitles = duplexActiveTitles.map { item ->
+                    if (item.key == hydrated.key) item.copy(
+                        posterPath = item.posterPath ?: hydrated.posterPath,
+                        rating = item.rating ?: hydrated.rating,
+                        genres = item.genres.ifEmpty { hydrated.genres },
+                        runtimeMinutes = item.runtimeMinutes ?: hydrated.runtimeMinutes,
+                        originalLanguage = item.originalLanguage ?: hydrated.originalLanguage,
+                    ) else item
+                }
+            }
+            if(ticket==epoch&&(turn==userTurn.get()||state.value.cards.known.any{it.key==hydrated.key}))update{current->
+                val updatedLines=current.lines.map { line ->
+                    if(line.titles.any{it.key==hydrated.key})line.copy(titles=line.titles.map{t->if(t.key==hydrated.key)hydrated else t}) else line
+                }
+                current.copy(cards=current.cards.hydrate(listOf(hydrated)),lines=updatedLines)
+            }
         }}
     }
     private var cardReconciliation:Job?=null
@@ -3993,6 +4202,8 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         }
         val knownCards=locallyResolved.values.toList()
         if(missingNames.isEmpty()) {
+            val needsHydration = knownCards.filter { it.posterPath == null || it.rating == null }
+            if (needsHydration.isNotEmpty()) hydrateCards(needsHydration, userTurn.get(), epoch)
             val currentKeys=line.titles.map{it.key}.toSet()
             val visibleKeys=state.value.cards.visible.map{it.key}.toSet()
             val allOnLine=knownCards.all{it.key in currentKeys}
@@ -4145,7 +4356,7 @@ internal class TalkVoiceSession(private val context: Context, private val scope:
         recommendationLookup=false;pendingAnswerNeedsTitle=chosen.size<=4;awaitingToolAnswer=true;toolAnswerNudges=0
         val reply=JSONObject().put("status","displayed_on_screen").put("results",JSONArray(chosen.map{it.json()})).put("speechText",spoken)
         recommendationReply=reply;pendingToolReply=reply
-        hydrateCards(chosen.filter{it.posterPath==null},turn,ticket)
+        hydrateCards(chosen.filter{it.posterPath==null||it.rating==null},turn,ticket)
         if(emitContinuation("Read this recommendation overview now without intro filler: $spoken")) {
             syncVisibleCardsToLive()
             answerDeadline.awaiting(6500)

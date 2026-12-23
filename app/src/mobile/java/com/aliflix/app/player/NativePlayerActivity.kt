@@ -639,6 +639,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private var introKey: String? = null
     private var resolver: NativeStreamResolver? = null
     private var requestAccepted = false
+    private var resumeReattachedSession = false
+    internal var debugPrepareSelectionCount = 0
+        private set
     private var sceneRange by mutableStateOf<SharedSceneRange?>(null)
     private lateinit var receiverButton: androidx.mediarouter.app.MediaRouteButton
     private val receiverPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
@@ -1118,6 +1121,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     }
 
     internal fun pauseAndLeavePlayer() {
+        syncSessionUiMetadata()
         cancelProviderTrial()
         preparation?.cancel(); resolver?.close(); resolver = null
         subtitleJob?.cancel()
@@ -1125,6 +1129,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         NativePlaybackService.pauseFromBack()
         recordCurrentProgress(urgent = true)
         finish()
+    }
+
+    private fun syncSessionUiMetadata() {
+        if (NativePlaybackService.activeStreamUrl == null) return
+        NativePlaybackService.activeServerLabel = ui.server
+        NativePlaybackService.activeAvailableServers = ui.availableServers
+        NativePlaybackService.activeSubtitleTrack = ui.activeSubtitleTrack
+        NativePlaybackService.activeSubtitleTracks = ui.subtitleTracks
+        NativePlaybackService.activeVideoReleaseInfo = ui.videoReleaseInfo
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1142,6 +1155,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     }
 
     override fun onPause() {
+        syncSessionUiMetadata()
         recordCurrentProgress(urgent = true)
         super.onPause()
     }
@@ -1310,18 +1324,60 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             }
             return
         }
+        val explicitProvider = intent.getBooleanExtra("explicitProvider", false)
+        val raw = runCatching { nativeRequestPayload(this, intent, consume = true) }.getOrNull()
+        intent.removeExtra("request"); intent.removeExtra("requestFile")
+        val canReuse = raw == null && incoming != null &&
+            NativePlaybackService.canReuseSession(incoming, incomingScene, explicitProvider)
         sceneRange = if (incoming != null) incomingScene else NativePlaybackService.activeScene
-        selection = intent.getStringExtra("selection")?.let { runCatching { nativeSelection(it) }.getOrNull() }
-            ?: NativePlaybackService.activeRequest?.selectionJson?.let { runCatching { nativeSelection(it) }.getOrNull() }
+        selection = if (canReuse) {
+            val active = requireNotNull(NativePlaybackService.activeSelection())
+            active.copy(
+                media = incoming!!.media,
+                availableEpisodes = incoming.availableEpisodes.ifEmpty { active.availableEpisodes },
+                episodeTitle = incoming.episodeTitle ?: active.episodeTitle,
+            ).also { intent.putExtra("selection", it.nativeJson()) }
+        } else {
+            intent.getStringExtra("selection")?.let { runCatching { nativeSelection(it) }.getOrNull() }
+                ?: NativePlaybackService.activeSelection()
+        }
         updateSelectionUi()
         loadEpisodeQueue()
+        if (canReuse) {
+            requestAccepted = true
+            if (!NativePlaybackService.embeddedSubtitlesActive) {
+                NativePlaybackService.originalSubtitles()?.let {
+                    activeSubtitleCuesJson = it
+                    activeSubtitleCues = parseTimedTextSubtitleCues(nativeSubtitlesVtt(it, 0.0))
+                }
+            }
+            ui = ui.copy(
+                stage = null,
+                error = null,
+                ready = NativePlaybackService.playbackReady,
+                server = NativePlaybackService.activeServerLabel,
+                availableServers = NativePlaybackService.activeAvailableServers,
+                activeSubtitleTrack = NativePlaybackService.activeSubtitleTrack,
+                subtitleTracks = NativePlaybackService.activeSubtitleTracks,
+                videoReleaseInfo = NativePlaybackService.activeVideoReleaseInfo,
+            )
+            resumeReattachedSession = intent.getBooleanExtra("autoResume", true) && !talkPreparationPaused
+            if (resumeReattachedSession) {
+                controller?.let {
+                    if (it.playbackState in setOf(Player.STATE_READY, Player.STATE_BUFFERING)) {
+                        resumeReattachedSession = false
+                        it.play()
+                    }
+                }
+            }
+            closeTalk()
+            return
+        }
         if (requestAccepted) {
             if (selection != null && (activeSelectionKey() != selection?.key || sceneRange != NativePlaybackService.activeScene)) prepareSelection()
             return
         }
         requestAccepted = true
-        val raw = runCatching { nativeRequestPayload(this, intent, consume = true) }.getOrNull()
-        intent.removeExtra("request"); intent.removeExtra("requestFile")
         if (raw != null) {
             runCatching { NativePlaybackRequest.fromJson(raw) }.onSuccess { request ->
                 resetTalkForMediaChange()
@@ -2057,6 +2113,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
 
     private fun prepareSelection(positionMs: Long? = null, preferredServer: String? = null,
         strictPreferredServer: Boolean = false, refreshProvider: PlaybackProvider? = null) {
+        debugPrepareSelectionCount++
         cancelProviderTrial()
         audioEditionJob?.cancel(); audioEditionRollback = null
         ui = ui.copy(pendingSourceAudioLanguage = null)
@@ -4132,6 +4189,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 sendSurface()
                 updateOutput()
                 updateSubtitleCues()
+                if (resumeReattachedSession) {
+                    resumeReattachedSession = false
+                    if (!talkPreparationPaused && it.playbackState in setOf(Player.STATE_READY, Player.STATE_BUFFERING)) {
+                        it.play()
+                    }
+                }
             }.onFailure { ui = ui.copy(error = "Unable to connect to playback. Please retry.") }
         }, mainExecutor)
     }

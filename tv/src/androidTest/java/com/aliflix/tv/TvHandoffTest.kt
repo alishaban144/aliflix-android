@@ -46,11 +46,18 @@ class TvHandoffTest {
                     qr != null
                 }
                 val endpoint = requireNotNull(qr)
+                val rawQr = decodeQrRaw()
+                assertTrue("Expected compact ALIFLIX2 QR, got $rawQr", rawQr.startsWith("ALIFLIX2:"))
                 val forbidden = TvClient.exchange(endpoint, tvCommand("ping", tvSecret()))
                 assertEquals("unlinked", forbidden.getString("state"))
                 assertThrows(javax.net.ssl.SSLException::class.java) {
                     TvClient.exchange(endpoint.copy(fingerprint = tvSecret()), tvCommand("pair", endpoint.secret))
                 }
+                val discovered = TvDiscoveryClient.discover(
+                    timeoutMs = 1_500,
+                    targets = listOf(java.net.InetAddress.getByName("127.0.0.1")),
+                )
+                assertTrue("UDP discovery should advertise the pairing TV", discovered.any { it.fingerprint == endpoint.fingerprint && it.pairing })
                 val reply = TvClient.exchange(endpoint, tvCommand("pair", endpoint.secret))
                 assertEquals("paired", reply.getString("state"))
                 val linked = endpoint.copy(secret = reply.getString("secret"))
@@ -134,14 +141,63 @@ class TvHandoffTest {
         }
     }
 
-    private fun decodeQr(): TvEndpoint {
+    @Test fun pinPairingAndLockoutRotation() {
+        instrumentation.targetContext.getSharedPreferences("tv-link", 0).edit().clear().commit()
+        ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+            var pin = ""
+            await(45_000) {
+                scenario.onActivity { activity ->
+                    pin = findPin(activity.window.decorView).orEmpty()
+                }
+                pin.matches(Regex("[0-9]{6}"))
+            }
+            val endpoint = TvEndpoint.parse(decodeQrRaw())
+            val firstPin = pin
+            repeat(5) {
+                assertEquals(
+                    "rejected",
+                    TvClient.exchange(endpoint, tvCommand("pair", "0".repeat(32)).put("pin", if (firstPin == "000000") "999999" else "000000"))
+                        .getString("state"),
+                )
+            }
+            var rotatedPin = firstPin
+            await(10_000) {
+                scenario.onActivity { activity ->
+                    rotatedPin = findPin(activity.window.decorView).orEmpty()
+                }
+                rotatedPin.matches(Regex("[0-9]{6}")) && rotatedPin != firstPin
+            }
+            assertEquals(
+                "rejected",
+                TvClient.exchange(endpoint, tvCommand("pair", "0".repeat(32)).put("pin", firstPin)).getString("state"),
+            )
+            val paired = TvClient.exchange(endpoint, tvCommand("pair", "0".repeat(32)).put("pin", rotatedPin))
+            assertEquals("paired", paired.getString("state"))
+            val linked = endpoint.copy(secret = paired.getString("secret"))
+            assertEquals("linked", TvClient.exchange(linked, tvCommand("ping", linked.secret)).getString("state"))
+            assertEquals("unlinked", TvClient.exchange(linked, tvCommand("unlink", linked.secret)).getString("state"))
+        }
+    }
+
+    private fun decodeQrRaw(): String {
         val image = instrumentation.uiAutomation.takeScreenshot()
         try {
             val pixels = IntArray(image.width * image.height)
             image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
             val source = RGBLuminanceSource(image.width, image.height, pixels)
-            return TvEndpoint.parse(MultiFormatReader().decode(BinaryBitmap(HybridBinarizer(source))).text)
+            return MultiFormatReader().decode(BinaryBitmap(HybridBinarizer(source))).text
         } finally { image.recycle() }
+    }
+
+    private fun decodeQr(): TvEndpoint = TvEndpoint.parse(decodeQrRaw())
+
+    private fun findPin(view: View): String? {
+        val desc = view.contentDescription?.toString().orEmpty()
+        if (view.isShown && desc.startsWith("Pairing code ")) return desc.removePrefix("Pairing code ").trim()
+        if (view is ViewGroup) for (index in 0 until view.childCount) {
+            findPin(view.getChildAt(index))?.let { return it }
+        }
+        return null
     }
 
     private fun hasQr(view: View): Boolean =

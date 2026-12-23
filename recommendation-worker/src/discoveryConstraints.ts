@@ -22,23 +22,75 @@ export function normalizeSpokenRuntime(query: string): string {
   });
 }
 
+const YEAR_MEDIA_NOUN = '(?:movies?|films?|series|shows?|releases?|titles?|thrillers?|comed(?:y|ies)|dramas?|horrors?|documentar(?:y|ies)|anime|sci[- ]?fi|filme?|serien?)';
+const OPEN_ENDED_AFTER_YEAR = /\s*(?:onwards?|on\b|and later|and newer|or later|or newer|to\b|through\b|[-–]|bis\b|إلى\b|ab\b)/i;
+
+/** Extracts an exact single release year requested by the user (e.g. "this year", "last year", "from 2026", "2026 movies"). */
+export function extractExactYearConstraint(query: string, year = new Date().getUTCFullYear()): number | undefined {
+ const lower = query.toLowerCase();
+ if (/\b(?:movies?|films?|series|shows?|releases?)\s+(?:from|of|in)\s+this\s+year\b|\b(?:this|current)\s+year(?:'s|’s)?\b|\b(?:dieses|diesem)\s+jahr\b|هذا العام|هذه السنة|السنة دي|هالسنة/i.test(lower)) {
+  return year;
+ }
+ if (/\blast\s+year(?:'s|’s)?\b|\bletztes\s+jahr\b|العام الماضي|السنة الماضية/i.test(lower)) {
+  return year - 1;
+ }
+ const inYear = /\b(?:released\s+in|out\s+in|in|of|aus|im\s+jahr)\s+((?:18|19|20)\d{2})\b|(?:\b(?:في|عام|سنة)\s*)((?:18|19|20)\d{2})\b/i.exec(lower);
+ if (inYear) {
+  const after = lower.slice(inYear.index + inYear[0].length);
+  if (!OPEN_ENDED_AFTER_YEAR.test(after)) {
+   return Number(inYear[1] || inYear[2]);
+  }
+ }
+ const yearBeforeNoun = new RegExp(`\\b((?:18|19|20)\\d{2})\\s+(?:[\\p{L}-]+\\s+){0,2}${YEAR_MEDIA_NOUN}\\b`, 'iu').exec(lower);
+ if (yearBeforeNoun) {
+  const prefix = lower.slice(0, yearBeforeNoun.index);
+  const after = lower.slice(yearBeforeNoun.index + yearBeforeNoun[0].length);
+  if (!/\b(?:like|similar to|blade runner|space odyssey|after|since|before|until|between)\s*$/i.test(prefix) && !/\s*[-–]/.test(lower.slice(yearBeforeNoun.index + 4, yearBeforeNoun.index + 6)) && !OPEN_ENDED_AFTER_YEAR.test(after)) {
+   return Number(yearBeforeNoun[1]);
+  }
+ }
+ const mediaFromYear = new RegExp(`\\b${YEAR_MEDIA_NOUN}\\s+from\\s+((?:18|19|20)\\d{2})\\b`, 'iu').exec(lower);
+ if (mediaFromYear) {
+  const after = lower.slice(mediaFromYear.index + mediaFromYear[0].length);
+  if (!OPEN_ENDED_AFTER_YEAR.test(after)) {
+   return Number(mediaFromYear[1]);
+  }
+ }
+ const standaloneFromYear = /^(?:(?:only|just|again|display|show|give|find|list|recommend|suggest)(?:\s+(?:me|us|again))?\s+)*from\s+((?:18|19|20)\d{2})\b/i.exec(lower.trim());
+ if (standaloneFromYear) {
+  const after = lower.trim().slice(standaloneFromYear[0].length);
+  if (!OPEN_ENDED_AFTER_YEAR.test(after)) {
+   return Number(standaloneFromYear[1]);
+  }
+ }
+ return undefined;
+}
+
 /** Deterministic constraints are checked on catalogue facts after curation. */
 export function discoveryConstraints(input:RecommendationFilters,query:string,year=new Date().getUTCFullYear()):RecommendationFilters {
  const filters={...input};
  // The latest explicit refinement replaces its dimension, while preserving others.
  const clauses=normalizeSpokenRuntime(query).split(/[\n,;]+/).map(v=>v.trim()).filter(Boolean);
  for(const clause of clauses){
-  if(/\b(?:recent|newer|latest|modern|more recent|neuere?|aktuell|neuste|letzten jahre)\b|أحدث|حديثة|حديثه|الأخيرة|الاخيرة/i.test(clause)){
+  const exactYear = extractExactYearConstraint(clause, year);
+  if (exactYear !== undefined) {
+   filters.minimumYear = exactYear;
+   filters.maximumYear = exactYear;
+  } else if (/\b(?:recent|newer|latest|modern|more recent|neuere?|aktuell|neuste|letzten jahre)\b|أحدث|حديثة|حديثه|الأخيرة|الاخيرة/i.test(clause)) {
    filters.minimumYear=Math.max(filters.minimumYear||0,year-3);filters.maximumYear=year;
   }
   const last=/(?:last|past|letzten)\s+(\d{1,2})\s*(?:years?|jahre)|آخر\s*(\d{1,2})\s*سنوات/i.exec(clause);
   if(last){filters.minimumYear=year-Number(last[1]||last[2])+1;filters.maximumYear=year;}
   const newer=/(?:newer|more recent)\s+than\s*((?:18|19|20)\d{2})/i.exec(clause);
-  if(newer)filters.minimumYear=Number(newer[1])+1;
+  if(newer){filters.minimumYear=Number(newer[1])+1;if(filters.maximumYear&&filters.maximumYear<filters.minimumYear)filters.maximumYear=undefined;}
   for(const m of clause.matchAll(/(?:after|since|from|ab|nach|seit|بعد|منذ)\s*((?:18|19|20)\d{2})/gi)){
+   const after=clause.slice(m.index+m[0].length);
    if(/(?:not|nicht)\s+$/i.test(clause.slice(0,m.index))){filters.maximumYear=Number(m[1]);continue;}
+   const isExactFrom=/^from\b/i.test(m[0]) && exactYear===Number(m[1]) && !OPEN_ENDED_AFTER_YEAR.test(after);
+   if(isExactFrom){filters.minimumYear=exactYear;filters.maximumYear=exactYear;continue;}
    filters.minimumYear=Number(m[1])+(/^(?:after|nach|بعد)/i.test(m[0])?1:0);
    if(filters.maximumYear&&filters.maximumYear<filters.minimumYear)filters.maximumYear=undefined;
+   if(OPEN_ENDED_AFTER_YEAR.test(after))filters.maximumYear=undefined;
   }
   for(const m of clause.matchAll(/(?:before|until|through|vor|bis|قبل|حتى)\s*((?:18|19|20)\d{2})/gi)){
    if(/(?:not|nicht)\s+$/i.test(clause.slice(0,m.index))){filters.minimumYear=Number(m[1]);continue;}

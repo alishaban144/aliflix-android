@@ -44,12 +44,20 @@ internal fun withPlaybackRoomConsent(activity: Activity, selection: PlaybackSele
     playbackRoomConsent?.invoke(activity, selection, proceed) ?: proceed()
 }
 
-internal fun launchNativeSelection(activity: Activity, selection: PlaybackSelection, language: String, autoSubtitles: Boolean) {
+internal fun launchNativeSelection(
+    activity: Activity,
+    selection: PlaybackSelection,
+    language: String,
+    autoSubtitles: Boolean,
+    explicitProvider: Boolean = false,
+) {
     withPlaybackRoomConsent(activity, selection) {
     activity.startActivity(Intent().setClassName(activity, "com.aliflix.app.player.NativePlayerActivity")
         .putExtra("selection", selection.nativeJson()).putExtra("subtitleLanguage", language)
         .putExtra("playTapElapsedMs", android.os.SystemClock.elapsedRealtime())
-        .putExtra("autoSubtitles", autoSubtitles), nativePhoneLaunchOptions(activity))
+        .putExtra("autoSubtitles", autoSubtitles)
+        .putExtra("explicitProvider", explicitProvider)
+        .putExtra("autoResume", true), nativePhoneLaunchOptions(activity))
     }
 }
 

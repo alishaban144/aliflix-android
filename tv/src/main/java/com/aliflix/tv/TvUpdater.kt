@@ -45,7 +45,7 @@ internal data class TvUpdate(
     }
 }
 
-internal data class TvUpdateUi(val action: String = "Check for updates", val detail: String = "", val busy: Boolean = false)
+internal data class TvUpdateUi(val action: String = "Check updates", val detail: String = "", val busy: Boolean = false)
 
 /** Downloads only release assets; both the digest and Android signing identity must agree. */
 internal class TvUpdater(
@@ -63,7 +63,7 @@ internal class TvUpdater(
     private var closed = false
     private var permissionPending = false
     private var running = false
-    var state = TvUpdateUi(detail = "Version ${installed.versionName}")
+    var state = TvUpdateUi(detail = installed.versionName.orEmpty())
         private set
 
     private fun show(value: TvUpdateUi) {
@@ -79,8 +79,8 @@ internal class TvUpdater(
         executor.execute {
             try { work() } catch (_: Exception) {
                 main.post { running = false; show(TvUpdateUi(
-                    if (update != null) "Retry download" else "Check for updates",
-                    if (update != null) "Download failed. Try again." else "Update check unavailable. Try again.")) }
+                    if (update != null) "Retry download" else "Check updates",
+                    if (update != null) "Failed" else "Unavailable")) }
             }
         }
     }
@@ -96,7 +96,7 @@ internal class TvUpdater(
     }
 
     fun check() {
-        perform("Checking…", "Looking for the latest Companion release.") {
+        perform("Checking…", "") {
             val connection = open(TV_UPDATE_URL)
             val info = try {
                 connection.inputStream.use { input ->
@@ -112,17 +112,17 @@ internal class TvUpdater(
                 }
             } finally { connection.disconnect() }
             when {
-                info.code <= installed.longVersionCode -> finish(TvUpdateUi(detail = "You're up to date · ${installed.versionName}")) {
+                info.code <= installed.longVersionCode -> finish(TvUpdateUi(detail = "Up to date · ${installed.versionName}")) {
                     update = null; ready = null
                 }
-                info.minimumSdk > Build.VERSION.SDK_INT -> finish(TvUpdateUi(detail = "The latest version requires a newer Android TV.")) {
+                info.minimumSdk > Build.VERSION.SDK_INT -> finish(TvUpdateUi(detail = "Incompatible")) {
                     update = null; ready = null
                 }
                 else -> {
                     val cached = destination(info)
                     val valid = cached.isFile && runCatching { verify(cached, info); true }.getOrDefault(false)
                     finish(TvUpdateUi(if (valid) "Install update" else "Update · ${info.version}",
-                        if (valid) "Verified and ready to install." else "Version ${info.version} is available.")) {
+                        if (valid) "Ready" else info.version)) {
                         update = info
                         ready = cached.takeIf { valid }
                     }
@@ -179,7 +179,7 @@ internal class TvUpdater(
                 if (target.exists()) check(target.delete())
                 check(temporary.renameTo(target))
                 folder.listFiles()?.filter { it != target && it.name.endsWith(".apk") }?.forEach { it.delete() }
-                finish(TvUpdateUi("Install update", "Verified and ready to install.")) { ready = target }
+                finish(TvUpdateUi("Install update", "Ready")) { ready = target }
             } finally { temporary.delete() }
         }
     }
@@ -206,14 +206,14 @@ internal class TvUpdater(
     }
 
     private fun install(file: File, launch: (Intent) -> Unit) {
-        if (!file.isFile) { ready = null; show(TvUpdateUi("Retry download", "The download is missing.")); return }
+        if (!file.isFile) { ready = null; show(TvUpdateUi("Retry download", "Missing")); return }
         if (!manager.canRequestPackageInstalls()) {
             permissionPending = true
             runCatching {
                 launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
             }.onFailure {
                 permissionPending = false
-                show(TvUpdateUi("Install update", "Allow installs from Aliflix Companion in Android settings."))
+                show(TvUpdateUi("Install update", "Permission needed"))
             }
             return
         }
@@ -221,14 +221,14 @@ internal class TvUpdater(
         runCatching {
             launch(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-        }.onFailure { show(TvUpdateUi("Install update", "Android could not open the installer. Try again.")) }
+        }.onFailure { show(TvUpdateUi("Install update", "Failed")) }
     }
 
     fun onResume(launch: (Intent) -> Unit) {
         if (permissionPending) {
             permissionPending = false
             if (manager.canRequestPackageInstalls()) ready?.let { install(it, launch) }
-            else show(TvUpdateUi("Install update", "Installation approval is required."))
+            else show(TvUpdateUi("Install update", "Permission needed"))
         }
     }
 

@@ -489,6 +489,11 @@ class NativePlaybackService : MediaSessionService() {
         playbackReady = false; playbackFailure = null; hasSelectedAudio = false
         activeRequest = prepared
         activeStreamUrl = next.url
+        activeServerLabel = ""
+        activeAvailableServers = emptyList()
+        activeSubtitleTrack = null
+        activeSubtitleTracks = emptyList()
+        activeVideoReleaseInfo = null
         renderedStreamUrl = null
         selection = runCatching {
             val json = JSONObject(next.selectionJson)
@@ -808,6 +813,11 @@ class NativePlaybackService : MediaSessionService() {
         NativeCastActivity.closeOutput()
         activeStreamUrl = null
         activeRequest = null
+        activeServerLabel = ""
+        activeAvailableServers = emptyList()
+        activeSubtitleTrack = null
+        activeSubtitleTracks = emptyList()
+        activeVideoReleaseInfo = null
         playbackReady = false; playbackFailure = null; hasSelectedAudio = false
         renderedStreamUrl = null
         handler.removeCallbacksAndMessages(null)
@@ -1092,6 +1102,36 @@ class NativePlaybackService : MediaSessionService() {
             // the updated item for Cast handoff, without interrupting native decoding.
 
         }
+
+        internal fun activeSelection(): PlaybackSelection? =
+            activeRequest?.selectionJson?.let { runCatching { nativeSelection(it) }.getOrNull() }
+
+        internal fun canReuseSession(
+            incoming: PlaybackSelection,
+            incomingScene: SharedSceneRange? = null,
+            explicitProvider: Boolean = false,
+        ): Boolean {
+            val service = activeService
+            return shouldReusePlaybackSession(
+                serviceActive = service != null,
+                releasing = service?.releasing == true,
+                hasStreamUrl = activeStreamUrl != null,
+                hasRequest = activeRequest != null,
+                activeSelection = activeSelection(),
+                incomingSelection = incoming,
+                hasActiveScene = activeScene != null,
+                hasIncomingScene = incomingScene != null,
+                explicitProvider = explicitProvider,
+                hasPlayerError = service?.player?.playerError != null,
+                playbackState = service?.player?.playbackState ?: Player.STATE_IDLE,
+            )
+        }
+
+        internal var activeServerLabel: String = ""
+        internal var activeAvailableServers: List<String> = emptyList()
+        internal var activeSubtitleTrack: SubtitleTrack? = null
+        internal var activeSubtitleTracks: List<SubtitleTrack> = emptyList()
+        internal var activeVideoReleaseInfo: VideoReleaseInfo? = null
 
         internal var embeddedSubtitlesActive = false
             private set

@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -193,7 +194,44 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
             center=Offset(screenSize.width*.5f,screenSize.height*.36f),radius=(screenSize.height*.66f).coerceAtLeast(1f))))
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).padding(horizontal=20.dp)) {
             Row(Modifier.fillMaxWidth().padding(vertical=if(compactComposer)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically) {
-                if (!chatLayout) Spacer(Modifier.weight(1f)) else Column(Modifier.weight(1f)) {
+                if (!chatLayout) {
+                    if (duplex != null || onDuplex != null) {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated))
+                                .padding(3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val liveSelected = duplex == null
+                            Text(
+                                "Live",
+                                color = if (liveSelected) AliflixBackgroundBase else AliflixContentSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (liveSelected) AliflixAccentSecondary else Color.Transparent)
+                                    .clickable(enabled = !liveSelected) { duplex?.switchToLive() }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("talk-mode-live"),
+                            )
+                            Text(
+                                "Duplex",
+                                color = if (!liveSelected) AliflixBackgroundBase else AliflixContentSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (!liveSelected) AliflixAccentSecondary else Color.Transparent)
+                                    .clickable(enabled = liveSelected) { onDuplex?.invoke() }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("talk-mode-duplex"),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                } else Column(Modifier.weight(1f)) {
                     Text("Talk",color=AliflixContentPrimary,fontSize=if(compactComposer)20.sp else 25.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                     if(!compactComposer&&playerMoment!=null)Text(playerMoment,color=AliflixContentSecondary,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(top=4.dp))
                 }
@@ -294,6 +332,11 @@ internal fun TalkVoiceScreen(session: TalkVoiceSession, onStart: () -> Unit, onC
                                         item { SuggestionChip(onClick={session.sendText("Only running series. Keep the other constraints from this search.")},label={Text("Running")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                     }
                                     item { SuggestionChip(onClick={session.sendText("More different titles with the same constraints. Exclude the ones already shown.")},label={Text("More")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
+                                    item {
+                                        val currentYear = remember { java.time.LocalDate.now().year }
+                                        val kind = if (line.titles.isNotEmpty() && line.titles.all { it.type == com.aliflix.app.model.MediaType.TV }) "series" else "movies"
+                                        SuggestionChip(onClick={session.sendText("Only $kind from $currentYear. Keep the other constraints.")},label={Text("$currentYear")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors())
+                                    }
                                     item { SuggestionChip(onClick={session.sendText("Only recent titles from the last 3 years. Keep the other constraints.")},label={Text("Recent")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                     item { SuggestionChip(onClick={session.sendText("Pick the best one from these options.")},label={Text("Pick one")},border=null,colors=AliflixSurfaceDefaults.suggestionChipColors()) }
                                 }

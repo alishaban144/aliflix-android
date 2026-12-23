@@ -42,7 +42,14 @@ internal object DetailPreloadStore {
     }
 }
 
-internal fun claimDetailPreload(selection: PlaybackSelection) {
+internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: Boolean = false) {
+    if (NativePlaybackService.canReuseSession(selection, explicitProvider = explicitProvider)) {
+        DetailPreloadStore.current?.cancel()
+        DetailPreloadStore.current = null
+        DetailPreloadStore.claimed?.cancel()
+        DetailPreloadStore.claimed = null
+        return
+    }
     DetailPreloadStore.claimed?.cancel()
     val session = DetailPreloadStore.current
     DetailPreloadStore.current = null
@@ -66,6 +73,7 @@ internal fun claimDetailPreload(selection: PlaybackSelection) {
     LaunchedEffect(selection.key, selection.source, enabled, lifecycle) {
         if (!enabled || (media.type == MediaType.TV && episode == null)) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (NativePlaybackService.canReuseSession(selection)) return@repeatOnLifecycle
             val network = activity.getSystemService(android.net.ConnectivityManager::class.java)
             val caps = network.getNetworkCapabilities(network.activeNetwork)
             val offline = com.aliflix.app.downloads.OfflineDownloads.get(activity).manager.downloadIndex

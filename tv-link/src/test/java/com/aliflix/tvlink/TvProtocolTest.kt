@@ -7,19 +7,62 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetAddress
 
 class TvProtocolTest {
-    @Test fun qrRoundTripAndInvalidDestinations() {
-        val endpoint = TvEndpoint("192.168.10.8", TV_PORT, "a".repeat(64), "b".repeat(64))
+    @Test fun qrRoundTripCompactAlphanumericAndLegacyCompatibility() {
+        val endpoint = TvEndpoint("192.168.178.31", TV_PORT, "a".repeat(64), tvPairingSecret())
+        val compact = endpoint.encodeQr()
+        assertTrue("Compact QR must stay in alphanumeric mode", compact.matches(Regex("[0-9A-Z $%*+\\-./:]+")))
+        assertTrue("Compact QR must fit QR Version 4-L (<=114 alphanumeric chars), got ${compact.length}", compact.length <= 105)
+        assertEquals(endpoint, TvEndpoint.parse(compact))
         assertEquals(endpoint, TvEndpoint.parse(endpoint.encode()))
-        listOf("127.0.0.1", "8.8.8.8", "192.168.0.999", "example.com").forEach { address ->
-            assertThrows(IllegalArgumentException::class.java) { endpoint.copy(address = address) }
-        }
-        assertThrows(IllegalArgumentException::class.java) { TvEndpoint.parse(endpoint.encode().replace(":1:", ":2:")) }
-        assertThrows(IllegalArgumentException::class.java) { endpoint.copy(secret = "short") }
+
+        val customPort = TvEndpoint("192.168.10.8", 48123, "c".repeat(64), "b".repeat(64))
+        assertEquals(customPort, TvEndpoint.parse(customPort.encodeQr()))
+        assertEquals(customPort, TvEndpoint.parse(customPort.encode()))
+
+        val pin = tvPairingPin()
+        assertTrue(pin.matches(Regex("[0-9]{6}")))
         assertNotEquals(tvSecret(), tvSecret())
-        assertTrue(secretsEqual(endpoint.secret, "b".repeat(64)))
-        assertFalse(secretsEqual(endpoint.secret, "a".repeat(64)))
+        assertEquals(32, tvPairingSecret().length)
+        assertTrue(secretsEqual(customPort.secret, "b".repeat(64)))
+        assertFalse(secretsEqual(customPort.secret, "a".repeat(64)))
+
+        listOf("127.0.0.1", "8.8.8.8", "192.168.0.999", "example.com").forEach { address ->
+            assertThrows(IllegalArgumentException::class.java) { customPort.copy(address = address) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { TvEndpoint.parse(customPort.encode().replace(":1:", ":2:")) }
+        assertThrows(IllegalArgumentException::class.java) { customPort.copy(secret = "short") }
+        assertThrows(IllegalArgumentException::class.java) { TvEndpoint.parse("ALIFLIX2:192.168.1.1::INVALID:ABC") }
+    }
+
+    @Test fun discoveredDeviceValidationAndUdpExchange() {
+        val fp = "d".repeat(64)
+        val device = TvDiscoveredDevice("Living Room TV", "192.168.178.31", TV_PORT, fp, pairing = true)
+        assertEquals(device, TvDiscoveredDevice.parse(device.json()))
+        assertThrows(IllegalArgumentException::class.java) {
+            TvDiscoveredDevice("Bad", "8.8.8.8", TV_PORT, fp, true)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TvDiscoveredDevice("Bad", "192.168.1.5", TV_PORT, "short", true)
+        }
+        val responder = TvDiscoveryResponder(
+            nameProvider = { "Living Room TV" },
+            addressProvider = { "192.168.178.31" },
+            port = TV_PORT,
+            fingerprint = fp,
+            isPairingProvider = { true },
+            bindPort = 0,
+        )
+        responder.use {
+            val found = TvDiscoveryClient.discover(
+                timeoutMs = 800,
+                port = it.boundPort,
+                targets = listOf(InetAddress.getByName("127.0.0.1")),
+            )
+            assertEquals(listOf(device), found)
+        }
     }
 
     @Test fun playbackWirePreservesCorrectedCuesAndAllSettings() {

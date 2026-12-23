@@ -9,31 +9,147 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 const val TV_PORT = 47475
+const val TV_DISCOVERY_PORT = 47476
+const val TV_NSD_SERVICE_TYPE = "_aliflixtv._tcp."
 const val TV_PROTOCOL = 1
 private const val MAX_FRAME = 8 * 1024 * 1024
-private val hexSecret = Regex("[0-9a-f]{64}")
+private val hexFingerprint = Regex("[0-9a-f]{64}")
+private val hexSecret = Regex("(?:[0-9a-f]{32}|[0-9a-f]{64})")
+private val pinRegex = Regex("[0-9]{6}")
+private val ipv4Regex = Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}")
+private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 fun tvSecret(): String = ByteArray(32).also(SecureRandom()::nextBytes).toHex()
+fun tvPairingSecret(): String = ByteArray(16).also(SecureRandom()::nextBytes).toHex()
+fun tvPairingPin(): String = "%06d".format(SecureRandom().nextInt(1_000_000))
 fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 255) }
 fun secretsEqual(a: String, b: String): Boolean =
     MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
+internal fun isLanIpv4(address: String): Boolean {
+    if (!ipv4Regex.matches(address)) return false
+    if (address.split('.').any { it.toIntOrNull() !in 0..255 }) return false
+    val ip = runCatching { InetAddress.getByName(address) }.getOrNull() ?: return false
+    return ip.isSiteLocalAddress || ip.isLinkLocalAddress
+}
+
+private fun hexToBytes(hex: String): ByteArray {
+    require(hex.length % 2 == 0)
+    return ByteArray(hex.length / 2) { index ->
+        hex.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+    }
+}
+
+internal fun base32Encode(bytes: ByteArray): String {
+    if (bytes.isEmpty()) return ""
+    val out = StringBuilder((bytes.size * 8 + 4) / 5)
+    var buffer = 0
+    var bitsLeft = 0
+    for (byte in bytes) {
+        buffer = (buffer shl 8) or (byte.toInt() and 0xFF)
+        bitsLeft += 8
+        while (bitsLeft >= 5) {
+            bitsLeft -= 5
+            out.append(BASE32_ALPHABET[(buffer shr bitsLeft) and 0x1F])
+        }
+    }
+    if (bitsLeft > 0) {
+        out.append(BASE32_ALPHABET[(buffer shl (5 - bitsLeft)) and 0x1F])
+    }
+    return out.toString()
+}
+
+internal fun base32Decode(value: String): ByteArray {
+    if (value.isEmpty()) return ByteArray(0)
+    val out = ByteArray((value.length * 5) / 8)
+    var buffer = 0
+    var bitsLeft = 0
+    var index = 0
+    for (ch in value) {
+        val digit = BASE32_ALPHABET.indexOf(ch)
+        require(digit >= 0) { "Invalid base32 character" }
+        buffer = (buffer shl 5) or digit
+        bitsLeft += 5
+        if (bitsLeft >= 8) {
+            bitsLeft -= 8
+            out[index++] = ((buffer shr bitsLeft) and 0xFF).toByte()
+        }
+    }
+    return out
+}
+
 data class TvEndpoint(val address: String, val port: Int, val fingerprint: String, val secret: String) {
     init {
-        require(address.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) &&
-            address.split(".").all { it.toInt() in 0..255 })
-        val ip = InetAddress.getByName(address)
-        require(ip.isSiteLocalAddress || ip.isLinkLocalAddress)
-        require(port in 1024..65535 && hexSecret.matches(fingerprint) && hexSecret.matches(secret))
+        require(isLanIpv4(address))
+        require(port in 1024..65535 && hexFingerprint.matches(fingerprint) && hexSecret.matches(secret))
     }
 
     fun encode(): String = "aliflix-tv:$TV_PROTOCOL:$address:$port:$fingerprint:$secret"
 
+    /** Compact QR Alphanumeric-mode representation (Version 4-L for 16-byte pairing secrets). */
+    fun encodeQr(): String {
+        val portPart = if (port == TV_PORT) "" else port.toString()
+        val fpPart = base32Encode(hexToBytes(fingerprint))
+        val secretPart = base32Encode(hexToBytes(secret))
+        return "ALIFLIX2:$address:$portPart:$fpPart:$secretPart"
+    }
+
     companion object {
         fun parse(value: String): TvEndpoint {
-            val parts = value.split(':')
+            val trimmed = value.trim()
+            if (trimmed.startsWith("ALIFLIX2:")) {
+                val parts = trimmed.split(':')
+                require(parts.size == 5 && parts[0] == "ALIFLIX2")
+                val port = if (parts[2].isEmpty()) TV_PORT else parts[2].toInt()
+                val fpBytes = base32Decode(parts[3])
+                require(fpBytes.size == 32)
+                val secretBytes = base32Decode(parts[4])
+                require(secretBytes.size == 16 || secretBytes.size == 32)
+                return TvEndpoint(parts[1], port, fpBytes.toHex(), secretBytes.toHex())
+            }
+            val parts = trimmed.split(':')
             require(parts.size == 6 && parts[0] == "aliflix-tv" && parts[1] == TV_PROTOCOL.toString())
             return TvEndpoint(parts[2], parts[3].toInt(), parts[4], parts[5])
+        }
+    }
+}
+
+data class TvDiscoveredDevice(
+    val name: String,
+    val address: String,
+    val port: Int,
+    val fingerprint: String,
+    val pairing: Boolean,
+) {
+    init {
+        require(name.isNotBlank() && name.length <= 64)
+        require(isLanIpv4(address))
+        require(port in 1024..65535 && hexFingerprint.matches(fingerprint))
+    }
+
+    fun json(): JSONObject = JSONObject()
+        .put("version", TV_PROTOCOL)
+        .put("name", name)
+        .put("address", address)
+        .put("port", port)
+        .put("fingerprint", fingerprint)
+        .put("pairing", pairing)
+
+    fun pinEndpoint(pin: String): TvEndpoint {
+        require(pinRegex.matches(pin))
+        return TvEndpoint(address, port, fingerprint, "0".repeat(32))
+    }
+
+    companion object {
+        fun parse(j: JSONObject): TvDiscoveredDevice {
+            require(j.optInt("version") == TV_PROTOCOL)
+            return TvDiscoveredDevice(
+                name = j.getString("name").trim().take(64),
+                address = j.getString("address"),
+                port = j.getInt("port"),
+                fingerprint = j.getString("fingerprint").lowercase(),
+                pairing = j.optBoolean("pairing", true),
+            )
         }
     }
 }

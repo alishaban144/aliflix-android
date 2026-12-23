@@ -9,6 +9,7 @@ import { TalkContextSchema, TalkContext, KnowledgeSchema, KnowledgeRequest, expl
 import { issueLiveToken, TALK_MODEL, TALK_VOICE, boundedJson } from './talkProviders';
 import { DuplexOfferSchema, answerDuplexOffer } from './talkDuplex';
 import { talkRecommendationPolicy, cachedTalkDiscovery, canRetainTalkResearch, talkRecommendationQuery, talkRecommendationCount, talkChatRecommendationCount, talkSeriesStatus, refineTalkCollection, simpleTalkDiscoveryGenres } from './talkIntent';
+import { extractExactYearConstraint } from './discoveryConstraints';
 import { TalkChat, TalkChatsRequestSchema, talkChatAccountOwner } from './talkChats';
 import { TmdbClient, tmdbCredentials } from './tmdb';
 import { ScenePacketSchema, observePlayerScene } from './talkSceneEvidence';
@@ -381,11 +382,18 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
     : version>=11
      ? Math.min(8,talkRecommendationCount(question||q.query,undefined,8))
      : Math.min(version>=6?8:3,talkRecommendationCount(question||q.query,q.count,3));
-  const query=talkRecommendationQuery(question,q.query,state.recommendationQuery);
+  const clientNow = (() => {
+   const rawDate = state.context.clientDate;
+   if (!rawDate || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return new Date();
+   const parsed = Date.parse(rawDate + 'T12:00:00Z');
+   return Number.isFinite(parsed) && Math.abs(parsed - Date.now()) <= 2 * DAY ? new Date(parsed) : new Date();
+  })();
+  const query=talkRecommendationQuery(question,q.query,state.recommendationQuery,clientNow);
   const inherited=query!==question?.trim()&&!!state.recommendationQuery&&query.includes(state.recommendationQuery);
   if(inherited&&!/\b(?:films?|movies?|series|shows?|tv)\b/i.test(question||q.query))q.mediaType=state.recommendationCollection?.[0]?.mediaType||state.selection?.[0]?.mediaType||q.mediaType;
   const narrowed=chat&&inherited?refineTalkCollection(state.recommendationCollection||[],question||q.query)?.filter(value=>!(q.excludeTitles||[]).includes(value.title)).slice(0,q.count):null;
-  const excludedTitles=[...new Set([...(state.context.recentSuggestions||[]),...(q.excludeTitles||[]),
+  const requestedAgainOrExactYear=extractExactYearConstraint(question||q.query,clientNow.getUTCFullYear())!==undefined||/\bagain\b/i.test(question||q.query);
+  const excludedTitles=requestedAgainOrExactYear?[]:[...new Set([...(state.context.recentSuggestions||[]),...(q.excludeTitles||[]),
    ...(inherited&&!narrowed?.length?(state.selection||[]).filter(v=>v.mediaType===q.mediaType).map(v=>v.title):[])])];
   let anchors=inherited?state.recommendationAnchors:undefined;
   if(!narrowed?.length&&q.canonicalAnchors?.length)anchors=q.canonicalAnchors;
@@ -399,7 +407,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
    anchors=identities.titles.map(v=>({tmdbId:v!.tmdbId,mediaType:v!.mediaType,title:v!.title}));
   }
 
-  const policy=talkRecommendationPolicy(query);
+  const policy=talkRecommendationPolicy(query,clientNow);
   const seriesStatus=talkSeriesStatus(query);if(seriesStatus)q.mediaType="tv";
 
   const reserved=this.read<Session>('live:'+session);if(!reserved||reserved.recommendationRequest!==id)return {immediate:{results:[],superseded:true,available:false,requiresPresentation:false,instruction:'This request was superseded. Do not speak or replace the current collection.'}};
@@ -408,9 +416,9 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   const useGemini4Live = hasGeminiCredentials(this.env);
   const excluded=new Set([...state.context.library.filter(v=>v.type===q.mediaType&&v.kind!=='saved').map(v=>v.id),
    ...(state.context.rejected||[]).filter(v=>v.type===q.mediaType).map(v=>v.id)].filter((value):value is number=>!!value));
-  const match=(collection:Awaited<ReturnType<typeof service.daily>>)=>cachedTalkDiscovery(query,collection,q.mediaType,excluded,excludedTitles,new Date(),q.count);
+  const match=(collection:Awaited<ReturnType<typeof service.daily>>)=>cachedTalkDiscovery(query,collection,q.mediaType,excluded,excludedTitles,clientNow,q.count);
   const catalogue=async()=>{
-   if(anchors?.length||!simpleTalkDiscoveryGenres(query))return [];
+   if(anchors?.length||!simpleTalkDiscoveryGenres(query,clientNow))return [];
    const cached=match(await service.daily(q.mediaType));
    if(!chat&&!v21)return cached;
    if(cached.length>=q.count!)return cached;
@@ -424,7 +432,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
    return service.tmdbFallback(q.mediaType,query,{...policy.filters,...(seriesStatus?{seriesStatus}:{})},[...excluded],excludedTitles,Math.max(q.count!,8)).catch(()=>[]);
   };
   const askPayload=AskRequestSchema.parse({requestId:id,mode:anchors?.length?'similar':'describe',anchors,mediaType:q.mediaType,aiModel:'gemini-4-live',voiceFast:!chat,candidateHints:useGemini4Live||chat||policy.filters.minimumYear?undefined:q.candidates,query:policy.query.slice(0,2000),filters:{...policy.filters,...(seriesStatus?{seriesStatus}:{}),excludedTitles},pageSize:chat?Math.min(24,Math.max(q.count!+4,12)):Math.min(16,Math.max(q.count!+2,8)),library:[...state.context.library.filter(v=>!!v.id).map(v=>({id:v.id,type:v.type,kind:v.kind})),...(state.context.rejected||[]).map(v=>({...v,kind:"dislike"}))]});
-  return {service,state,version,chat,v21,q,query,anchors,narrowed,catalogue,resilientFallback,askPayload};
+  return {service,state,version,chat,v21,q,query,clientNow,anchors,narrowed,catalogue,resilientFallback,askPayload};
  }
  private finalizeTalkRecommendations(session:string,id:string,ctx:Exclude<Awaited<ReturnType<TalkSession['prepareTalkRecommendations']>>, {immediate:unknown}>,result:{results:RecommendationResult[];cached?:boolean;researchBrief?:unknown},retained:boolean) {
   const {state,version,chat,v21,q,narrowed}=ctx;
@@ -464,7 +472,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
   if('immediate' in prepared){
    return new ReadableStream({start(c){c.enqueue(line({type:'final',payload:prepared.immediate}));c.close();}});
   }
-  const {service,chat,q,anchors,narrowed,catalogue,resilientFallback,askPayload}=prepared;
+  const {service,chat,q,clientNow,anchors,narrowed,catalogue,resilientFallback,askPayload}=prepared;
   let streamCancelled=false;
   return new ReadableStream({
    cancel:()=>{
@@ -483,7 +491,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
       if(narrowed?.length){
        finalResult={results:narrowed,cached:true};
       } else {
-       const simple=!anchors?.length&&simpleTalkDiscoveryGenres(prepared.query)!==null;
+       const simple=!anchors?.length&&simpleTalkDiscoveryGenres(prepared.query,clientNow)!==null;
        const backup=simple?catalogue().catch(()=>[]):undefined;
        let emittedTier=0;
        let lastPartialCount=0;
@@ -533,7 +541,7 @@ export class TalkSession extends DurableObject<RecommendationEnv> {
        let delay:ReturnType<typeof setTimeout>|undefined;
        try {
         const available=backup&&await Promise.race([streamPromise.then(()=>undefined,()=>undefined),
-         Promise.all([backup,new Promise<void>(resolve=>{delay=setTimeout(resolve,chat?5000:1600);})]).then(([results])=>emittedTier===0?results:undefined)]);
+         Promise.all([backup,new Promise<void>(resolve=>{delay=setTimeout(resolve,chat?2200:1200);})]).then(([results])=>emittedTier===0?results:undefined)]);
         if(available?.length){
          retained=true;
          this.ctx.waitUntil(service.cancel(session,id).catch(()=>undefined));

@@ -866,14 +866,22 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const includeIds = filters.includedGenres.map((g) => genreIdByName.get(normalize(g))).filter((v): v is number => !!v);
       const excludeIds = filters.excludedGenres.map((g) => genreIdByName.get(normalize(g))).filter((v): v is number => !!v);
       const today = new Date().toISOString().slice(0, 10);
+      const currentYear = Number(today.slice(0, 4));
+      const maxDate = filters.maximumYear
+        ? (`${filters.maximumYear}-12-31` < today ? `${filters.maximumYear}-12-31` : today)
+        : today;
+      const isCurrentYearNarrow = Boolean(
+        (filters.minimumYear && filters.minimumYear >= currentYear) ||
+        (filters.minimumYear && filters.maximumYear && filters.maximumYear - filters.minimumYear === 0 && filters.minimumYear >= currentYear - 1),
+      );
       const moodParams = plan.category ? discoveryParams(plan.category, type, 1, today, true) : {};
       const params: Record<string, string | number | boolean | undefined> = {
         ...moodParams,
         page: 1,
         sort_by: filters.minimumTmdbRating && filters.minimumTmdbRating >= 7.5 ? "vote_average.desc" : "popularity.desc",
-        "vote_count.gte": plan.hiddenGems ? 40 : 80,
+        "vote_count.gte": plan.hiddenGems ? 40 : isCurrentYearNarrow ? 15 : 80,
         "vote_count.lte": plan.hiddenGems ? 800 : undefined,
-        "vote_average.gte": filters.minimumTmdbRating ?? (plan.hiddenGems ? 7 : 6.4),
+        "vote_average.gte": filters.minimumTmdbRating ?? (plan.hiddenGems ? 7 : isCurrentYearNarrow ? 5.5 : 6.4),
         ...(includeIds.length ? { with_genres: includeIds.join(",") } : {}),
         ...(excludeIds.length ? { without_genres: [moodParams.without_genres, ...excludeIds].filter(Boolean).join(",") } : {}),
         "with_runtime.gte": filters.minimumRuntimeMinutes,
@@ -883,19 +891,24 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         ...(type === "tv"
           ? {
               ...(filters.minimumYear ? { "first_air_date.gte": `${filters.minimumYear}-01-01` } : {}),
-              "first_air_date.lte": filters.maximumYear ? `${filters.maximumYear}-12-31` : today,
+              "first_air_date.lte": maxDate,
             }
           : {
               ...(filters.minimumYear ? { "primary_release_date.gte": `${filters.minimumYear}-01-01` } : {}),
-              "primary_release_date.lte": filters.maximumYear ? `${filters.maximumYear}-12-31` : today,
+              "primary_release_date.lte": maxDate,
             }),
       };
       const pages = await Promise.allSettled([tmdb.discover(type, params), tmdb.discover(type, {...params, page: 2})]);
+      let rawItems = pages.flatMap(page => page.status === 'fulfilled' ? page.value.results : []);
+      if (isCurrentYearNarrow && rawItems.length < limit) {
+        const relaxed = await tmdb.discover(type, { ...params, page: 1, "vote_count.gte": 5, "vote_average.gte": filters.minimumTmdbRating ?? 0 }).catch(() => ({ results: [] }));
+        rawItems = [...rawItems, ...relaxed.results];
+      }
       const titleKey = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
       const blockedIds = new Set(excludedIds);
       const blockedTitles = new Set(excludedTitles.map(titleKey));
       const seen = new Set<number>();
-      const candidates = pages.flatMap(page => page.status === 'fulfilled' ? page.value.results : []).flatMap(item => {
+      const candidates = rawItems.flatMap(item => {
         if (item.adult || !item.poster_path || blockedIds.has(item.id) || seen.has(item.id)) return [];
         if (plan.category && !validDiscoveryItem(item, type, plan.category, today)) return [];
         if (plan.hiddenGems && ((item.vote_count ?? 0) < 40 || (item.vote_count ?? 0) > 800 || (item.vote_average ?? 0) < 7)) return [];
@@ -1096,7 +1109,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       const excluded=new Set([...request.library.filter(v=>v.type===request.mediaType&&(v.kind==='dislike'||request.mode!=='similar'&&v.kind!=='saved')).map(v=>v.id),...anchors.filter(a=>a.mediaType===request.mediaType).map(a=>a.tmdbId)]);
       const cataloguePlan = catalogueDiscoveryPlan(query);
       const catalogue = request.mode === 'describe' && !anchors.length && !request.candidateHints?.length && cataloguePlan &&
-        (cataloguePlan.category || cataloguePlan.hiddenGems || cataloguePlan.language || cataloguePlan.genres.length || effectiveFilters.maximumRuntimeMinutes)
+        (cataloguePlan.category || cataloguePlan.hiddenGems || cataloguePlan.language || cataloguePlan.genres.length ||
+          effectiveFilters.maximumRuntimeMinutes || effectiveFilters.minimumYear || effectiveFilters.maximumYear)
         ? this.tmdbFallback(request.mediaType, query, effectiveFilters, [...excluded], effectiveFilters.excludedTitles, request.pageSize)
         : undefined;
       if (catalogue) {
@@ -1115,8 +1129,31 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         try{return await this.env.ASK_RESEARCH.getByName(`anchor:${a.mediaType}:${a.tmdbId}`).relatedPicks(a.mediaType,a.tmdbId);}catch{return [] as RelatedPick[];}
       })).then(rows=>rows.flat().sort((a,b)=>Number(!!b.sharedCreator)-Number(!!a.sharedCreator)).slice(0,16)):Promise.resolve([] as RelatedPick[]);
       const tastePromise=Promise.all(researchTaste(request.library).filter(v=>v.kind==='favorite').slice(0,4).map(v=>this.env.ASK_RESEARCH.getByName('taste:'+v.type+':'+v.id).identity(v.type,'',0,v.id,started+4000).catch(()=>null)));
-      const recentRequested=(effectiveFilters.minimumYear??0)>=new Date().getUTCFullYear()-1||/\b(?:recent|latest|new|current|this year|2025|2026)\b|حديث|جديد|aktuell/i.test(query);
+      const today = new Date().toISOString().slice(0, 10);
+      const currentYear = Number(today.slice(0, 4));
+      const recentRequested=(effectiveFilters.minimumYear??0)>=currentYear-1||/\b(?:recent|latest|new|current|this year|2025|2026)\b|حديث|جديد|aktuell/i.test(query);
       const needsWebGrounding=recentRequested||request.mode==='similar'||Boolean(request.candidateHints?.length)||/\b(?:award|oscar|cannes|sundance|emmy|box office|true story|based on)\b/i.test(query);
+      const tmdbYearSeedPromise=(recentRequested&&!request.candidateHints?.length)?(async()=>{
+        try{
+          const minY=effectiveFilters.minimumYear??(currentYear-1);
+          const maxY=effectiveFilters.maximumYear??currentYear;
+          const maxSeedDate=`${maxY}-12-31`<today?`${maxY}-12-31`:today;
+          const tmdb=new TmdbClient(this.env,4,AbortSignal.any([signal,AbortSignal.timeout(1800)]));
+          const genreMap=await this.genreMap(request.mediaType,Date.now()+1800);
+          const genreIdByName=new Map([...genreMap.entries()].map(([id,name])=>[normalize(name),id]));
+          const incIds=effectiveFilters.includedGenres.map(g=>genreIdByName.get(normalize(g))).filter((v):v is number=>!!v);
+          const res=await tmdb.discover(request.mediaType,{
+            page:1,sort_by:'popularity.desc','vote_count.gte':minY>=currentYear?10:40,
+            ...(incIds.length?{with_genres:incIds.join(',')}:{}),
+            ...(effectiveFilters.originalLanguage?{with_original_language:effectiveFilters.originalLanguage}:{}),
+            ...(request.mediaType==='tv'?{'first_air_date.gte':`${minY}-01-01`,'first_air_date.lte':maxSeedDate}:{'primary_release_date.gte':`${minY}-01-01`,'primary_release_date.lte':maxSeedDate}),
+          });
+          return res.results.filter(v=>!v.adult&&v.poster_path).slice(0,24).map(v=>({
+            title:v.title||v.name||'',
+            year:Number((v.release_date||v.first_air_date||'').slice(0,4)),
+          })).filter(v=>v.title&&v.year>=minY&&v.year<=maxY);
+        }catch{return [] as Array<{title:string;year:number}>;}
+      })():Promise.resolve([] as Array<{title:string;year:number}>);
       const boundedTaste=boundedInference(tastePromise,signal,300).catch(()=>[]);
       const boundedRelated=boundedInference(relatedPromise,signal,400).catch(()=>[] as RelatedPick[]);
       const canonicalAnchors=await boundedInference(anchorPromise,signal,450).catch(()=>anchors.map(a=>({...a,year:'',creators:[] as string[],originalTitle:a.title})));
@@ -1128,7 +1165,7 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
         try{return await this.web({query:searchQuery,recent:false},searchSignal);}
         catch(error){remaining(signal);console.warn(JSON.stringify({event:'ask_search_unavailable',code:researchFailure(error)?.code||'SEARCH_UNAVAILABLE'}));return research;}
       })():Promise.resolve(research);
-      const [tasteRows,relatedRows,resolvedResearch]=await Promise.all([boundedTaste,boundedRelated,webPromise]);
+      const [tasteRows,relatedRows,resolvedResearch,tmdbYearSeeds]=await Promise.all([boundedTaste,boundedRelated,webPromise,tmdbYearSeedPromise]);
       research=resolvedResearch;
       remaining(signal);
       const filmFindings=research.evidence.filter(e=>!/complaints|reportfraud|robocalls/i.test(e.url)&&/\b(?:films?|movies?|cinema|director|television|series|thriller|comedy|drama|sci.fi)\b|أفلام|فيلم|مسلسل|Filme/i.test(e.title+' '+e.text));
@@ -1205,6 +1242,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
           picks.forEach(enqueue);
         } else {
           const input={query,mode:request.mode,mediaType:request.mediaType,anchors:canonicalAnchors,filters:effectiveFilters,
+            currentDate:today,
+            ...(tmdbYearSeeds.length?{catalogueCandidates:tmdbYearSeeds}:{}),
             favorites,count:Math.min(24,request.pageSize),searchAnswer:research.answer?.slice(0,900),
             sources:research.evidence.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
             catalogueConnections:relatedRows.slice(0,8).map(({title,year,why})=>({title,year,why}))};
@@ -1217,6 +1256,8 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
             let groqTimer:number|null=null;
             const groqInput={
               query,mode:request.mode,mediaType:request.mediaType,anchors:canonicalAnchors,
+              currentDate:today,
+              ...(tmdbYearSeeds.length?{catalogueCandidates:tmdbYearSeeds}:{}),
               filters:effectiveFilters,favorites,count:input.count,
               searchAnswer:research.answer?.slice(0,700),
               sources:research.evidence.slice(0,4).map(e=>({title:e.title,text:e.text.slice(0,320)})),
@@ -1393,7 +1434,46 @@ export class AskResearch extends DurableObject<RecommendationEnv> {
       }
       usage.generated=picks.length;
       remaining(signal);
-      const results=[...matched.entries()].sort(([a],[b])=>a-b).map(([,result])=>result).slice(0,Math.min(24,request.pageSize));
+      let results=[...matched.entries()].sort(([a],[b])=>a-b).map(([,result])=>result).slice(0,Math.min(24,request.pageSize));
+      if(results.length<Math.min(request.pageSize,6)&&(filters.minimumYear||filters.maximumYear)&&!request.candidateHints?.length){
+        try{
+          const minY=filters.minimumYear;
+          const maxY=filters.maximumYear;
+          const maxBackfillDate=maxY?(`${maxY}-12-31`<today?`${maxY}-12-31`:today):today;
+          const tmdb=new TmdbClient(this.env,4,AbortSignal.any([signal,AbortSignal.timeout(2500)]));
+          const genreMap=await this.genreMap(request.mediaType,Date.now()+2500);
+          const genreIdByName=new Map([...genreMap.entries()].map(([id,name])=>[normalize(name),id]));
+          const incIds=filters.includedGenres.map(g=>genreIdByName.get(normalize(g))).filter((v):v is number=>!!v);
+          const excIds=filters.excludedGenres.map(g=>genreIdByName.get(normalize(g))).filter((v):v is number=>!!v);
+          const backfillPage=await tmdb.discover(request.mediaType,{
+            page:1,sort_by:'popularity.desc',
+            'vote_count.gte':minY&&minY>=currentYear?10:40,
+            ...(incIds.length?{with_genres:incIds.join(',')}:{}),
+            ...(excIds.length?{without_genres:excIds.join(',')}:{}),
+            ...(filters.originalLanguage?{with_original_language:filters.originalLanguage}:{}),
+            ...(request.mediaType==='tv'?{...(minY?{'first_air_date.gte':`${minY}-01-01`}:{}),'first_air_date.lte':maxBackfillDate}:{...(minY?{'primary_release_date.gte':`${minY}-01-01`}:{}),'primary_release_date.lte':maxBackfillDate}),
+          });
+          const seenIds=new Set(results.map(r=>r.tmdbId));
+          const titleKey=(v:string)=>v.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+          const blockedTitles=new Set(filters.excludedTitles.map(titleKey));
+          for(const item of backfillPage.results){
+            if(results.length>=Math.min(24,request.pageSize))break;
+            if(item.adult||!item.poster_path||excluded.has(item.id)||seenIds.has(item.id))continue;
+            const c=toCandidate(item,request.mediaType,genreMap);
+            if(!c||!c.releaseDate||blockedTitles.has(titleKey(c.title))||!passesHardFilters(c,filters))continue;
+            seenIds.add(c.tmdbId);
+            results.push({
+              tmdbId:c.tmdbId,mediaType:request.mediaType,title:c.title,originalTitle:c.originalTitle,
+              posterPath:c.posterPath,backdropPath:c.backdropPath,releaseDate:c.releaseDate,
+              runtimeMinutes:c.runtimeMinutes,status:c.status,genres:c.genres,
+              originalLanguage:c.originalLanguage,originCountries:c.originCountries,
+              tmdbRating:c.tmdbRating,tmdbVoteCount:c.tmdbVoteCount,
+              matchLevel:'Relevant' as const,finalScore:0,matchReasons:[],
+              retrievalSources:[`https://www.themoviedb.org/${request.mediaType}/${c.tmdbId}`],
+            });
+          }
+        }catch{remaining(signal);}
+      }
       usage.elapsedMs=Date.now()-started;usage.firstResultsMs??=usage.elapsedMs;usage.verified=results.length;usage.accepted=results.length;
       const value:ResearchResult={results,metrics:usage,cached:false,...(request.candidateHints?.length?{researchBrief:{answer:research.answer?.slice(0,1200),excerpts:research.evidence.slice(0,5).map(v=>({title:v.title,url:v.url,text:v.text.slice(0,700)}))}}:{})};
       if(results.length)this.put(key,value,usage.pipeline==='tavily-tmdb'?300000:DAY);

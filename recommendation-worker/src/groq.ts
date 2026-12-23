@@ -487,6 +487,7 @@ export async function groqFastPicks(
         role: 'user',
         content:
           "You are Aliflix's cinema and television curator. Return real, released films or TV series matching the complete viewer request (mediaType, tone, era, setting, exclusions). " +
+          'Strictly honor filters.minimumYear and filters.maximumYear — never substitute older titles when asked for a specific year or currentDate year; prioritize catalogueCandidates and sources for recent releases. ' +
           'For Similar, prioritize closest creative/narrative/tonal matches and exclude anchors. Never repeat alreadySelected or excludedTitles. ' +
           `Aim for at least ${count} distinct titles. Each item needs canonical title, integer release year, and a crisp spoiler-free 4-8 word hook in the viewer's language.\n\nInput JSON:\n${JSON.stringify({ ...input, requestedCount: count })}`,
       }],

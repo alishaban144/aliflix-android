@@ -429,10 +429,11 @@ internal fun duplexFallbackIntent(
     val blockedDiscovery = Regex("\\b(favorites?|my list|watchlist|watched|history|earlier|what did|who said|logogram|scene|pause|resume|open|tell me about|explain|plot|ending|who directed|who stars|runtime)\\b")
     if (!blockedDiscovery.containsMatchIn(lower)) {
         val explicitDiscovery =
-            Regex("\\b(recommend|suggest|give me|find me|show me)\\b.*\\b(dark|psychological|movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|mystery|action|romance|something to watch|like\\s+\\w+)\\b")
+            Regex("\\b(recommend|suggest|give me|find me|show me|display(?:\\s+again)?)\\b.*\\b(dark|psychological|movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|mystery|action|romance|something to watch|like\\s+\\w+|from\\s+this\\s+year|from\\s+(?:18|19|20)\\d{2})\\b")
                 .containsMatchIn(lower) ||
-                Regex("\\b(movies?|films?|shows?|series|something|picks?|titles?)\\s+(like|similar to)\\b").containsMatchIn(lower) ||
-                Regex("^(?:(?:a\\s+few|some|any|one|two|three|four|five|six|seven|eight|nine|ten|good|great|best|top|dark|light|funny|scary|smart|weird|surreal|psychological|mind[\\s-]?bending|slow|fast|classic|new|recent|korean|japanese|french|german|arabic|sci[\\s-]?fi|horror|mystery|crime|action|romance|drama|comedy|thriller|documentary|anime|\\d{1,2})\\s+){1,5}(?:movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies))[?.!,]*$").containsMatchIn(lower)
+                Regex("\\b(movies?|films?|shows?|series|something|picks?|titles?)\\s+(like|similar to|from|in|of|about|released\\s+in)\\b").containsMatchIn(lower) ||
+                Regex("\\b(?:what should (?:i|we) watch|anything good to watch|surprise me)\\b").containsMatchIn(lower) ||
+                Regex("^(?:(?:a\\s+few|some|any|one|two|three|four|five|six|seven|eight|nine|ten|good|great|best|top|dark|light|funny|scary|smart|weird|surreal|psychological|mind[\\s-]?bending|slow|fast|classic|new|recent|latest|this\\s+year(?:'s|’s)?|last\\s+year(?:'s|’s)?|(?:18|19|20)\\d{2}s?|korean|japanese|french|german|arabic|sci[\\s-]?fi|horror|mystery|crime|action|romance|drama|comedy|thriller|documentary|anime|\\d{1,2})\\s+){1,5}(?:movies?|films?|shows?|series|thrillers?|comedies?|horrors?|sci[\\s-]?fi|anime|dramas?|documentar(?:y|ies)|releases?)[?.!,]*$").containsMatchIn(lower)
         if (explicitDiscovery) {
             val mediaType = if (Regex("\\b(tv|show|shows|series|anime|sitcom|season|episode|kdrama)\\b").containsMatchIn(lower)) "tv" else "movie"
             return DuplexFallbackCommand(

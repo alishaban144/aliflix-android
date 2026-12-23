@@ -886,11 +886,12 @@ private fun AliflixAppContent(
         com.aliflix.app.player.withPlaybackRoomConsent(activity, prepared) {
             viewModel.markPlayed(selection.media)
             playerSelection = prepared
-            com.aliflix.app.player.claimDetailPreload(prepared)
+            com.aliflix.app.player.claimDetailPreload(prepared, explicitProvider = requestedProvider != null)
             com.aliflix.app.player.launchNativeSelection(
                 activity, prepared,
                 playbackPreferences.preferredSubtitleLanguage.code,
                 playbackPreferences.autoDisplaySubtitles,
+                explicitProvider = requestedProvider != null,
             )
         }
     }
