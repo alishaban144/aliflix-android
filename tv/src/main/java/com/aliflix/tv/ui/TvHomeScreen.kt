@@ -195,8 +195,8 @@ fun TvHomeScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 86.dp, bottom = 56.dp),
-            verticalArrangement = Arrangement.spacedBy(26.dp),
+            contentPadding = PaddingValues(top = 80.dp, bottom = 48.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             // Dynamic Hero header (zero descriptive text — title, metadata chips, actions only).
             if (heroItem != null) {
@@ -205,8 +205,8 @@ fun TvHomeScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = TvPalette.SafeMargin)
-                            .padding(top = 36.dp, bottom = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                            .padding(top = 18.dp, bottom = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
                             text = heroItem.title,
@@ -390,7 +390,7 @@ fun TvPosterCard(
             }
         }
         androidx.compose.animation.AnimatedVisibility(
-            visible = focused,
+            visible = focused || media.posterUrl.isBlank(),
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth(),
@@ -429,7 +429,7 @@ fun TvContinueCard(
         onFocused = onFocused,
         containerColor = TvPalette.SurfacePrimary,
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.width(270.dp).height(152.dp),
+        modifier = Modifier.width(256.dp).height(128.dp),
     ) {
         AsyncImage(
             model = media.backdropUrl,

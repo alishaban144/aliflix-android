@@ -38,20 +38,20 @@ class TvStreamResolver(private val context: Context) {
         val id = media.id
         return if (media.type == TvMediaType.MOVIE) {
             listOf(
-                TvProviderCandidate("Atlantic", "https://atlantic.bz/embed/movie/$id", "https://atlantic.bz/"),
-                TvProviderCandidate("Flixer", "https://flixer.gd/watch/movie/$id", "https://flixer.gd/"),
+                TvProviderCandidate("ArrowTV · VidCine", "https://player.vidcine.net/embed/movie/$id", "https://arrowtv.net/"),
                 TvProviderCandidate("ArrowTV · Cinezo", "https://player.cinezo.live/embed/movie/$id", "https://arrowtv.net/"),
-                TvProviderCandidate("ArrowTV · VidQueen", "https://vidqueen.st/embed/movie/$id", "https://arrowtv.net/"),
+                TvProviderCandidate("Flixer", "https://flixer.gd/watch/movie/$id", "https://flixer.gd/"),
+                TvProviderCandidate("Atlantic", "https://atlantic.bz/embed/movie/$id", "https://atlantic.bz/"),
                 TvProviderCandidate("Movy", "https://www.movy.sx/movie/$id?play=true", "https://www.movy.sx/"),
             )
         } else {
             val s = season.coerceAtLeast(1)
             val e = episode.coerceAtLeast(1)
             listOf(
-                TvProviderCandidate("Atlantic", "https://atlantic.bz/embed/tv/$id/$s/$e", "https://atlantic.bz/"),
-                TvProviderCandidate("Flixer", "https://flixer.gd/watch/tv/$id/$s/$e", "https://flixer.gd/"),
+                TvProviderCandidate("ArrowTV · VidCine", "https://player.vidcine.net/embed/tv/$id/$s/$e", "https://arrowtv.net/"),
                 TvProviderCandidate("ArrowTV · Cinezo", "https://player.cinezo.live/embed/tv/$id/$s/$e", "https://arrowtv.net/"),
-                TvProviderCandidate("ArrowTV · VidQueen", "https://vidqueen.st/embed/tv/$id/$s/$e", "https://arrowtv.net/"),
+                TvProviderCandidate("Flixer", "https://flixer.gd/watch/tv/$id/$s/$e", "https://flixer.gd/"),
+                TvProviderCandidate("Atlantic", "https://atlantic.bz/embed/tv/$id/$s/$e", "https://atlantic.bz/"),
             )
         }
     }
@@ -198,7 +198,11 @@ class TvStreamResolver(private val context: Context) {
         val lower = raw.lowercase()
         if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
         val path = lower.substringBefore('?').substringBefore('#')
-        return path.endsWith(".m3u8")
+        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".mp4") || path.endsWith(".js") || path.endsWith(".css")) return false
+        return path.endsWith(".m3u8") ||
+            path.endsWith("/master") ||
+            lower.contains(".m3u8?") ||
+            lower.contains("format=m3u8")
     }
 
     private fun isAdHost(raw: String): Boolean {

@@ -293,7 +293,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                 TvPlayerScreen(
                                     playerView = playerView,
                                     title = pb?.title.orEmpty(),
-                                    subtitleBadge = activeMedia?.takeIf { it.type == TvMediaType.TV && activeEpisodeNumber > 0 }?.let { "S$activeSeason E$activeEpisodeNumber" },
+                                    subtitleBadge = activeMedia
+                                        ?.takeIf { it.type == TvMediaType.TV && activeEpisodeNumber > 0 }
+                                        ?.let { "S$activeSeason E$activeEpisodeNumber" }
+                                        ?.takeUnless { badge -> pb?.title?.endsWith(badge) == true },
                                     isPlaying = isPlaying,
                                     isEnded = isEnded,
                                     buffering = buffering,

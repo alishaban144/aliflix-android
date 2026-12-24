@@ -215,7 +215,9 @@ class TvHandoffTest {
 
     private fun findNodeByText(text: String): AccessibilityNodeInfo? {
         val automation = instrumentation.uiAutomation
-        automation.clearCache()
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            automation.clearCache()
+        }
         fun walk(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
             if (node == null) return null
             if (node.text?.toString() == text || node.contentDescription?.toString() == text) return node
