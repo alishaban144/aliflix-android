@@ -119,10 +119,15 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
 
     private fun bestTokenScore(qt: String, tTokens: List<String>): Double {
         var best = 0.0
+        val qPhon = phoneticKey(qt)
         for (tt in tTokens) {
             if (qt == tt) return 1.0
             if (qt.length >= 2 && tt.startsWith(qt)) { best = maxOf(best, 0.88); continue }
             if (qt.trimEnd('s') == tt.trimEnd('s') && qt.length >= 3) { best = maxOf(best, 0.95); continue }
+            if (qt.length >= 3 && tt.length >= 3 && qPhon.isNotEmpty() && qPhon == phoneticKey(tt)) {
+                best = maxOf(best, 0.88)
+                continue
+            }
             if (qt.length >= 4 && tt.length >= 4) {
                 val d = TypoTolerantTitleSearch.distance(qt, tt)
                 val maxLen = maxOf(qt.length, tt.length)
@@ -135,6 +140,18 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
         }
         return min(1.0, best)
     }
+
+    private fun phoneticKey(raw: String): String =
+        raw.replace("ph", "f")
+            .replace("gh", "")
+            .replace(Regex("^kn"), "n")
+            .replace(Regex("^wr"), "r")
+            .replace("ck", "k")
+            .replace("qu", "kw")
+            .replace("c", "k")
+            .replace("y", "i")
+            .replace(Regex("e$"), "")
+            .replace(Regex("(.)\\1+"), "$1")
 
     private fun normalize(raw: String): String =
         Normalizer.normalize(raw, Normalizer.Form.NFKD)
