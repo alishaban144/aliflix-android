@@ -91,6 +91,51 @@ private suspend fun pairWithPin(device: TvDiscoveredDevice, pin: String): TvEndp
     target.copy(secret = reply.getString("secret"))
 }
 
+private suspend fun syncStateToTv(context: Context, endpoint: TvEndpoint) = withContext(Dispatchers.IO) {
+    runCatching {
+        val app = context.applicationContext as? com.aliflix.app.AliflixApplication ?: return@runCatching
+        val lib = app.libraryStore.snapshot()
+        val settings = app.playerSettingsStore.settings.value
+        val subtitlePrefs = context.getSharedPreferences("native-subtitle-choice", Context.MODE_PRIVATE)
+        val preferredLang = subtitlePrefs.getString("language", "en")?.ifBlank { "en" } ?: "en"
+        val autoSub = subtitlePrefs.getBoolean("enabled", true)
+        fun com.aliflix.app.model.Media.toTvEntry() = TvLibraryEntry(
+            id = id,
+            type = type.routeName,
+            title = title,
+            posterPath = posterPath.orEmpty(),
+            backdropPath = backdropPath.orEmpty(),
+            year = year,
+            rating = imdbRating ?: rating,
+        )
+        val payload = TvSyncPayload(
+            myList = lib.myList.map { it.toTvEntry() },
+            favorites = lib.favorites.map { it.toTvEntry() },
+            recent = lib.recent.map { it.media.toTvEntry() },
+            progress = app.playbackProgressStore.snapshot().map { p ->
+                TvProgressEntry(
+                    key = p.key,
+                    positionMs = (p.positionSeconds * 1000.0).toLong().coerceAtLeast(0L),
+                    durationMs = (p.durationSeconds * 1000.0).toLong().coerceAtLeast(0L),
+                    updatedAt = p.updatedAtMillis,
+                    season = p.seasonNumber ?: 0,
+                    episode = p.episodeNumber ?: 0,
+                    episodeTitle = p.episodeTitle.orEmpty(),
+                )
+            },
+            preferences = TvSyncedPreferences(
+                subtitleLanguage = preferredLang,
+                subtitleSize = settings.subtitleFontSizeSp,
+                subtitleOpacity = settings.subtitleBackgroundOpacity,
+                lowQuality = settings.preferredVideoQuality == com.aliflix.app.player.PreferredVideoQuality.LOW,
+                playNextEpisode = settings.playNextEpisode,
+                autoSubtitles = autoSub,
+            ),
+        )
+        TvClient.exchange(endpoint, tvCommand("sync-state", endpoint.secret).put("state", payload.json()))
+    }
+}
+
 private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = withContext(Dispatchers.IO) {
     val id = tvSecret()
     fun exchange(command: String) = TvClient.exchange(endpoint, tvCommand(command, endpoint.secret).put("id", id)).optString("state")
@@ -177,6 +222,7 @@ internal fun TvLinkDialog(
         latestPreparing()
         scope.launch {
             try {
+                syncStateToTv(context, endpoint)
                 val connection = sendPlayback(endpoint, payload)
                 withContext(Dispatchers.IO) { runCatching { store.saveSession(connection) } }
                 latestStarted()
@@ -205,6 +251,7 @@ internal fun TvLinkDialog(
         pinInput = ""
         busy = false
         status = "Linked"
+        scope.launch { syncStateToTv(context, paired) }
         if (playing) transfer(paired)
     }
 

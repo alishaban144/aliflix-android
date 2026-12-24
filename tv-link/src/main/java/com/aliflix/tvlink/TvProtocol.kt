@@ -193,6 +193,21 @@ data class TvTrack(val language: String = "", val label: String = "", val id: St
     }
 }
 
+data class TvEpisodeRef(
+    val season: Int,
+    val episode: Int,
+    val title: String,
+    val stillUrl: String = "",
+) {
+    fun json() = JSONObject().put("season", season).put("episode", episode)
+        .put("title", title).put("stillUrl", stillUrl)
+    companion object {
+        fun parse(j: JSONObject?) = j?.takeIf { it.optInt("season") >= 0 && it.optInt("episode") > 0 }?.let {
+            TvEpisodeRef(it.optInt("season"), it.optInt("episode"), it.optString("title"), it.optString("stillUrl"))
+        }
+    }
+}
+
 data class TvPlayback(
     val stream: TvStream,
     val title: String,
@@ -210,6 +225,16 @@ data class TvPlayback(
     val subtitleOpacity: Float = 0f,
     val subtitleOffset: Int = 0,
     val boostAudio: Boolean = false,
+    // Optional metadata for standalone TV Sync With Audio & Next Episode (TV_PROTOCOL=1 compatible)
+    val tmdbId: Int = 0,
+    val mediaType: String = "",
+    val season: Int = 0,
+    val episode: Int = 0,
+    val originalLanguage: String = "",
+    val nextEpisode: TvEpisodeRef? = null,
+    val introStartMs: Long = -1L,
+    val introEndMs: Long = -1L,
+    val outroStartMs: Long = -1L,
 ) {
     init {
         require(title.isNotBlank() && title.length <= 512 && positionMs >= 0)
@@ -228,6 +253,9 @@ data class TvPlayback(
         .put("speed", speed.toDouble()).put("lowQuality", lowQuality).put("zoom", zoom)
         .put("subtitleSize", subtitleSize.toDouble()).put("subtitleOpacity", subtitleOpacity.toDouble())
         .put("subtitleOffset", subtitleOffset).put("boostAudio", boostAudio)
+        .put("tmdbId", tmdbId).put("mediaType", mediaType).put("season", season).put("episode", episode)
+        .put("originalLanguage", originalLanguage).put("nextEpisode", nextEpisode?.json())
+        .put("introStartMs", introStartMs).put("introEndMs", introEndMs).put("outroStartMs", outroStartMs)
 
     companion object {
         fun parse(j: JSONObject) = TvPlayback(TvStream.parse(j.getJSONObject("stream")), j.getString("title"),
@@ -235,7 +263,10 @@ data class TvPlayback(
             j.optString("subtitles"), j.optString("subtitleLanguage"), j.optJSONObject("companion")?.let(TvStream::parse),
             j.optLong("companionOffset"), j.optDouble("speed", 1.0).toFloat(), j.optBoolean("lowQuality"),
             j.optBoolean("zoom"), j.optDouble("subtitleSize", 24.0).toFloat(), j.optDouble("subtitleOpacity", 0.0).toFloat(),
-            j.optInt("subtitleOffset"), j.optBoolean("boostAudio"))
+            j.optInt("subtitleOffset"), j.optBoolean("boostAudio"),
+            j.optInt("tmdbId"), j.optString("mediaType"), j.optInt("season"), j.optInt("episode"),
+            j.optString("originalLanguage"), TvEpisodeRef.parse(j.optJSONObject("nextEpisode")),
+            j.optLong("introStartMs", -1L), j.optLong("introEndMs", -1L), j.optLong("outroStartMs", -1L))
     }
 }
 
@@ -257,3 +288,137 @@ fun writeTvFrame(output: DataOutputStream, message: JSONObject) {
 
 fun tvCommand(command: String, secret: String): JSONObject =
     JSONObject().put("version", TV_PROTOCOL).put("command", command).put("secret", secret)
+
+data class TvLibraryEntry(
+    val id: Int,
+    val type: String,
+    val title: String,
+    val posterPath: String = "",
+    val backdropPath: String = "",
+    val year: String = "",
+    val rating: Double = 0.0,
+) {
+    fun json() = JSONObject()
+        .put("id", id)
+        .put("type", type)
+        .put("title", title)
+        .put("posterPath", posterPath)
+        .put("backdropPath", backdropPath)
+        .put("year", year)
+        .put("rating", rating)
+
+    companion object {
+        fun parse(j: JSONObject): TvLibraryEntry? {
+            val id = j.optInt("id")
+            val title = j.optString("title").trim()
+            if (id <= 0 || title.isEmpty()) return null
+            val type = if (j.optString("type").equals("tv", true)) "tv" else "movie"
+            return TvLibraryEntry(
+                id = id,
+                type = type,
+                title = title,
+                posterPath = j.optString("posterPath"),
+                backdropPath = j.optString("backdropPath"),
+                year = j.optString("year"),
+                rating = j.optDouble("rating", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            )
+        }
+    }
+}
+
+data class TvProgressEntry(
+    val key: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAt: Long,
+    val season: Int = 0,
+    val episode: Int = 0,
+    val episodeTitle: String = "",
+) {
+    fun json() = JSONObject()
+        .put("key", key)
+        .put("positionMs", positionMs.coerceAtLeast(0L))
+        .put("durationMs", durationMs.coerceAtLeast(0L))
+        .put("updatedAt", updatedAt.coerceAtLeast(0L))
+        .put("season", season.coerceAtLeast(0))
+        .put("episode", episode.coerceAtLeast(0))
+        .put("episodeTitle", episodeTitle)
+
+    companion object {
+        fun parse(j: JSONObject): TvProgressEntry? {
+            val key = j.optString("key").trim()
+            if (key.isEmpty()) return null
+            return TvProgressEntry(
+                key = key,
+                positionMs = j.optLong("positionMs", 0L).coerceAtLeast(0L),
+                durationMs = j.optLong("durationMs", 0L).coerceAtLeast(0L),
+                updatedAt = j.optLong("updatedAt", 0L).coerceAtLeast(0L),
+                season = j.optInt("season", 0).coerceAtLeast(0),
+                episode = j.optInt("episode", 0).coerceAtLeast(0),
+                episodeTitle = j.optString("episodeTitle"),
+            )
+        }
+    }
+}
+
+data class TvSyncedPreferences(
+    val subtitleLanguage: String = "en",
+    val subtitleSize: Float = 24f,
+    val subtitleOpacity: Float = 0.2f,
+    val lowQuality: Boolean = false,
+    val playNextEpisode: Boolean = true,
+    val autoSubtitles: Boolean = true,
+) {
+    fun json() = JSONObject()
+        .put("subtitleLanguage", subtitleLanguage)
+        .put("subtitleSize", subtitleSize.toDouble())
+        .put("subtitleOpacity", subtitleOpacity.toDouble())
+        .put("lowQuality", lowQuality)
+        .put("playNextEpisode", playNextEpisode)
+        .put("autoSubtitles", autoSubtitles)
+
+    companion object {
+        fun parse(j: JSONObject?) = TvSyncedPreferences(
+            subtitleLanguage = j?.optString("subtitleLanguage")?.ifBlank { "en" } ?: "en",
+            subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.coerceIn(12f, 48f) ?: 24f,
+            subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f,
+            lowQuality = j?.optBoolean("lowQuality", false) ?: false,
+            playNextEpisode = j?.optBoolean("playNextEpisode", true) ?: true,
+            autoSubtitles = j?.optBoolean("autoSubtitles", true) ?: true,
+        )
+    }
+}
+
+/** Snapshot pushed from phone to TV on link & opportunistically on connect so TV works standalone forever after. */
+data class TvSyncPayload(
+    val myList: List<TvLibraryEntry> = emptyList(),
+    val favorites: List<TvLibraryEntry> = emptyList(),
+    val recent: List<TvLibraryEntry> = emptyList(),
+    val progress: List<TvProgressEntry> = emptyList(),
+    val preferences: TvSyncedPreferences = TvSyncedPreferences(),
+) {
+    fun json() = JSONObject()
+        .put("myList", org.json.JSONArray().apply { myList.take(200).forEach { put(it.json()) } })
+        .put("favorites", org.json.JSONArray().apply { favorites.take(200).forEach { put(it.json()) } })
+        .put("recent", org.json.JSONArray().apply { recent.take(100).forEach { put(it.json()) } })
+        .put("progress", org.json.JSONArray().apply { progress.take(300).forEach { put(it.json()) } })
+        .put("preferences", preferences.json())
+
+    companion object {
+        private fun parseList(arr: org.json.JSONArray?): List<TvLibraryEntry> {
+            if (arr == null) return emptyList()
+            return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(TvLibraryEntry::parse) }
+        }
+        private fun parseProgress(arr: org.json.JSONArray?): List<TvProgressEntry> {
+            if (arr == null) return emptyList()
+            return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(TvProgressEntry::parse) }
+        }
+        fun parse(j: JSONObject) = TvSyncPayload(
+            myList = parseList(j.optJSONArray("myList")),
+            favorites = parseList(j.optJSONArray("favorites")),
+            recent = parseList(j.optJSONArray("recent")),
+            progress = parseProgress(j.optJSONArray("progress")),
+            preferences = TvSyncedPreferences.parse(j.optJSONObject("preferences")),
+        )
+    }
+}

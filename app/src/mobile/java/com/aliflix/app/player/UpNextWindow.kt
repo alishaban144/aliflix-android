@@ -6,8 +6,14 @@ internal fun upNextWindowStart(durationMs: Long, segments: List<IntroSegment>): 
     val tail = (durationMs / 10).coerceIn(1_000, 30_000)
     // Up Next needs the verified credit START. A rip may end a few seconds
     // before the database end timestamp; that must not discard its valid start.
-    val marker = segments.filter { it.kind == IntroSegmentKind.OUTRO &&
-        it.startMs >= 0 && it.startMs < durationMs && it.endMs > it.startMs }
-        .minOfOrNull { it.startMs }
+    // On full-length episodes (>= 2 min), reject corrupt crowdsourced outro markers
+    // starting in the first half of the episode.
+    val minPlausibleStart = if (durationMs >= 120_000L) durationMs / 2 else 0L
+    val marker = segments.filter {
+        it.kind == IntroSegmentKind.OUTRO &&
+            it.startMs >= minPlausibleStart &&
+            it.startMs < durationMs &&
+            it.endMs > it.startMs
+    }.minOfOrNull { it.startMs }
     return minOf(marker ?: durationMs, durationMs - tail)
 }

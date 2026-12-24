@@ -609,11 +609,77 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         val endMs: Long,
     )
     private var inMemorySceneCorrection: SceneCorrection? = null
+    private var lastActGuardCheckMs = 0L
+    private var actGuardJob: Job? = null
     internal val appliedSubtitleCorrection: AudioSubtitleCorrection? get() = audioCorrection
 
-    private fun currentSceneCorrection(): SceneCorrection? = inMemorySceneCorrection?.takeIf {
-        val position = controller?.currentPosition ?: return@takeIf false
-        position in it.startMs..it.endMs
+    // Never expire a local/scene correction back to raw unsynced subtitles after 80 s;
+    // keep it active until replaced by a better multi-act/alternate-file fit or user reset.
+    private fun currentSceneCorrection(): SceneCorrection? = inMemorySceneCorrection
+
+    /**
+     * Silent background act-follow self-healing: when a local/piecewise correction is
+     * active and playback crosses into a new unanchored act (>120 s away or seeked >90 s),
+     * quietly verify live speech evidence and refine/append a TimingRegion without wiping
+     * captions or disrupting playback.
+     */
+    private fun maybeHealActDrift() {
+        if (actGuardJob?.isActive == true || audioSyncJob?.isActive == true) return
+        val activeCorr = audioCorrection ?: return
+        if (activeCorr.model !in setOf("asr_fuzzy_local", "piecewise_act_breaks", "local_scene")) return
+        val posMs = controller?.currentPosition ?: return
+        if (kotlin.math.abs(posMs - lastActGuardCheckMs) < 120_000L) return
+        val liveWindows = NativePlaybackService.softSpeechEvidence()
+        if (liveWindows.isEmpty()) return
+        val cues = activeSubtitleCues.toList()
+        if (cues.size < 8) return
+        val key = audioCorrectionKey ?: return
+        val manualDelay = settingsStore.settings.value.subtitleDelaySeconds
+        val posSec = posMs / 1000.0
+        val nearWindows = liveWindows.filter { w ->
+            val end = w.start + w.speech.size.toDouble() / SPEECH_HZ
+            end >= posSec - 35.0 && w.start <= posSec + 5.0
+        }
+        if (nearWindows.isEmpty()) return
+        lastActGuardCheckMs = posMs
+        actGuardJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                SubtitleAudioSyncEngine.align(
+                    SyncRequest(
+                        cues = cues,
+                        windows = nearWindows,
+                        currentPositionSeconds = posSec,
+                        mediaDurationSeconds = NativePlaybackService.mediaDurationSeconds(),
+                        maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
+                        allowLocalSceneFallback = true,
+                        requireWideSpan = false,
+                    ),
+                )
+            }
+            val candidate = result.correction ?: return@launch
+            if (result.status != SyncStatus.SYNCED || result.score < 0.72) return@launch
+            if (key != audioCorrectionKey) return@launch
+            val currentShift = activeCorr.regions.lastOrNull {
+                val cueIdx = cues.indexOfFirst { c -> c.endSeconds >= posSec - candidate.offset }.coerceAtLeast(0)
+                it.firstCue <= cueIdx
+            }?.offset ?: activeCorr.offset
+            if (kotlin.math.abs(candidate.offset - currentShift) < 0.75) return@launch
+            val splitCue = cues.indexOfFirst { it.startSeconds >= posSec - candidate.offset }.coerceAtLeast(1)
+            val baseRegions = activeCorr.regions.ifEmpty { listOf(TimingRegion(0, activeCorr.offset)) }
+            val updatedRegions = (baseRegions.filter { it.firstCue < splitCue } + TimingRegion(splitCue, candidate.offset))
+                .sortedBy { it.firstCue }
+            val refined = activeCorr.copy(
+                regions = updatedRegions,
+                model = "piecewise_act_breaks",
+            )
+            val presentation = refined.compensatingManualDelay(manualDelay) ?: return@launch
+            inMemorySceneCorrection = SceneCorrection(key, presentation, posMs, Long.MAX_VALUE)
+            audioCorrection = presentation
+            lastCorrectionRefreshKey = null
+            NativePlaybackService.updateSubtitles(renderSubtitleVtt(activeSubtitleCuesJson, manualDelay))
+            updateSubtitleCues()
+            android.util.Log.i("AliflixAudioSync", "act_guard_refined:cue=$splitCue,newOffset=${candidate.offset}")
+        }
     }
     private var audioCorrectionKey: String? = null
     private var correctionIdentity: List<String?>? = null
@@ -953,8 +1019,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         settingsStore.updatePlaybackSpeed(speed)
                         controller?.setPlaybackSpeed(speed)
                     },
-                    onEpisode = { selectEpisode(it, recordPlay = true) },
-                    onAutoEpisode = { selectEpisode(it, recordPlay = false) },
+                    onEpisode = { selectEpisode(it, recordPlay = true, forceStartFromZero = false) },
+                    onAutoEpisode = { selectEpisode(it, recordPlay = true, forceStartFromZero = true) },
                     onReceiver = ::openReceiverPicker,
                     onBrightnessSwipe = ::adjustBrightness,
                     onVolumeSwipe = ::adjustVolume,
@@ -1197,7 +1263,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
     }
 
-    private fun selectEpisode(episode: Episode, recordPlay: Boolean) {
+    private fun selectEpisode(episode: Episode, recordPlay: Boolean, forceStartFromZero: Boolean = false) {
         val current = selection ?: return
         if (current.seasonNumber==episode.seasonNumber && current.episodeNumber==episode.number) { controller?.play();return }
         val activeLocalId = NativePlaybackService.activeRequest?.takeIf { it.isLocalMedia }?.localMediaId?.takeIf(String::isNotBlank)
@@ -1209,7 +1275,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 recordCurrentProgress(urgent = true)
                 resetTalkForMediaChange()
                 sceneRange = null
-                startNative(nextRequest)
+                startNative(if (forceStartFromZero) nextRequest.copy(positionMs = 0L) else nextRequest)
                 return
             }
         }
@@ -1227,7 +1293,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         exhaustedSources.clear(); triedServers.clear()
         recoveryCount = 0
         loadEpisodeQueue()
-        prepareSelection()
+        if (forceStartFromZero) prepareSelection(positionMs = 0L) else prepareSelection()
     }
 
     private val episodeRepository by lazy { com.aliflix.app.data.MobileEpisodeRepository(this,
@@ -1706,6 +1772,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (introKey != selection?.key) {
             introKey = selection?.key; introJob?.cancel(); ui = ui.copy(segments = emptyList())
             selection?.takeIf { !(activeForIntro?.isLocalMedia == true && it.media.id <= 0) }?.let { current -> introJob = lifecycleScope.launch {
+                val waitDeadline = android.os.SystemClock.elapsedRealtime() + 10_000L
+                while ((controller?.duration ?: 0L) <= 0L && selection?.key == current.key &&
+                    android.os.SystemClock.elapsedRealtime() < waitDeadline) {
+                    delay(250)
+                }
+                if (selection?.key != current.key) return@launch
                 MobileSkipMarkers(this@NativePlayerActivity).discover(current, { controller?.duration ?: 0L }) { markers ->
                     if (selection?.key == current.key) ui = ui.copy(segments = markers)
                 }
@@ -2089,6 +2161,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 audioEditionRollback = null
                 reconcileSyncedCaptions()
                 refreshAudioCorrection()
+                maybeHealActDrift()
                 if (party.state.value.active) resumePreparedPlayback()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
@@ -2464,6 +2537,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     if (selection?.key != current.key && selection?.key != candidate.key) return@launch
                     warmedEpisode = Triple(candidate, resolvedServer, request)
                     warmedAt = android.os.SystemClock.elapsedRealtime()
+                    // Re-warm cleanly if playback pauses in credits past the 120 s freshness TTL.
+                    delay(120_000L)
+                    if (warmedEpisode?.first?.key == candidate.key && selection?.key == current.key) {
+                        warmedEpisode = null
+                        continue
+                    }
                 } catch (error: Exception) { ensureActive(); delay(3_000); continue }
                 finally { adapter.close() }
                 return@launch
@@ -2587,7 +2666,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     return@withTimeout
                 }
             }
-            delay(100)
+            delay(25)
         }
     }
 
@@ -3010,6 +3089,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 ui = ui.copy(activeSubtitleTrack = loaded,
                     subtitleTracks = normalizeMobileSubtitleTracks(listOf(loaded) + ui.subtitleTracks), subtitleError = null)
                 refreshAudioCorrection()
+                maybeHealActDrift()
             }
             ui = ui.copy(subtitleLoading = false)
         }
@@ -3293,6 +3373,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         val videoFrameRate = NativePlaybackService.selectedVideoFrameRate()
         val manualDelay = settingsStore.settings.value.subtitleDelaySeconds
         val embeddedRef = NativePlaybackService.embeddedReference()?.takeIf { it.complete }?.cues
+        audioSyncLogger = { android.util.Log.i("AliflixAudioSync", it) }
         audioSyncJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val owner = currentCoroutineContext()[Job]
             fun contextChanged(): Boolean {
@@ -3349,7 +3430,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             }
             val provider = findTracks { current -> FlixerSubtitleRepository.tracks(current, refresh = true) }
             try {
-                val budgetMs = 28_000L
+                val budgetMs = 32_000L
                 val deadline = android.os.SystemClock.elapsedRealtime() + budgetMs
                 val finalResolution = AudioSyncDeadline.run(
                     clock = android.os.SystemClock::elapsedRealtime,
@@ -3413,7 +3494,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             knownDurationSeconds = knownDuration,
                             existingWindows = liveWindows,
                             cues = originals,
-                            budgetMs = 13_000L,
+                            budgetMs = 11_000L,
                         ) { progress ->
                             deadlineCheck()
                             if (isFencedOut()) throw CancellationException("audio_sync_identity")
@@ -3582,7 +3663,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         } else null
                     } else null
 
-                    if (directHitOnActive?.correction != null) {
+                    val directCorr = directHitOnActive?.correction
+                    val directIsCleanLinear = directCorr != null &&
+                        !directHitOnActive.isLocalSceneOnly &&
+                        directCorr.regions.isEmpty() &&
+                        kotlin.math.abs(directCorr.rate - 1.0) < 0.0002 &&
+                        kotlin.math.abs(directCorr.offset) <= 2.0 &&
+                        directHitOnActive.agreeingWindows >= 2
+                    if (directIsCleanLinear) {
                         return@run SubtitleCandidateSyncResolver.Resolution(result = directHitOnActive)
                     }
                     val preparedReferences = syncReferences
@@ -3890,7 +3978,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         correctionStore.put(committedKey, presentation)
                     } else {
                         val anchorMs = (position * 1000).toLong()
-                        inMemorySceneCorrection = SceneCorrection(committedKey, presentation, anchorMs - 50_000, anchorMs + 80_000)
+                        lastActGuardCheckMs = anchorMs
+                        inMemorySceneCorrection = SceneCorrection(committedKey, presentation, anchorMs, Long.MAX_VALUE)
                     }
                     audioCorrection = presentation
                     lastCorrectionRefreshKey = null
@@ -4143,6 +4232,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private fun updateSubtitleCues() {
         if (!::subtitles.isInitialized) return
         refreshAudioCorrection()
+        maybeHealActDrift()
         val current = controller
         val external = !NativePlaybackService.castingSuppressed && (current?.deviceInfo?.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE || displays.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).isNotEmpty())
         if (external) {
@@ -4299,7 +4389,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     "S${current.seasonNumber} E${current.episodeNumber}" else null).joinToString(" · ")
         } ?: request.title
         return request.toTvPlayback(settings, player.currentPosition, title, player, vtt,
-            NativePlaybackService.embeddedSubtitlesActive)
+            NativePlaybackService.embeddedSubtitlesActive, segments = ui.segments)
     }
 
     private suspend fun syncTvCaptionsAt(positionMs: Long): com.aliflix.tvlink.TvPlayback? {

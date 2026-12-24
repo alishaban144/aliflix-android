@@ -444,19 +444,44 @@ internal fun NativePlayerScreen(
     // Keep the offer through credits and the ended state, including titles without markers.
     var countdownCancelled by remember(state.playbackSelection?.key, state.episodeNumber) { mutableStateOf(false) }
     var episodeAdvanced by remember(state.playbackSelection?.key, state.episodeNumber) { mutableStateOf(false) }
-    val remainingMs = duration - position
+    var lastShownNext by remember(state.playbackSelection?.key, state.episodeNumber) { mutableStateOf<com.aliflix.app.model.Episode?>(null) }
+    if (next != null) lastShownNext = next
+    val remainingMs = (duration - position).coerceAtLeast(0L)
     val nextWindowStart = upNextWindowStart(duration, state.segments)
+    // Reset dismiss if user rewinds well before the outro window.
+    LaunchedEffect(position, nextWindowStart) {
+        if (countdownCancelled && nextWindowStart != null && position < nextWindowStart - 5_000L) {
+            countdownCancelled = false
+        }
+    }
     val withinNextWindow = ended || (nextWindowStart != null && position >= nextWindowStart)
     val showCountdown = sceneRange == null && !shareScene && next != null && withinNextWindow && !countdownCancelled &&
         !episodeAdvanced && !preparing && state.error == null
-    val autoAdvanceArmed = settings.playNextEpisode && (!partyState.active || partyState.host) && showCountdown && (playing || ended)
+    val autoAdvanceArmed = settings.playNextEpisode && (!partyState.active || partyState.host) &&
+        showCountdown && !overlayOpen && !isScrubbing && !levelGestureActive && (playing || ended)
 
-    LaunchedEffect(autoAdvanceArmed, remainingMs) {
-        if (autoAdvanceArmed && remainingMs <= 1200 && next != null) {
+    // Smooth Netflix-style 10-second fill countdown (never stuck waiting minutes on long credits,
+    // and fires cleanly on HLS STATE_ENDED even when reported duration overshoots decoded length).
+    var countdownElapsedMs by remember(state.playbackSelection?.key, state.episodeNumber, showCountdown) { mutableStateOf(0L) }
+    val countdownDurationMs = remember(nextWindowStart, duration, ended) {
+        if (ended) 2_500L else (nextWindowStart?.let { (duration - it).coerceIn(3_000L, 10_000L) } ?: 10_000L)
+    }
+    LaunchedEffect(autoAdvanceArmed, ended, state.playbackSelection?.key, state.episodeNumber) {
+        if (!autoAdvanceArmed || next == null) return@LaunchedEffect
+        val step = 100L
+        while (countdownElapsedMs < countdownDurationMs && !episodeAdvanced) {
+            delay(step)
+            countdownElapsedMs += step
+            if (!ended && duration > 0L && (duration - (player?.currentPosition ?: position)) <= 800L) {
+                break
+            }
+        }
+        if (!episodeAdvanced) {
             episodeAdvanced = true
             onAutoEpisode(next)
         }
     }
+    val countdownProgress = (countdownElapsedMs.toFloat() / countdownDurationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
 
     fun showHud(icon: ImageVector, text: String, progress: Float? = null) {
         hudFeedback = HudFeedback(icon, text, progress)
@@ -826,11 +851,15 @@ internal fun NativePlayerScreen(
             (contentBottom + 24.dp.toPx()).coerceIn(safeTopInset, maximum).toDp()
         }
         val animatedPortraitTop by animateDpAsState(portraitTop, spring(dampingRatio = .9f, stiffness = 380f), label = "next-placement")
-        val landscapeBottom = with(density) {
-            val controlsBottom = (if (controls) 140.dp else 24.dp).toPx()
-            val captionsBottom = if (state.captionTopPx > 0) viewportHeight - state.captionTopPx + 16.dp.toPx() else 0f
-            maxOf(controlsBottom, captionsBottom).toDp()
-        }
+        val landscapeBottom by animateDpAsState(
+            targetValue = with(density) {
+                val controlsBottom = (if (controls) 140.dp else 24.dp).toPx()
+                val captionsBottom = if (state.captionTopPx > 0) viewportHeight - state.captionTopPx + 16.dp.toPx() else 0f
+                maxOf(controlsBottom, captionsBottom).toDp()
+            },
+            animationSpec = spring(dampingRatio = .9f, stiffness = 380f),
+            label = "next-landscape-placement",
+        )
         AnimatedVisibility(
             visible = showCountdown,
             enter = fadeIn(tween(180, delayMillis = 40)) + scaleIn(spring(dampingRatio = .88f, stiffness = 430f), initialScale = .94f) +
@@ -841,12 +870,12 @@ internal fun NativePlayerScreen(
                 .padding(end = 20.dp, bottom = landscapeBottom)
             else Modifier.align(Alignment.TopCenter).offset(y = animatedPortraitTop).padding(horizontal = 20.dp)
         ) {
+            val cardEpisode = next ?: lastShownNext ?: return@AnimatedVisibility
             MobileUpNextCard(
-                episode = next!!,
-                progress = nextWindowStart?.let { start ->
-                    (remainingMs.toFloat() / (duration - start).coerceAtLeast(1L)).coerceIn(0f, 1f)
-                } ?: 0f,
-                onPlay = { if (!episodeAdvanced) next?.let { episodeAdvanced = true; onEpisode(it) } },
+                episode = cardEpisode,
+                progress = countdownProgress,
+                autoPlayEnabled = settings.playNextEpisode && (!partyState.active || partyState.host),
+                onPlay = { if (!episodeAdvanced) { episodeAdvanced = true; onEpisode(cardEpisode) } },
                 onCredits = { countdownCancelled = true },
                 modifier = Modifier.onSizeChanged { nextCardHeight = it.height },
             )

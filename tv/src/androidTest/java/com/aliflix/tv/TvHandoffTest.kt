@@ -6,7 +6,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class TvHandoffTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun qrPairingAndIndependentPlaybackWithCorrectedSubtitles() {
+    @Test fun qrPairingSyncStateHandoffIndependentPlaybackAndCaptions() {
         instrumentation.targetContext.getSharedPreferences("tv-link", 0).edit().clear().commit()
         val media = instrumentation.context.assets.open("cast-test.mp4").use { it.readBytes() }
         Fixture(media).use { fixture ->
@@ -62,6 +62,24 @@ class TvHandoffTest {
                 assertEquals("paired", reply.getString("state"))
                 val linked = endpoint.copy(secret = reply.getString("secret"))
                 assertEquals("rejected", TvClient.exchange(endpoint, tvCommand("pair", endpoint.secret)).getString("state"))
+
+                // Push standalone library & preferences via sync-state; verify pull-state round-trip!
+                val syncPayload = TvSyncPayload(
+                    myList = listOf(TvLibraryEntry(550, "movie", "Fight Club", year = "1999", rating = 8.4)),
+                    favorites = listOf(TvLibraryEntry(155, "movie", "The Dark Knight", year = "2008", rating = 8.5)),
+                    preferences = TvSyncedPreferences(subtitleLanguage = "en", playNextEpisode = true),
+                )
+                assertEquals(
+                    "accepted",
+                    TvClient.exchange(linked, tvCommand("sync-state", linked.secret).put("state", syncPayload.json())).getString("state"),
+                )
+                val pulled = TvClient.exchange(linked, tvCommand("pull-state", linked.secret))
+                assertEquals("ok", pulled.getString("state"))
+                val roundTripped = TvSyncPayload.parse(pulled.getJSONObject("data"))
+                assertEquals("Fight Club", roundTripped.myList.firstOrNull()?.title)
+                assertEquals("The Dark Knight", roundTripped.favorites.firstOrNull()?.title)
+
+                // Hand off playback with Next Episode metadata & external captions.
                 val id = tvSecret()
                 fun command(name: String) = TvClient.exchange(linked, tvCommand(name, linked.secret).put("id", id))
                     .getString("state")
@@ -71,6 +89,8 @@ class TvHandoffTest {
                     "Handoff fixture", 4_000,
                     subtitlesVtt = "WEBVTT\n\n00:00:03.900 --> 00:01:00.000\nCorrected cue\n\n",
                     subtitleLanguage = "en", speed = 1.25f, subtitleSize = 30f, subtitleOpacity = .5f,
+                    tmdbId = 1100, mediaType = "tv", season = 2, episode = 11,
+                    nextEpisode = TvEpisodeRef(2, 12, "First Time in New York"),
                 )
                 assertEquals("preparing", TvClient.exchange(linked, tvCommand("prepare", linked.secret)
                     .put("id", id).put("playback", payload.json())).getString("state"))
@@ -92,13 +112,15 @@ class TvHandoffTest {
                     playing
                 }
                 assertTrue("TV itself requested fixture with expected headers", fixture.authorized.get() > 0)
+
+                // Open Compose TV HUD via D-pad Down and trigger "Sync subtitles".
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
-                scenario.onActivity { activity ->
-                    val sync = findButton(activity.window.decorView, "Sync subtitles")
-                    assertNotNull("Subtitle sync is available on the TV remote", sync)
-                    sync!!.requestFocus()
-                }
-                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+                await(8_000) { findNodeByText("Sync subtitles") != null }
+                val syncNode = requireNotNull(findNodeByText("Sync subtitles"))
+                var clickable: AccessibilityNodeInfo? = syncNode
+                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
+                assertTrue("Sync subtitles node should be clickable", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+
                 val status = TvClient.exchange(linked, tvCommand("caption-status", linked.secret).put("id", id))
                 val syncRequest = status.getString("syncRequest")
                 assertTrue(syncRequest.isNotBlank())
@@ -114,6 +136,7 @@ class TvHandoffTest {
                     visible
                 }
 
+                // Verify media keys + unlink independence.
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_MEDIA_PAUSE)
                 await {
                     var paused = false
@@ -128,7 +151,6 @@ class TvHandoffTest {
                 }
                 assertEquals("unlinked", command("unlink"))
                 assertEquals("unlinked", command("ping"))
-                // Even after the phone disconnects, the TV media session and remote remain independent.
                 val before = LongArray(1)
                 scenario.onActivity { before[0] = requireNotNull(findPlayer(it.window.decorView)?.player).currentPosition }
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
@@ -191,6 +213,18 @@ class TvHandoffTest {
 
     private fun decodeQr(): TvEndpoint = TvEndpoint.parse(decodeQrRaw())
 
+    private fun findNodeByText(text: String): AccessibilityNodeInfo? {
+        val automation = instrumentation.uiAutomation
+        automation.clearCache()
+        fun walk(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (node.text?.toString() == text || node.contentDescription?.toString() == text) return node
+            for (i in 0 until node.childCount) walk(node.getChild(i))?.let { return it }
+            return null
+        }
+        return walk(automation.rootInActiveWindow)
+    }
+
     private fun findPin(view: View): String? {
         val desc = view.contentDescription?.toString().orEmpty()
         if (view.isShown && desc.startsWith("Pairing code ")) return desc.removePrefix("Pairing code ").trim()
@@ -203,14 +237,6 @@ class TvHandoffTest {
     private fun hasQr(view: View): Boolean =
         (view.isShown && view.contentDescription == "Aliflix TV pairing QR code") ||
             (view is ViewGroup && (0 until view.childCount).any { hasQr(view.getChildAt(it)) })
-
-    private fun findButton(view: View, label: String): Button? {
-        if (view is Button && view.text.toString() == label && view.isShown) return view
-        if (view is ViewGroup) for (index in 0 until view.childCount) {
-            findButton(view.getChildAt(index), label)?.let { return it }
-        }
-        return null
-    }
 
     private fun findPlayer(view: View): PlayerView? {
         if (view is PlayerView) return view

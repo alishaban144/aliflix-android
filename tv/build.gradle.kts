@@ -1,9 +1,14 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val signingValues = listOf("ALIFLIX_KEYSTORE_FILE", "ALIFLIX_KEYSTORE_PASSWORD",
     "ALIFLIX_KEY_ALIAS", "ALIFLIX_KEY_PASSWORD").map(System::getenv)
+val recommendationBaseUrl = providers.gradleProperty("ALIFLIX_RECOMMENDATION_BASE_URL")
+    .orElse("https://aliflix-recommendations.equable-equipment.workers.dev")
+    .get()
+require(recommendationBaseUrl.matches(Regex("https://[A-Za-z0-9.:/_-]+")))
 
 android {
     namespace = "com.aliflix.tv"
@@ -15,6 +20,11 @@ android {
         versionCode = 3
         versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "RECOMMENDATION_AI_BASE_URL", "\"$recommendationBaseUrl\"")
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
     }
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("app/src/androidTestMobile/assets"))
     packaging.resources.merges += "META-INF/LICENSE.md"
@@ -31,6 +41,12 @@ android {
     } else null
     buildTypes {
         release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = production
         }
     }
@@ -42,6 +58,19 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
 
 dependencies {
     implementation(project(":tv-link"))
+    val composeBom = platform("androidx.compose:compose-bom:2026.06.00")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.animation:animation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.19.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     implementation("com.google.zxing:core:3.5.3")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     implementation("androidx.core:core-ktx:1.19.0")
