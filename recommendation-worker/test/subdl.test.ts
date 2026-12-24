@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { decodeSubdlDownloadToken, parseSubdlSearchDocument, searchSubdlSubtitles } from '../src/subdl';
+import { searchMergedSubtitles } from '../src/subtitlesMerge';
 
 const env: any = {
   SUBDL_API_KEY: 'private-subdl-key',
@@ -360,5 +361,94 @@ describe('SubDL subtitle proxy', () => {
     expect(response.status).toBe(200);
     expect(await response.text()).toContain('Hello World');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('merges Wyzie, SubDL, and OpenSubtitles in parallel preserving diverse release editions', async () => {
+    const mergedEnv = {
+      ...env,
+      WYZIE_API_KEY: 'private-wyzie-key',
+      CURSOR_SIGNING_SECRET: 'test-cursor-secret-for-wyzie-aes',
+      SUBTITLE_RATE_LIMITER: { limit: async () => ({ success: true }) },
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === 'api.themoviedb.org') return Response.json({ imdb_id: 'tt0460649' });
+      if (url.hostname === 'sub.wyzie.io') {
+        return Response.json([{
+          id: 'w1',
+          url: 'https://sub.wyzie.io/c/abc?tok=123',
+          display: 'English',
+          language: 'en',
+          release: 'HIMYM.S02E11.HDTV.XviD-LOL',
+          fileName: 'HIMYM.S02E11.HDTV.XviD-LOL.srt',
+          format: 'srt',
+          source: 'subsource',
+        }]);
+      }
+      if (url.hostname === 'api.subdl.com') {
+        return Response.json({
+          status: true,
+          results: [{ imdb_id: 'tt0460649', tmdb_id: 1100, type: 'tv' }],
+          subtitles: [{
+            name: 'How.I.Met.Your.Mother.S02E11.WEB-DL.srt',
+            release_name: 'How.I.Met.Your.Mother.S02E11.WEB-DL',
+            language: 'EN',
+            season: 2,
+            episode: 11,
+            format: 'srt',
+            url: '/subtitle/himym-webdl',
+          }],
+        });
+      }
+      if (url.hostname === 'opensubtitles-v3.strem.io') {
+        return Response.json({
+          subtitles: [{
+            url: 'https://opensubtitles-v3.strem.io/file/himym-dvd.srt',
+            lang: 'eng',
+            movieReleaseName: 'HIMYM.S02E11.DVDRip.srt',
+          }],
+        });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const result = await searchMergedSubtitles(mergedEnv, new URL('https://worker.test/v3/subtitles?mode=phone&type=tv&tmdbId=1100&season=2&episode=11&language=EN'));
+    expect(result.tracks.length).toBe(3);
+    expect(result.tracks.map(t => t.releaseName).join(' ')).toContain('WEB-DL');
+    expect(result.tracks.map(t => t.releaseName).join(' ')).toContain('HDTV');
+    expect(result.tracks.map(t => t.releaseName).join(' ')).toContain('DVDRip');
+  });
+
+  it('survives one subtitle provider failing when merging Wyzie and SubDL', async () => {
+    const mergedEnv = {
+      ...env,
+      WYZIE_API_KEY: 'private-wyzie-key',
+      CURSOR_SIGNING_SECRET: 'test-cursor-secret-for-wyzie-aes',
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === 'api.themoviedb.org') return Response.json({ imdb_id: 'tt0460649' });
+      if (url.hostname === 'sub.wyzie.io') return new Response('', { status: 503 });
+      if (url.hostname === 'api.subdl.com') {
+        return Response.json({
+          status: true,
+          results: [{ imdb_id: 'tt0460649', tmdb_id: 1100, type: 'tv' }],
+          subtitles: [{
+            name: 'HIMYM.S02E11.WEB-DL.srt',
+            release_name: 'HIMYM.S02E11.WEB-DL',
+            language: 'EN',
+            season: 2,
+            episode: 11,
+            format: 'srt',
+            url: '/subtitle/himym-webdl',
+          }],
+        });
+      }
+      return Response.json({ subtitles: [] });
+    });
+
+    const result = await searchMergedSubtitles(mergedEnv, new URL('https://worker.test/v3/subtitles?mode=phone&type=tv&tmdbId=1100&season=2&episode=11&language=EN'));
+    expect(result.tracks).toHaveLength(1);
+    expect(result.tracks[0].releaseName).toContain('WEB-DL');
   });
 });

@@ -53,6 +53,7 @@ internal val discoveryCategories = linkedMapOf(
 
 internal class CatalogueSession {
     var correctedTitle by mutableStateOf<String?>(null)
+    var personFirst by mutableStateOf(false)
     var items by mutableStateOf<List<Media>>(emptyList())
     var people by mutableStateOf<List<MediaCreator>>(emptyList())
     var loading by mutableStateOf(false)
@@ -70,15 +71,24 @@ internal class DiscoverCatalogueStore(
     private val client: RecommendationAiClient,
     private val titleSearch: com.aliflix.app.data.TypoTolerantTitleSearch? = null,
     private val homeContent: () -> HomeContent? = { null },
+    private val libraryTitles: () -> List<Media> = { emptyList() },
     private val pageRequest: suspend (String?, String, String, Int, Set<Int>) -> org.json.JSONObject = client::cataloguePage,
 ) {
     val appliedFilterState=mutableStateOf<com.aliflix.app.recommendation.CatalogDiscoverySpec?>(null)
     val filters=DiscoverFilterStore(client)
+    private val instantIndex = com.aliflix.app.data.LocalInstantSearchIndex()
     suspend fun categories() = client.categories()
     private val requests = Semaphore(3)
     private val sessions = linkedMapOf<String, CatalogueSession>()
+
+    suspend fun instantMatches(query: String, filter: String): List<Media> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val home = homeContent()?.let { listOf(it.hero) + it.rails.flatMap { rail -> rail.items } }.orEmpty()
+            instantIndex.search(query, filter, home + libraryTitles())
+        }
+
     fun session(category: String?, query: String, filter: String): CatalogueSession {
-        val key = "$category:${query.trim()}:$filter"
+        val key = "$category:${query.trim().lowercase(java.util.Locale.ROOT)}:$filter"
         return sessions.getOrPut(key) {
             if (sessions.size >= 40) sessions.remove(sessions.keys.first())
             CatalogueSession()
@@ -112,6 +122,7 @@ internal class DiscoverCatalogueStore(
                     ?: return@mapNotNull null
                 Media(
                     id = item.tmdbId, type = MediaType.from(item.mediaType), title = item.title,
+                    originalTitle = item.originalTitle.orEmpty(),
                     overview = item.overview.orEmpty(), posterPath = item.posterPath,
                     backdropPath = item.backdropPath, year = item.releaseDate?.take(4).orEmpty(),
                     rating = item.tmdbRating ?: 0.0, tmdbVoteCount = item.tmdbVoteCount,
@@ -128,23 +139,20 @@ internal class DiscoverCatalogueStore(
                 }
             }
             check(results.length() == 0 || items.isNotEmpty())
-            val recovered = if (category == null && (items.isNotEmpty() || people.isEmpty()) &&
-                filter != "People" && !more && titleSearch != null) titleSearch.search(query, items,
-                    cacheScope = if (filter in setOf("Movies", "Series")) filter else "") else null
-            val visible = recovered?.items?.filter { item ->
-                item.id !in excludedTmdbIds && when (filter) {
-                    "Movies" -> item.type == MediaType.MOVIE
-                    "Series" -> item.type == MediaType.TV
-                    else -> true
-                }
-            } ?: items.filter { filter != "People" && it.id !in excludedTmdbIds }
+            // Worker already performs instant SymSpell + alias + IMDb edge typo recovery;
+            // avoid firing a redundant second HTTP waterfall on healthy responses.
+            instantIndex.record(items)
+            val visible = items.filter { filter != "People" && it.id !in excludedTmdbIds }
             session.items = if (more)
                 (session.items + visible).distinctBy(Media::key) else visible
-            if (!more) session.correctedTitle = recovered?.correctedTitle?.takeIf { visible.isNotEmpty() }
+            if (!more) {
+                session.correctedTitle = json.optString("correctedQuery").takeIf { it.isNotBlank() && visible.isNotEmpty() }
+                session.personFirst = json.optBoolean("personFirst", false)
+            }
             session.people = if (more)
                 (session.people + people).distinctBy(MediaCreator::tmdbId) else people
             session.nextPage = page + 1
-            session.hasMore = json.optBoolean("hasMore") && session.correctedTitle == null
+            session.hasMore = json.optBoolean("hasMore")
             session.updatedAt = System.currentTimeMillis()
             session.pendingRecovery = false
             session.retryDelayMs = 0
@@ -227,15 +235,53 @@ internal fun DiscoverCatalogueContent(
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var consumedSubmit by remember(store) { mutableIntStateOf(0) }
+    var instantItems by remember(store) { mutableStateOf<List<Media>>(emptyList()) }
+    var lastVisibleItems by remember(store) { mutableStateOf<List<Media>>(emptyList()) }
+    var lastVisiblePeople by remember(store) { mutableStateOf<List<MediaCreator>>(emptyList()) }
+
+    LaunchedEffect(session.items, session.people, session.updatedAt, query) {
+        if (query.isBlank()) {
+            instantItems = emptyList()
+            lastVisibleItems = emptyList()
+            lastVisiblePeople = emptyList()
+        } else if (session.updatedAt > 0L) {
+            lastVisibleItems = session.items
+            lastVisiblePeople = session.people
+        }
+    }
+
+    LaunchedEffect(store, query, filter) {
+        if (query.length >= 2 && session.updatedAt == 0L) {
+            val hits = store.instantMatches(query, filter)
+            if (hits.isNotEmpty()) instantItems = hits
+        } else if (query.isBlank()) {
+            instantItems = emptyList()
+        }
+    }
+
     LaunchedEffect(store, lifecycle, query, filter, submitNonce) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            // A submit forces one refresh. Later keystrokes still need their
-            // debounce and a lifecycle restart should reuse a healthy page.
+            // A submit forces one refresh. Later keystrokes use a snappy 140 ms
+            // debounce; skip 1-char noise unless explicitly submitted.
             val submitted = submitNonce != consumedSubmit
             consumedSubmit = submitNonce
-            if (query.isNotBlank() && !submitted) delay(280)
+            if (query.length == 1 && !submitted) return@repeatOnLifecycle
+            if (query.isNotBlank() && !submitted) delay(140)
             store.loadVisibleSearch(category, query, filter, force = submitted)
         }
+    }
+
+    val showingFresh = session.updatedAt > 0L
+    val displayItems = when {
+        query.isBlank() -> session.items
+        showingFresh -> session.items
+        instantItems.isNotEmpty() -> instantItems
+        else -> lastVisibleItems
+    }
+    val displayPeople = when {
+        query.isBlank() -> session.people
+        showingFresh -> session.people
+        else -> lastVisiblePeople
     }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(112.dp),
@@ -244,10 +290,22 @@ internal fun DiscoverCatalogueContent(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item("header", span = { GridItemSpan(maxLineSpan) }) { header() }
-        session.correctedTitle?.let { title ->
+        if (query.isNotBlank() && session.loading && (displayItems.isNotEmpty() || displayPeople.isNotEmpty())) {
+            item("loading-bar", span = { GridItemSpan(maxLineSpan) }) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(2.dp).clip(CircleShape),
+                    color = AliflixAccentSecondary,
+                    trackColor = AliflixSurfaceSecondary,
+                )
+            }
+        }
+        session.correctedTitle?.takeIf { showingFresh }?.let { title ->
             item("correction", span = { GridItemSpan(maxLineSpan) }) {
-                Text("Showing results for $title", style = MaterialTheme.typography.labelSmall,
-                    color = AliflixContentTertiary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                    AliflixChip(selected = true, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                        Text("→ $title", style = MaterialTheme.typography.labelSmall, color = AliflixAccentSecondary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
         if (query.isBlank()) {
@@ -335,19 +393,32 @@ internal fun DiscoverCatalogueContent(
                 }
             }
         } else {
-            items(session.items, key = Media::key) { item ->
-                DiscoverPosterCard(item, onOpen, Modifier.padding(horizontal = 8.dp))
-            }
-            items(session.people, key = { "person:${it.tmdbId}" }) { person ->
-                Column(Modifier.padding(horizontal = 8.dp).clickable { onPerson(person) }) {
-                    AsyncImage(
-                        person.profileUrl, null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(CircleShape),
-                    )
-                    Text(person.name, maxLines = 2, style = MaterialTheme.typography.labelLarge)
+            if (session.personFirst && displayPeople.isNotEmpty()) {
+                items(displayPeople, key = { "person:${it.tmdbId}" }) { person ->
+                    Column(Modifier.padding(horizontal = 8.dp).clickable { onPerson(person) }) {
+                        AsyncImage(
+                            person.profileUrl, null, contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(CircleShape).background(AliflixSurfaceSecondary),
+                        )
+                        Text(person.name, maxLines = 2, style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
-            if (session.hasMore && session.items.isNotEmpty()) {
+            items(displayItems, key = Media::key) { item ->
+                DiscoverPosterCard(item, onOpen, Modifier.padding(horizontal = 8.dp))
+            }
+            if (!session.personFirst && displayPeople.isNotEmpty()) {
+                items(displayPeople, key = { "person:${it.tmdbId}" }) { person ->
+                    Column(Modifier.padding(horizontal = 8.dp).clickable { onPerson(person) }) {
+                        AsyncImage(
+                            person.profileUrl, null, contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(CircleShape).background(AliflixSurfaceSecondary),
+                        )
+                        Text(person.name, maxLines = 2, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            if (showingFresh && session.hasMore && session.items.isNotEmpty()) {
                 item("more", span = { GridItemSpan(maxLineSpan) }) {
                     TextButton(
                         onClick = { scope.launch { store.load(null, query, filter, more = true) } },
@@ -356,7 +427,7 @@ internal fun DiscoverCatalogueContent(
                 }
             }
         }
-        if (session.loading || session.error != null ||
+        if ((session.loading && displayItems.isEmpty() && displayPeople.isEmpty()) || session.error != null ||
             (session.updatedAt > 0 && session.items.isEmpty() && session.people.isEmpty())
         ) {
             item("status", span = { GridItemSpan(maxLineSpan) }) {
@@ -403,7 +474,7 @@ internal fun CatalogueGrid(
     LaunchedEffect(store, lifecycle, category, query, filter) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             try {
-                if (category == null) delay(280)
+                if (category == null) delay(140)
                 store.load(category, query, filter)
             } finally {
                 waiting = false

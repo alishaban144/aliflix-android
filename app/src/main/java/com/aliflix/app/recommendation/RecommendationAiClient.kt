@@ -148,7 +148,7 @@ class RecommendationAiClient(
         page: Int,
         excludedTmdbIds: Set<Int> = emptySet(),
     ): JSONObject = withContext(ioDispatcher) {
-        val type = when (filter) { "Movies" -> "movie"; "Series" -> "tv"; else -> "all" }
+        val type = when (filter) { "Movies" -> "movie"; "Series" -> "tv"; "People" -> if (category == null) "person" else "all"; else -> "all" }
         val endpoint = if (category != null) "discover?category=${URLEncoder.encode(category, "UTF-8")}" else
             "search/catalogue?query=${URLEncoder.encode(query.trim(), "UTF-8")}"
         val exclusions = excludedTmdbIds.filter { it > 0 }.take(500).joinToString(",")

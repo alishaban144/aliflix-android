@@ -360,6 +360,9 @@ export class TmdbClient {
   person(id: number): Promise<TmdbPerson> {
     return this.request(`/person/${id}`, { language: 'en-US' });
   }
+  findByImdbId(imdbId: string): Promise<{ movie_results: TmdbListItem[]; tv_results: TmdbListItem[]; person_results: TmdbPerson[] }> {
+    return this.request(`/find/${encodeURIComponent(imdbId)}`, { external_source: 'imdb_id', language: 'en-US' }, 3600);
+  }
   genres(type: MediaType): Promise<{ genres: TmdbGenre[] }> { return this.request(`/genre/${type}/list`, {}, 86400); }
   trendingAll(page: number): Promise<TmdbPage<TmdbTrendingItem>> {
     return this.request('/trending/all/week', { page, language: 'en-US' });

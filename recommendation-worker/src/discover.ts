@@ -1,4 +1,12 @@
-import { correctedTitles, titleSimilarity } from './search-spelling';
+import {
+  fallbackVariants,
+  fetchImdbSuggestions,
+  instantQueryRewrite,
+  normalizeSearch,
+  pickCorrectedQuery,
+  scoreSearchCandidate,
+  seedWarmTitles,
+} from './instantSearch';
 import { summary } from './catalog';
 import { TmdbClient, TmdbPage } from './tmdb';
 import { MediaType, RecommendationEnv, ServiceError, TmdbListItem } from './types';
@@ -103,14 +111,23 @@ export async function discoverCategory(env: RecommendationEnv, category: Discove
 }
 
 type SearchRow = TmdbListItem & { media_type?: MediaType | 'person'; profile_path?: string; adult?: boolean };
+export type CatalogueSearchFilter = 'all' | MediaType | 'person';
 
 // Recover from an endpoint failure only after normal credential failover. Do
 // not fan out on rate limits, authentication errors or legitimate zero hits.
-async function searchPage(tmdb: TmdbClient, query: string, filter: 'all' | MediaType, page: number) {
+async function searchPage(tmdb: TmdbClient, query: string, filter: CatalogueSearchFilter, page: number) {
   try {
+    if (filter === 'person') {
+      const persons = await tmdb.searchPerson(query, page);
+      return {
+        results: persons.results.map(row => ({ ...row, media_type: 'person' }) as SearchRow),
+        total_pages: persons.total_pages,
+      };
+    }
     return await (filter === 'all' ? tmdb.searchMulti(query, page) : tmdb.searchTitle(filter, query, page));
   } catch (error) {
     if (!(error instanceof ServiceError) || !error.retryable || error.code !== 'TMDB_UNAVAILABLE') throw error;
+    if (filter === 'person') throw error;
     if (filter !== 'all') {
       const multi = await tmdb.searchMulti(query, page);
       return { ...multi, results: multi.results.filter(row => row.media_type === filter) };
@@ -123,46 +140,171 @@ async function searchPage(tmdb: TmdbClient, query: string, filter: 'all' | Media
     const available = pages.flatMap(batch => batch.status === 'fulfilled' ? [batch.value] : []);
     const results = available.flatMap(batch => batch.rows);
     if (!results.length && available.length < kinds.length) throw error;
-    results.sort((a, b) => titleSimilarity(query, b.title || b.name || '') - titleSimilarity(query, a.title || a.name || ''));
+    results.sort((a, b) =>
+      scoreSearchCandidate(query, b.title || b.name || '', b.original_title || b.original_name || '', b.popularity, b.vote_count, b.vote_average).totalScore -
+      scoreSearchCandidate(query, a.title || a.name || '', a.original_title || a.original_name || '', a.popularity, a.vote_count, a.vote_average).totalScore,
+    );
     return { results, total_pages: Math.max(...available.map(batch => batch.total)) };
   }
 }
 
-export async function catalogueSearch(env: RecommendationEnv, query: string, filter: 'all' | MediaType, page: number) {
+export async function catalogueSearch(env: RecommendationEnv, query: string, filter: CatalogueSearchFilter, page: number) {
   query = query.trim().slice(0, 160);
   if (!query) return { results: [], people: [], page, hasMore: false };
-  const tmdb = new TmdbClient(env, 14);
-  const response = await searchPage(tmdb, query, filter, page);
-  const rows = response.results as SearchRow[];
-  if (page === 1 && !rows.some(r => titleSimilarity(query, r.title || r.name || '') >= .92 || (r.title || r.name || '').toLocaleLowerCase().startsWith(query.toLocaleLowerCase()))) {
-    const words = query.split(/\s+/).filter(w => w.length > 2);
-    const corrections = await correctedTitles(env, query);
-    const variants = [...new Set([...corrections, ...(words.length > 1 ? [words.slice(0, -1).join(' '), words.slice(1).join(' ')] : [query.slice(0, Math.max(3, query.length - 2))])])].filter(v => v && v !== query).slice(0, 4);
-    const batches = await Promise.allSettled(variants.map(v => filter === 'all' ? tmdb.searchMulti(v, 1) : tmdb.searchTitle(filter, v, 1)));
-    const seen = new Set(rows.map(r => `${r.media_type || filter}:${r.id}`));
-    batches.forEach(batch => { if (batch.status === 'fulfilled') for (const item of batch.value.results as typeof rows) {
-      const key = `${item.media_type || filter}:${item.id}`;
-      if (!seen.has(key) && titleSimilarity(query, item.title || item.name || '') >= .55) { seen.add(key); rows.push(item); }
-    } });
-    rows.sort((a, b) => titleSimilarity(query, b.title || b.name || '') - titleSimilarity(query, a.title || a.name || ''));
+  const tmdb = new TmdbClient(env, 16);
+  const types: MediaType[] = filter === 'all' ? ['movie', 'tv'] : filter === 'person' ? [] : [filter];
+  const instantRewrite = page === 1 ? instantQueryRewrite(query) : null;
+
+  // Fire genres, raw search, and any sub-1ms SymSpell/alias rewrite in parallel at t = 0 ms.
+  const [genreEntries, rawOutcome, rewriteOutcome] = await Promise.all([
+    Promise.all(types.map(async type => {
+      const { genres } = await tmdb.genres(type).catch(() => ({ genres: [] }));
+      return [type, new Map(genres.map(g => [g.id, g.name]))] as const;
+    })),
+    searchPage(tmdb, query, filter, page).then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error })),
+    instantRewrite ? searchPage(tmdb, instantRewrite, filter, 1).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  if (!rawOutcome.ok && !rewriteOutcome) throw rawOutcome.error;
+  const response = rawOutcome.ok ? rawOutcome.value : rewriteOutcome!;
+  const rows: SearchRow[] = [];
+  const seen = new Set<string>();
+  const addRow = (item: SearchRow) => {
+    const kind = filter === 'all' ? (item.media_type || 'movie') : filter;
+    const key = `${kind}:${item.id}`;
+    if (!item.id || seen.has(key)) return;
+    seen.add(key);
+    rows.push({ ...item, media_type: item.media_type || (filter === 'all' ? undefined : filter) });
+  };
+  if (rawOutcome.ok) for (const item of rawOutcome.value.results as SearchRow[]) addRow(item);
+  if (rewriteOutcome) for (const item of rewriteOutcome.results as SearchRow[]) addRow(item);
+
+  let effectiveQuery = query;
+  let correctedLabel: string | undefined;
+  if (instantRewrite && rewriteOutcome && rewriteOutcome.results.length > 0) {
+    effectiveQuery = instantRewrite;
+    correctedLabel = pickCorrectedQuery(query, instantRewrite);
   }
-  const types: MediaType[] = filter === 'all' ? ['movie', 'tv'] : [filter];
-  const maps = new Map(await Promise.all(types.map(async type => {
-    const { genres } = await tmdb.genres(type).catch(() => ({ genres: [] }));
-    return [type, new Map(genres.map(g => [g.id, g.name]))] as const;
+
+  const bestScoreFor = (q: string) => rows.reduce((best, item) => {
+    const s = scoreSearchCandidate(q, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average).textScore;
+    return Math.max(best, s);
+  }, 0);
+
+  let bestTextScore = Math.max(bestScoreFor(query), effectiveQuery !== query ? bestScoreFor(effectiveQuery) : 0);
+
+  // Fast edge typo rescue via IMDb Suggestion API (~60-150 ms) only when results are weak.
+  // Normal clean prefixes ("dark knight", "shawshank", "inter") never trigger this path.
+  if (page === 1 && query.length >= 3 && (bestTextScore < 0.72 || rows.length < 3)) {
+    const suggestions = await fetchImdbSuggestions(query, 900);
+    const matchingSuggestions = suggestions.filter(s => {
+      if (filter === 'person') return s.kind === 'person';
+      if (filter === 'movie') return s.kind === 'movie' || s.kind === 'other';
+      if (filter === 'tv') return s.kind === 'tv' || s.kind === 'other';
+      return true;
+    });
+    const topLabels = [...new Set(matchingSuggestions.map(s => s.label))]
+      .filter(label => normalizeSearch(label) !== normalizeSearch(query) && normalizeSearch(label) !== normalizeSearch(effectiveQuery))
+      .slice(0, 2);
+    const topImdbIds = matchingSuggestions
+      .filter(s => s.id.startsWith('tt') && filter !== 'person')
+      .map(s => s.id)
+      .slice(0, 3);
+
+    const queries = topLabels.length > 0 ? topLabels : fallbackVariants(query);
+    const rescueTasks: Array<Promise<SearchRow[]>> = [
+      ...queries.map(variant =>
+        searchPage(tmdb, variant, filter, 1)
+          .then(res => res.results as SearchRow[])
+          .catch(() => [] as SearchRow[]),
+      ),
+      ...topImdbIds.map(imdbId =>
+        tmdb.findByImdbId(imdbId)
+          .then(found => [
+            ...found.movie_results.map(m => ({ ...m, media_type: 'movie' as const })),
+            ...found.tv_results.map(t => ({ ...t, media_type: 'tv' as const })),
+          ] as SearchRow[])
+          .catch(() => [] as SearchRow[]),
+      ),
+    ];
+
+    const batches = await Promise.all(rescueTasks);
+    let rescuedAny = false;
+    for (const batch of batches) {
+      for (const item of batch) {
+        if (filter !== 'all' && filter !== 'person' && item.media_type && item.media_type !== filter) continue;
+        const sizeBefore = rows.length;
+        addRow(item);
+        if (rows.length > sizeBefore) rescuedAny = true;
+      }
+    }
+
+    if (rescuedAny && topLabels[0]) {
+      const candidateScore = bestScoreFor(topLabels[0]);
+      if (candidateScore >= 0.75 && bestScoreFor(query) < 0.78) {
+        effectiveQuery = topLabels[0];
+        correctedLabel = pickCorrectedQuery(query, topLabels[0]);
+      }
+    }
+    bestTextScore = Math.max(bestScoreFor(query), effectiveQuery !== query ? bestScoreFor(effectiveQuery) : 0);
+  }
+
+  const scoreItem = (item: SearchRow) => {
+    const rawS = scoreSearchCandidate(query, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average);
+    if (effectiveQuery === query) return rawS;
+    const corrS = scoreSearchCandidate(effectiveQuery, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average);
+    return corrS.totalScore > rawS.totalScore ? corrS : rawS;
+  };
+
+  // Filter out pure noise only when rescue variants contributed unrelated items.
+  const rankedTitles = rows
+    .filter(item => !item.adult && (filter === 'all' ? (item.media_type === 'movie' || item.media_type === 'tv') : filter !== 'person'))
+    .map(item => ({ item, score: scoreItem(item) }))
+    .filter(({ score }, _idx, all) => all.length <= 20 || score.textScore >= 0.30 || score.totalScore >= 320)
+    .sort((a, b) => b.score.totalScore - a.score.totalScore || a.item.id - b.item.id);
+
+  const rankedPeople = rows
+    .filter(item => !item.adult && (item.media_type === 'person' || filter === 'person'))
+    .map(item => ({ item, score: scoreItem(item) }))
+    .sort((a, b) => b.score.totalScore - a.score.totalScore || a.item.id - b.item.id);
+
+  const topTitleScore = rankedTitles[0]?.score.textScore ?? 0;
+  const topPersonScore = rankedPeople[0]?.score.textScore ?? 0;
+  const personFirst = rankedPeople.length > 0 && (
+    filter === 'person' ||
+    topPersonScore >= 0.88 && topPersonScore > topTitleScore + 0.08
+  );
+
+  // Warm isolate-level LRU with fresh popular results for instant future prefix/typo matching.
+  seedWarmTitles(rankedTitles.slice(0, 12).map(({ item }) => ({
+    title: item.title || item.name,
+    originalTitle: item.original_title || item.original_name,
+    popularity: item.popularity,
   })));
+
+  const maps = new Map(genreEntries);
   return {
-    page, hasMore: page < Math.min(500, response.total_pages),
-    results: rows.filter(item => !item.adult && (filter !== 'all' || item.media_type === 'movie' || item.media_type === 'tv'))
-      .map(item => { const type = filter === 'all' ? item.media_type as MediaType : filter; return summary(item, type, maps.get(type)!); }),
-    people: rows.filter(item => !item.adult && item.media_type === 'person').map(item => ({ tmdbId: item.id, name: item.name, profilePath: item.profile_path })),
+    page,
+    hasMore: page < Math.min(500, response.total_pages),
+    ...(correctedLabel ? { correctedQuery: correctedLabel } : {}),
+    ...(personFirst ? { personFirst: true } : {}),
+    results: rankedTitles.map(({ item }) => {
+      const type = filter === 'all' ? item.media_type as MediaType : filter as MediaType;
+      return summary(item, type, maps.get(type) ?? new Map());
+    }),
+    people: rankedPeople.map(({ item }) => ({
+      tmdbId: item.id,
+      name: item.name,
+      profilePath: item.profile_path,
+    })),
   };
 }
 
-export function discoverArguments(url: URL) {
+export function discoverArguments(url: URL, allowPerson = false) {
   const filter = url.searchParams.get('type') || 'all';
   const page = Number(url.searchParams.get('page') || '1');
-  if (!['all', 'movie', 'tv'].includes(filter) || !Number.isInteger(page) || page < 1 || page > 500)
+  const allowed = allowPerson ? ['all', 'movie', 'tv', 'person'] : ['all', 'movie', 'tv'];
+  if (!allowed.includes(filter) || !Number.isInteger(page) || page < 1 || page > 500)
     throw new ServiceError('INVALID_REQUEST', 'Invalid catalogue filter or page', 400, false);
-  return { filter: filter as 'all' | MediaType, page };
+  return { filter: filter as CatalogueSearchFilter, page };
 }

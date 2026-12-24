@@ -1039,6 +1039,7 @@ class AliflixViewModel(application: Application) : AndroidViewModel(application)
             aiClient,
             titleSearch,
             homeContent = { _home.value.content ?: client.bundledHome() },
+            libraryTitles = { myList.value + likes.value + recent.value + personalizationMetadata.value.values },
         )
     }
 

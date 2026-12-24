@@ -487,6 +487,7 @@ internal fun DiscoverScreen(
                                 keyboard?.hide()
                                 val query = fieldValue.text.trim()
                                 fieldValue = fieldValue.copy(text = query)
+                                onQueryChange(query)
                                 onSubmitSearch(query)
                                 searchSubmitNonce++
 

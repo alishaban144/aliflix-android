@@ -76,7 +76,13 @@ internal class DiscoverFilterStore(private val fetch:suspend(V3RecommendationReq
 @Composable internal fun DiscoverFilteredCatalogue(store:DiscoverFilterStore,spec:CatalogDiscoverySpec,type:String,query:String,onOpen:(Media)->Unit,header:@Composable ()->Unit,modifier:Modifier=Modifier,onSortChanged:(RecommendationSort)->Unit={}) {
     val state=store.session(spec,type,query);val scope=rememberCoroutineScope()
     val grid=rememberLazyGridState()
-    LaunchedEffect(state){store.load(spec,type,query)}
+    var lastQuery by remember(store) { mutableStateOf(query) }
+    LaunchedEffect(state, query) {
+        val queryChanged = query != lastQuery
+        lastQuery = query
+        if (queryChanged && query.isNotBlank()) delay(350)
+        store.load(spec, type, query)
+    }
     LazyVerticalGrid(columns=GridCells.Adaptive(112.dp),state=grid,modifier=modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(bottom=28.dp)) {
         item("header",span={GridItemSpan(maxLineSpan)}){header()}
         if(state.items.isNotEmpty())item("sort",span={GridItemSpan(maxLineSpan)}) {

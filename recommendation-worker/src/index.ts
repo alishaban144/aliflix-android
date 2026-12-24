@@ -20,8 +20,9 @@ import { companySearch, editorialPicks, personCredits, titleDetails, titleSearch
 import { cachedCatalogue, DISCOVER_CACHE, HOME_EDGE_CACHE, METADATA_CACHE, SEARCH_CACHE } from './catalogueCache';
 import { lookupOmdb, omdbCacheKey, parseOmdbLookup } from './omdb';
 export { CatalogueHome } from './catalogueCache';
-import { downloadSubdlSubtitle, searchSubdlSubtitles } from './subdl';
-import { downloadWyzieSubtitle, isWyzieSubtitleToken, searchWyzieSubtitles } from './wyzie';
+import { downloadSubdlSubtitle } from './subdl';
+import { searchMergedSubtitles } from './subtitlesMerge';
+import { downloadWyzieSubtitle, isWyzieSubtitleToken } from './wyzie';
 import { TmdbClient, tmdbCredentials } from './tmdb';
 import { subtitleAudioTiming } from './subtitleAudio';
 
@@ -143,7 +144,12 @@ export async function expandGeneratedContinuation(
 
 async function enforceRateLimit(request: Request, env: RecommendationEnv, scope = 'general'): Promise<void> {
   const key = scope + ':' + (request.headers.get('cf-connecting-ip') || 'unknown');
-  const limit = await env.RECOMMENDATION_RATE_LIMITER.limit({ key });
+  const limiter = scope === 'interactive-search' || scope === 'title-search'
+    ? (env.SEARCH_RATE_LIMITER ?? env.RECOMMENDATION_RATE_LIMITER)
+    : scope === 'subtitles'
+      ? (env.SUBTITLE_RATE_LIMITER ?? env.RECOMMENDATION_RATE_LIMITER)
+      : env.RECOMMENDATION_RATE_LIMITER;
+  const limit = await limiter.limit({ key });
   if (!limit.success) throw new ServiceError('RATE_LIMITED', 'Too many requests', 429, true);
 }
 
@@ -287,21 +293,20 @@ export default {
     }
     if (url.pathname === '/v3/subtitles/audio-timing' && request.method === 'POST') {
       try {
-        await enforceRateLimit(request, env);
+        await enforceRateLimit(request, env, 'subtitles');
         return await subtitleAudioTiming(request, env);
       } catch (error) { return errorResponse(error); }
     }
     if (url.pathname === '/v3/subtitles' && request.method === 'GET') {
       try {
-        await enforceRateLimit(request, env);
-        if (env.WYZIE_API_KEY?.trim()) return json(await searchWyzieSubtitles(env, url));
-        return json(await searchSubdlSubtitles(env, url));
+        await enforceRateLimit(request, env, 'subtitles');
+        return json(await searchMergedSubtitles(env, url));
       } catch (error) { return errorResponse(error); }
     }
     const subtitleDownloadMatch = /^\/v3\/subtitles\/download\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
     if (subtitleDownloadMatch && request.method === 'GET') {
       try {
-        await enforceRateLimit(request, env);
+        await enforceRateLimit(request, env, 'subtitles');
         const token = subtitleDownloadMatch[1];
         if (isWyzieSubtitleToken(token)) return await downloadWyzieSubtitle(env, token);
         return await downloadSubdlSubtitle(env, token);
@@ -320,15 +325,16 @@ export default {
     if (url.pathname === '/v3/discover' || url.pathname === '/v3/search/catalogue') {
       if (request.method !== 'GET') return json({ error: { code: 'METHOD_NOT_ALLOWED', message: 'Method not allowed', retryable: false } }, 405);
       try {
-        const { filter, page } = discoverArguments(url);
+        const isDiscover = url.pathname === '/v3/discover';
+        const { filter, page } = discoverArguments(url, !isDiscover);
         const category = (url.searchParams.get('category') || 'trending') as DiscoverCategory;
-        if (url.pathname === '/v3/discover' && !DISCOVER_CATEGORIES.includes(category) && !/^(genre|keyword):(movie|tv):\d+(?::[a-z0-9-]+)?$/.test(category))
+        if (isDiscover && !DISCOVER_CATEGORIES.includes(category) && !/^(genre|keyword):(movie|tv):\d+(?::[a-z0-9-]+)?$/.test(category))
           throw new ServiceError('INVALID_REQUEST', 'Unknown Discover category', 400, false);
         const cacheUrl = new URL(url.origin + url.pathname);
-        cacheUrl.searchParams.set('v', '4'); cacheUrl.searchParams.set('type', filter); cacheUrl.searchParams.set('page', String(page));
-        const isDiscover = url.pathname === '/v3/discover';
+        cacheUrl.searchParams.set('v', '5'); cacheUrl.searchParams.set('type', filter); cacheUrl.searchParams.set('page', String(page));
         const query = (url.searchParams.get('query') || '').trim().slice(0, 160);
-        cacheUrl.searchParams.set(isDiscover ? 'category' : 'query', isDiscover ? category : query);
+        const cacheQuery = query.toLowerCase().replace(/\s+/g, ' ').trim();
+        cacheUrl.searchParams.set(isDiscover ? 'category' : 'query', isDiscover ? category : cacheQuery);
         const excluded = (url.searchParams.get('exclude') || '').split(',').map(value => Number(value)).filter(value => Number.isInteger(value) && value > 0).slice(0, 500);
         if (excluded.length) cacheUrl.searchParams.set('exclude', excluded.join(','));
         return await cachedCatalogue(cacheUrl, isDiscover ? DISCOVER_CACHE : SEARCH_CACHE, ctx, async () => {
@@ -336,7 +342,7 @@ export default {
           if (!isDiscover) return catalogueSearch(env, query, filter, page);
           return /^(genre|keyword):/.test(category)
             ? browse(env, category, page, excluded)
-            : discoverCategory(env, category, filter, page);
+            : discoverCategory(env, category, filter as 'all' | 'movie' | 'tv', page);
         });
       } catch (error) { return errorResponse(error); }
     }
@@ -383,7 +389,7 @@ export default {
         const query = (url.searchParams.get('query') || '').trim().slice(0, 160);
         const requestedRegion = (url.searchParams.get('region') || 'US').trim().toUpperCase();
         const region = /^[A-Z]{2}$/.test(requestedRegion) ? requestedRegion : 'US';
-        if (isTitleSearch || isCompanySearch) key.searchParams.set('query', query);
+        if (isTitleSearch || isCompanySearch) key.searchParams.set('query', query.toLowerCase().replace(/\s+/g, ' ').trim());
         if (isTvNetworkFeed) key.searchParams.set('region', region);
         const policy = isHomeFeed ? HOME_EDGE_CACHE : isTitleSearch || isCompanySearch ? SEARCH_CACHE : METADATA_CACHE;
         return await cachedCatalogue(key, policy, ctx, async () => {

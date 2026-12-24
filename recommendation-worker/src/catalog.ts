@@ -1,4 +1,12 @@
 import { TmdbClient, TmdbCompany, TmdbDetails, TmdbPage, TmdbWatchProvider } from './tmdb';
+import {
+  fallbackVariants,
+  fetchImdbSuggestions,
+  instantQueryRewrite,
+  normalizeSearch,
+  scoreSearchCandidate,
+  seedWarmTitles,
+} from './instantSearch';
 import { MediaType, RecommendationEnv, ServiceError, TmdbGenre, TmdbListItem } from './types';
 
 export interface CatalogPerson {
@@ -279,23 +287,71 @@ function titleSearchScore(item: TmdbListItem, mediaType: MediaType, query: strin
 
 export async function titleSearch(env: RecommendationEnv, rawQuery: string): Promise<{ results: CatalogMediaSummary[] }> {
   const query = rawQuery.trim();
-  const normalizedQuery = normalizedSearchText(query);
+  const normalizedQuery = normalizeSearch(query);
   if (normalizedQuery.length < 2) throw new ServiceError('INVALID_QUERY', 'Enter at least two characters', 400, false);
-  const tmdb = new TmdbClient(env, 12);
-  const [movieBatch, tvBatch, movieGenres, tvGenres] = await Promise.all([
+  const tmdb = new TmdbClient(env, 14);
+  const rewrite = instantQueryRewrite(query);
+  const [movieBatch, tvBatch, rewriteMovie, rewriteTv, movieGenres, tvGenres] = await Promise.all([
     Promise.allSettled([tmdb.searchTitle('movie', query)]).then(([r]) => r),
     Promise.allSettled([tmdb.searchTitle('tv', query)]).then(([r]) => r),
+    rewrite ? tmdb.searchTitle('movie', rewrite).catch(() => null) : Promise.resolve(null),
+    rewrite ? tmdb.searchTitle('tv', rewrite).catch(() => null) : Promise.resolve(null),
     tmdb.genres('movie').catch(() => ({ genres: [] })),
     tmdb.genres('tv').catch(() => ({ genres: [] })),
   ]);
-  if (movieBatch.status === 'rejected' && tvBatch.status === 'rejected') throw movieBatch.reason;
-  const movies = movieBatch.status === 'fulfilled' ? movieBatch.value : { results: [] };
-  const tv = tvBatch.status === 'fulfilled' ? tvBatch.value : { results: [] };
+  if (movieBatch.status === 'rejected' && tvBatch.status === 'rejected' && !rewriteMovie && !rewriteTv) throw movieBatch.reason;
+  const movieRows: TmdbListItem[] = [
+    ...(movieBatch.status === 'fulfilled' ? movieBatch.value.results : []),
+    ...(rewriteMovie?.results ?? []),
+  ];
+  const tvRows: TmdbListItem[] = [
+    ...(tvBatch.status === 'fulfilled' ? tvBatch.value.results : []),
+    ...(rewriteTv?.results ?? []),
+  ];
+  const scoreRow = (item: TmdbListItem, mediaType: MediaType, q: string) =>
+    scoreSearchCandidate(q, mediaType === 'movie' ? item.title || '' : item.name || '', mediaType === 'movie' ? item.original_title || '' : item.original_name || '', item.popularity, item.vote_count, item.vote_average);
+  let effectiveQuery = rewrite ?? query;
+  const bestText = () => Math.max(
+    ...movieRows.map(item => Math.max(scoreRow(item, 'movie', query).textScore, rewrite ? scoreRow(item, 'movie', rewrite).textScore : 0)),
+    ...tvRows.map(item => Math.max(scoreRow(item, 'tv', query).textScore, rewrite ? scoreRow(item, 'tv', rewrite).textScore : 0)),
+    0,
+  );
+  if (query.length >= 3 && (bestText() < 0.72 || movieRows.length + tvRows.length < 3)) {
+    const suggestions = (await fetchImdbSuggestions(query, 900)).filter(s => s.kind !== 'person');
+    const variants = [...new Set(suggestions.map(s => s.label))]
+      .filter(label => normalizeSearch(label) !== normalizedQuery)
+      .slice(0, 2);
+    const searchTerms = variants.length > 0 ? variants : fallbackVariants(query);
+    const imdbIds = suggestions.filter(s => s.id.startsWith('tt')).map(s => s.id).slice(0, 3);
+    const rescueResults = await Promise.all([
+      ...searchTerms.map(async term => {
+        const [m, t] = await Promise.all([
+          tmdb.searchTitle('movie', term).catch(() => null),
+          tmdb.searchTitle('tv', term).catch(() => null),
+        ]);
+        return { m: m?.results ?? [], t: t?.results ?? [] };
+      }),
+      ...imdbIds.map(async id => {
+        const found = await tmdb.findByImdbId(id).catch(() => null);
+        return { m: found?.movie_results ?? [], t: found?.tv_results ?? [] };
+      }),
+    ]);
+    for (const batch of rescueResults) {
+      movieRows.push(...batch.m);
+      tvRows.push(...batch.t);
+    }
+    if (variants[0]) effectiveQuery = variants[0];
+  }
   const movieGenreMap = genreMap(movieGenres.genres);
   const tvGenreMap = genreMap(tvGenres.genres);
+  const bestScore = (item: TmdbListItem, mediaType: MediaType) => {
+    const s1 = scoreRow(item, mediaType, query);
+    if (effectiveQuery === query) return s1.totalScore;
+    return Math.max(s1.totalScore, scoreRow(item, mediaType, effectiveQuery).totalScore);
+  };
   const ranked = [
-    ...movies.results.map(item => ({ item, mediaType: 'movie' as const, score: titleSearchScore(item, 'movie', normalizedQuery) })),
-    ...tv.results.map(item => ({ item, mediaType: 'tv' as const, score: titleSearchScore(item, 'tv', normalizedQuery) })),
+    ...movieRows.map(item => ({ item, mediaType: 'movie' as const, score: bestScore(item, 'movie') })),
+    ...tvRows.map(item => ({ item, mediaType: 'tv' as const, score: bestScore(item, 'tv') })),
   ]
     .filter(entry => entry.item.id > 0 && mediaTitle(entry.item) !== 'Untitled')
     .sort((left, right) => right.score - left.score || mediaTitle(left.item).localeCompare(mediaTitle(right.item)))
@@ -308,6 +364,7 @@ export async function titleSearch(env: RecommendationEnv, rawQuery: string): Pro
       entry.mediaType,
       entry.mediaType === 'movie' ? movieGenreMap : tvGenreMap,
     ));
+  seedWarmTitles(ranked.slice(0, 10));
   return { results: ranked };
 }
 

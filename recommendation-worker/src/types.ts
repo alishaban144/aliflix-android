@@ -225,8 +225,10 @@ export interface WorkersAiBinding {
   run(model: string, input: Record<string, unknown>): Promise<unknown>;
 }
 
-export type RecommendationEnv = Omit<Env, 'TALK_LIVE_MODEL' | 'TALK_DUPLEX_MODEL' | 'GEMINI_GENERATION_MODEL' | 'GEMINI_SCENE_MODEL' | 'GEMINI_FREE_TIER_MODE' | 'GEMINI_FREE_TIER_RPM' | 'GEMINI_FREE_TIER_TPM' | 'AI_GENERATION_MODEL' | 'AI'> & {
+export type RecommendationEnv = Omit<Env, 'TALK_LIVE_MODEL' | 'TALK_DUPLEX_MODEL' | 'GEMINI_GENERATION_MODEL' | 'GEMINI_SCENE_MODEL' | 'GEMINI_FREE_TIER_MODE' | 'GEMINI_FREE_TIER_RPM' | 'GEMINI_FREE_TIER_TPM' | 'AI_GENERATION_MODEL' | 'AI' | 'SEARCH_RATE_LIMITER' | 'SUBTITLE_RATE_LIMITER'> & {
   AI?: WorkersAiBinding;
+  SEARCH_RATE_LIMITER?: RateLimit;
+  SUBTITLE_RATE_LIMITER?: RateLimit;
   GEMINI_GENERATION_MODEL?: GeminiAiModel;
   GEMINI_SCENE_MODEL?: string;
   TALK_LIVE_MODEL?: string;
