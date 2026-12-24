@@ -158,11 +158,14 @@ internal suspend fun <T : Any> racePlaybackSources(
     val config = NetworkPlaybackProfile.current()
     val indianCatalogue = candidates.firstOrNull()?.source?.identity?.isIndianCatalogue == true
     val filmoFirst = candidates.firstOrNull()
-        ?.takeIf { it.source.identity == MobilePlaybackProvider.FILMO }
+        ?.takeIf {
+            it.source.identity == MobilePlaybackProvider.FILMO &&
+                !ProviderHealthTracker.store.isInCooldown(MobilePlaybackProvider.FILMO)
+        }
     val filmoPriority = filmoFirst?.let { CompletableDeferred<Unit>() }
     val priorityDeadline = filmoFirst?.let {
         launch {
-            delay(if (filmoStartupLanguage(it.media) == "de") 4_500 else 2_500)
+            delay(if (filmoStartupLanguage(it.media) == "de") 4_500 else 1_200)
             filmoPriority?.complete(Unit)
         }
     }
@@ -184,7 +187,7 @@ internal suspend fun <T : Any> racePlaybackSources(
                     attempt(candidate).also { filmoPriority?.await() }
                 }
             }
-        }, parallelism = config.maxRaceParallelism)
+        }, parallelism = config.maxRaceParallelism, awaitLoserCleanup = false)
     } finally {
         priorityDeadline?.cancel()
     }

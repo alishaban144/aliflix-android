@@ -27,6 +27,14 @@ internal fun resolveBudgetMillis(provider: PlaybackProvider): Long =
     if (provider == MobilePlaybackProvider.SERIENSTREAM) 45_000
     else if (provider == PlaybackProviderId.CINEJOY || provider is MobilePlaybackProvider) 30_000 else 10_000
 
+/** Bounded per-server discovery budget for multi-route hedged WebView providers (e.g. ArrowTV). */
+internal fun perServerHedgeBudgetMillis(provider: PlaybackProvider, config: NetworkPlaybackConfig): Long =
+    when (config.tier) {
+        NetworkTier.SLOW -> 16_000L
+        NetworkTier.MODERATE -> 12_000L
+        NetworkTier.FAST -> 9_000L
+    }.coerceAtMost(if (config.tier == NetworkTier.SLOW) 35_000L else resolveBudgetMillis(provider))
+
 internal fun <T> selectNativeServer(
     servers: List<T>,
     preferredServer: String?,
@@ -46,25 +54,36 @@ internal fun <T> selectNativeServer(
 internal object WebViewResolverLimiter {
     private val lock = Any()
     private var active = 0
+    private var waiters = mutableListOf<kotlinx.coroutines.CompletableDeferred<Unit>>()
 
     internal fun activeCount(): Int = synchronized(lock) { active }
 
     suspend fun <T> withSlot(maxConcurrent: Int, block: suspend () -> T): T {
+        val cap = maxConcurrent.coerceAtLeast(1)
         while (true) {
             currentCoroutineContext().ensureActive()
-            val acquired = synchronized(lock) {
-                if (active < maxConcurrent.coerceAtLeast(1)) {
+            val waiter = synchronized(lock) {
+                if (active < cap) {
                     active++
-                    true
-                } else false
+                    null
+                } else {
+                    kotlinx.coroutines.CompletableDeferred<Unit>().also { waiters.add(it) }
+                }
+            } ?: break
+            try {
+                waiter.await()
+            } finally {
+                synchronized(lock) { waiters.remove(waiter) }
             }
-            if (acquired) break
-            delay(75)
         }
         try {
             return block()
         } finally {
-            synchronized(lock) { active = (active - 1).coerceAtLeast(0) }
+            val next = synchronized(lock) {
+                active = (active - 1).coerceAtLeast(0)
+                if (waiters.isNotEmpty()) waiters.removeAt(0) else null
+            }
+            next?.complete(Unit)
         }
     }
 }
@@ -209,10 +228,12 @@ internal class NativeStreamResolver(
         val history = activity.getSharedPreferences("native-resolver-performance", android.content.Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val serverCooldowns = ProviderHealthTracker.store
+        val titleKey = selection.key
         val candidates = embeds.filter { it.first !in excluded }.sortedWith(compareBy<Pair<String, String>> {
             if (it.first.equals(preferredServer, ignoreCase = true)) 0 else 1
-        }.thenBy { (name, _) ->
-            if (serverCooldowns.isInCooldown(selection.source.identity, name)) 1 else 0
+        }.thenBy { (name, url) ->
+            if (serverCooldowns.isInCooldown(selection.source.identity, name) ||
+                serverCooldowns.isEmbedHostInCooldown(url, titleKey)) 1 else 0
         }.thenBy { (name, _) ->
             val measured = serverCooldowns.snapshot(selection.source.identity, name)?.ewmaMs?.takeIf { ms -> ms > 0L }
             if (measured != null) measured
@@ -226,40 +247,48 @@ internal class NativeStreamResolver(
         }
         if (embeds.isNotEmpty() && candidates.isEmpty()) throw NoNativeServersException()
         if (strictPreferredServer || candidates.size < 2) {
-            return resolveSingle(selection, positionMs, excluded, preferredServer, embeds, strictPreferredServer, onServer)
+            return resolveSingle(selection, positionMs, excluded, preferredServer, embeds, strictPreferredServer, onServer = onServer)
                 .also { close(); if (validateSingle) validateStream(selection, it) }
         }
-        val effectiveParallelism = minOf(parallelism.coerceAtLeast(1), networkConfig.maxWebViewResolvers)
+        val hedgeMultiRoute = !strictPreferredServer && candidates.size > 1 && networkConfig.maxWebViewResolvers >= 2
+        val effectiveParallelism = if (hedgeMultiRoute) minOf(maxOf(parallelism, 2), networkConfig.maxWebViewResolvers)
+            else minOf(parallelism.coerceAtLeast(1), networkConfig.maxWebViewResolvers)
+        val perServerBudget = if (candidates.size > 1 && !strictPreferredServer) {
+            perServerHedgeBudgetMillis(selection.source.identity, networkConfig)
+        } else null
         val winner = try {
-            firstSuccessful(candidates.map { (name, _) ->
+            firstSuccessful(candidates.mapIndexed { index, (name, embedUrl) ->
                 suspend {
+                    if (index > 0 && hedgeMultiRoute) delay(1_200L * index.coerceAtMost(2))
                     val child = NativeStreamResolver(activity, progress, host)
                     children.add(child)
                     val started = SystemClock.elapsedRealtime()
                     val key = "${selection.source.identity}:$name"
                     try {
-                        val request = child.resolveSingle(selection, positionMs, excluded, name, embeds) {}
+                        val request = child.resolveSingle(selection, positionMs, excluded, name, embeds, budgetOverrideMs = perServerBudget) {}
                         child.close()
                         validateStream(selection, request)
                         val elapsed = SystemClock.elapsedRealtime() - started
                         history.edit().putLong("$key:ms", elapsed).putLong("$key:at", now).apply()
                         ProviderHealthTracker.recordSuccess(selection.source.identity, name, elapsed)
+                        ProviderHealthTracker.store.recordEmbedHostSuccess(embedUrl, titleKey)
                         name to request
                     } catch (error: Exception) {
                         currentCoroutineContext().ensureActive()
                         history.edit().putLong("$key:ms", 20_000).putLong("$key:at", now).apply()
                         ProviderHealthTracker.recordFailure(selection.source.identity, name, error)
+                        ProviderHealthTracker.store.recordEmbedHostFailure(embedUrl, titleKey)
                         throw error
                     } finally {
                         child.close()
                         children.remove(child)
                     }
                 }
-            }, parallelism = effectiveParallelism)
+            }, parallelism = effectiveParallelism, awaitLoserCleanup = false)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            // Preferred embeds may all be unavailable while the catalogue has another server.
-            if (catalogueProvider) throw error
+            // Skip redundant 5th fallback loop if all embeds (including the site's own entryUrl) already failed.
+            if (catalogueProvider || embeds.any { it.second == selection.entryUrl }) throw error
             return resolveSingle(selection, positionMs, excluded + candidates.map { it.first }, null, embeds, onServer = onServer)
                 .also { close(); validateStream(selection, it) }
         }
@@ -318,12 +347,14 @@ internal class NativeStreamResolver(
         preferredServer: String?,
         allDirect: List<Pair<String, String>>,
         strictPreferredServer: Boolean = false,
+        budgetOverrideMs: Long? = null,
         onServer: (String) -> Unit,
     ): NativePlaybackRequest {
         val config = NetworkPlaybackProfile.current(activity)
-        val baseBudget = if (selection.source.identity == PlaybackProviderId.MIRURO) maxOf(resolveBudgetMillis(selection.source.identity), 25_000L)
+        val baseBudget = budgetOverrideMs
+            ?: if (selection.source.identity == PlaybackProviderId.MIRURO) maxOf(resolveBudgetMillis(selection.source.identity), 25_000L)
             else resolveBudgetMillis(selection.source.identity)
-        val budget = if (config.tier == NetworkTier.SLOW) maxOf(baseBudget, 35_000L) else baseBudget
+        val budget = if (budgetOverrideMs == null && config.tier == NetworkTier.SLOW) maxOf(baseBudget, 35_000L) else baseBudget
         return WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
             withTimeout(budget) {
                 val direct = if (strictPreferredServer) {
@@ -346,7 +377,7 @@ internal class NativeStreamResolver(
                         while (true) {
                             web.preparedNativeRequest(0, positionMs)?.let { return@withTimeout it }
                             web.probeNativeStreamUrl()
-                            delay(200)
+                            delay(75)
                         }
                     }
                     val discoveryDeadline = SystemClock.elapsedRealtime() + 4_000

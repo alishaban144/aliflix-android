@@ -121,10 +121,11 @@ internal fun NativePlaybackRequest.sourceCaptionTracks(provider: String = ""): L
 
 /** A variant/media playlist is playable but can omit every alternate audio rendition in its master. */
 internal fun shouldAwaitHlsMaster(stream: JSONObject, ageMs: Long): Boolean =
-    (stream.optString("mimeType").contains("mpegurl", ignoreCase = true) ||
-        stream.optString("url").contains(".m3u8", ignoreCase = true)) &&
+    !stream.optBoolean("variantWaited", false) &&
+        (stream.optString("mimeType").contains("mpegurl", ignoreCase = true) ||
+            stream.optString("url").contains(".m3u8", ignoreCase = true)) &&
         !stream.optString("manifestKind").equals("master", ignoreCase = true) &&
-        ageMs in 0 until 2_000L
+        ageMs in 0 until 350L
 
 /** Never let later video/progress reports demote an already-discovered master playlist. */
 internal fun shouldReplaceNativeStream(previous: JSONObject?, candidate: JSONObject): Boolean {
@@ -234,6 +235,7 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
           mimeType: mimeType || 'application/x-mpegURL',
           referer: location.href,
           manifestKind: rank === 3 ? 'master' : rank === 2 ? 'variant' : 'direct',
+          variantWaited: rank === 2 && variantAt > 0 && Date.now() - variantAt >= 450,
           releaseHint: releaseHint || ''
         };
         const bridge = window.AliflixPlaybackProgress;
@@ -315,12 +317,12 @@ internal fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = fa
         const candidate = window.__aliflixNativeStream(document.querySelector('video'));
         // A progressive file is complete. For HLS, allow a brief window for a multivariant
         // master with alternate audio renditions before accepting a single-variant playlist.
-        const variantReady = variantAt > 0 && Date.now() - variantAt >= 1800;
-        if (candidate && (candidate.mimeType === 'video/mp4' || $reportVariantsImmediately || variantReady || Date.now() - startedAt >= 4000)) {
+        const variantReady = variantAt > 0 && Date.now() - variantAt >= 450;
+        if (candidate && (candidate.mimeType === 'video/mp4' || $reportVariantsImmediately || variantReady || Date.now() - startedAt >= 1600)) {
           reportStream(candidate.url, candidate.mimeType, candidate.manifestKind === 'variant' ? 2 : 1);
         }
         if (Date.now() - startedAt > 60000) window.clearInterval(watcher);
-      }, 350);
+      }, 120);
       window.__aliflixNativeStreamUrl = () => {
         const stream = window.__aliflixNativeStream(document.querySelector('video'));
         return stream ? String(stream.url || '') : '';

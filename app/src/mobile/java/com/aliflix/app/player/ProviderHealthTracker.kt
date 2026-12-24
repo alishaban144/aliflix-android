@@ -88,7 +88,28 @@ internal class ProviderHealthStore(
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
     private val records = ConcurrentHashMap<String, ProviderHealthSnapshot>()
+    private val embedHostCooldowns = ConcurrentHashMap<String, Long>()
     @Volatile private var loaded = false
+
+    fun recordEmbedHostFailure(embedUrl: String, titleKey: String = "") {
+        val host = runCatching { java.net.URI(embedUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
+        if (host.isBlank()) return
+        val until = nowMs() + 180_000L // 3 min short cross-provider cooldown
+        if (titleKey.isNotBlank()) embedHostCooldowns["$titleKey|$host"] = until
+    }
+
+    fun recordEmbedHostSuccess(embedUrl: String, titleKey: String = "") {
+        val host = runCatching { java.net.URI(embedUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
+        if (host.isBlank()) return
+        if (titleKey.isNotBlank()) embedHostCooldowns.remove("$titleKey|$host")
+    }
+
+    fun isEmbedHostInCooldown(embedUrl: String, titleKey: String = ""): Boolean {
+        val host = runCatching { java.net.URI(embedUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
+        if (host.isBlank() || titleKey.isBlank()) return false
+        val until = embedHostCooldowns["$titleKey|$host"] ?: return false
+        return if (until > nowMs()) true else { embedHostCooldowns.remove("$titleKey|$host"); false }
+    }
 
     fun attachStorageAsync(newStorage: ProviderHealthStorage) {
         if (storage === newStorage) return
@@ -176,6 +197,7 @@ internal class ProviderHealthStore(
 
     fun resetCooldowns() {
         ensureLoaded()
+        embedHostCooldowns.clear()
         records.keys.toList().forEach { key ->
             updateKey(key) { old ->
                 if (old.consecutiveFailures == 0 && old.cooldownUntilMs == 0L) old

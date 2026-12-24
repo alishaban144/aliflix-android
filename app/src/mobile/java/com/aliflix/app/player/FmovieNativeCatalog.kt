@@ -22,20 +22,24 @@ internal class FmovieNativeCatalog {
             .timeout(timeoutMs)
             .get()
         val candidates = fmovieTitleLinks(search, selection)
-        for (url in candidates) {
+        // Race candidate pages 4 at a time instead of up to 20 sequential 10 s HTTP requests.
+        candidates.chunked(4).forEach { batch ->
             ensureActive()
-            val page = try {
-                Jsoup.connect(url)
-                    .userAgent(SerienstreamNativeCatalog.USER_AGENT)
-                    .referrer(entry)
-                    .timeout(timeoutMs)
-                    .get()
-            } catch (_: Exception) {
-                ensureActive()
-                continue
-            }
-            val embeds = fmoviePageEmbeds(page, selection)
-            if (embeds.isNotEmpty()) return@withContext embeds
+            val found = runCatching {
+                firstSuccessful(batch.map { url ->
+                    suspend {
+                        val page = Jsoup.connect(url)
+                            .userAgent(SerienstreamNativeCatalog.USER_AGENT)
+                            .referrer(entry)
+                            .timeout(timeoutMs)
+                            .get()
+                        val embeds = fmoviePageEmbeds(page, selection)
+                        check(embeds.isNotEmpty()) { "no_embeds" }
+                        embeds
+                    }
+                }, parallelism = 4)
+            }.getOrNull()
+            if (!found.isNullOrEmpty()) return@withContext found
         }
         error("${selection.source.identity.displayName} did not provide servers for the selected title")
     }

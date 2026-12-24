@@ -5,9 +5,12 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-/** A failed candidate cannot win. Cancellation waits for every loser's cleanup. */
+/** A failed candidate cannot win. When [awaitLoserCleanup] is false, the winner
+ * returns immediately while cancelled losers release resources asynchronously. */
 internal suspend fun <T : Any> firstSuccessful(
-    candidates: List<suspend () -> T>, parallelism: Int = 2,
+    candidates: List<suspend () -> T>,
+    parallelism: Int = 2,
+    awaitLoserCleanup: Boolean = true,
 ): T = supervisorScope {
     require(candidates.isNotEmpty())
     val results = Channel<Result<T>>(candidates.size)
@@ -17,17 +20,20 @@ internal suspend fun <T : Any> firstSuccessful(
         catch (error: Exception) { ensureActive(); Result.failure(error) }
         results.send(result)
     } }
+    var won = false
     try {
         var lastFailure: Throwable? = null
         repeat(candidates.size) {
             val result = results.receive()
-            result.getOrNull()?.let { return@supervisorScope it }
+            result.getOrNull()?.let { won = true; return@supervisorScope it }
             lastFailure = result.exceptionOrNull()
         }
         throw checkNotNull(lastFailure)
     } finally {
         jobs.forEach(Job::cancel)
-        withContext(NonCancellable) { jobs.joinAll() }
+        if (awaitLoserCleanup || !won) {
+            withContext(NonCancellable) { jobs.joinAll() }
+        }
         results.close()
     }
 }

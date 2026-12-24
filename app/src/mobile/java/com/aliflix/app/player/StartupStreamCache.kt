@@ -24,6 +24,16 @@ import kotlinx.coroutines.withTimeout
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal object StartupStreamCache {
     private var cache: SimpleCache? = null
+    @Volatile private var sharedMeter: DefaultBandwidthMeter? = null
+
+    fun bandwidthMeter(context: Context): DefaultBandwidthMeter {
+        sharedMeter?.let { return it }
+        return synchronized(this) {
+            sharedMeter ?: DefaultBandwidthMeter.Builder(context.applicationContext)
+                .setInitialBitrateEstimate(NetworkPlaybackProfile.current(context).initialBitrateEstimateBps)
+                .build().also { sharedMeter = it }
+        }
+    }
     @Synchronized fun factory(context: Context, upstream: androidx.media3.datasource.DataSource.Factory): CacheDataSource.Factory {
         val app = context.applicationContext
         val disk = cache ?: SimpleCache(java.io.File(app.cacheDir, "playback-streams"),
@@ -84,9 +94,7 @@ internal object StartupStreamCache {
                 val expectsAudio = selection?.expectsAudio() == true
                 val durationRange = expectedDuration ?: selection?.let(::nativeDurationRange)
                 val media = mediaFactory(context, request)
-                val bandwidthMeter = DefaultBandwidthMeter.Builder(context.applicationContext)
-                    .setInitialBitrateEstimate(config.initialBitrateEstimateBps)
-                    .build()
+                val bandwidthMeter = bandwidthMeter(context)
                 val player = ExoPlayer.Builder(context.applicationContext)
                     .setBandwidthMeter(bandwidthMeter)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request.referer == CineJoyNativeCatalog.REFERER }))
@@ -107,7 +115,15 @@ internal object StartupStreamCache {
                         })
                     }
                     player.volume = 0f
-                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setPreferredAudioLanguage(audioLanguage.takeIf { it.isNotBlank() }).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    val preferredQuality = (context.applicationContext as? com.aliflix.app.AliflixApplication)
+                        ?.playerSettingsStore?.settings?.value?.preferredVideoQuality
+                    val paramsBuilder = player.trackSelectionParameters.buildUpon()
+                        .setPreferredAudioLanguage(audioLanguage.takeIf { it.isNotBlank() })
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    if (preferredQuality == PreferredVideoQuality.LOW) {
+                        paramsBuilder.setMaxVideoSize(854, 480)
+                    }
+                    player.trackSelectionParameters = paramsBuilder.build()
                     player.setMediaItem(MediaItem.Builder().setUri(request.url).setMimeType(request.mimeType.takeIf { it.isNotBlank() }).build(), request.positionMs)
                     player.prepare()
                     while (player.playbackState != Player.STATE_READY) {

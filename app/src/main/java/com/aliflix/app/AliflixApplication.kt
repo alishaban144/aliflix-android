@@ -106,6 +106,10 @@ open class AliflixApplication : Application(), ImageLoaderFactory {
         startupIoScope.launch { runCatching { com.aliflix.app.ui.common.AliflixLogoGeometry.load(resources) } }
         startupIoScope.launch { runCatching { initialHomeSnapshot.start() } }
         startupIoScope.launch {
+            runCatching { com.aliflix.app.player.NetworkPlaybackProfile.current(this@AliflixApplication) }
+            runCatching { com.aliflix.app.player.ProviderHealthTracker.initialize(this@AliflixApplication) }
+        }
+        startupIoScope.launch {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             if (com.aliflix.app.ui.launch.AliflixLaunchGate.isLaunching()) {
                 kotlinx.coroutines.delay(850)

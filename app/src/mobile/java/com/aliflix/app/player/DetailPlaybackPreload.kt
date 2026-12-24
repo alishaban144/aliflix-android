@@ -34,7 +34,7 @@ internal object DetailPreloadStore {
         try {
             if (!session.matches(selection) || kotlin.math.abs(session.positionMs - positionMs) > 3_000) return null
             // Providers are already racing. Keep a bounded handoff rather than discard their progress.
-            val entry = withTimeoutOrNull(12_000) { session.result.await() } ?: return null
+            val entry = withTimeoutOrNull(3_500) { session.result.await() } ?: return null
             val selected = entry.selection.copy(media = selection.media, availableEpisodes = selection.availableEpisodes)
             PlaybackStartupTiming.mark("details_preload_reused")
             return Triple(selected, entry.server, entry.request.copy(positionMs = positionMs, selectionJson = selected.nativeJson()))
@@ -82,8 +82,15 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
                 offline?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) return@repeatOnLifecycle
             val config = NetworkPlaybackProfile.current(activity)
             val ranked = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))
+            val preferred = ranked.firstOrNull { it.source.identity == preferences.effectiveGeneralProvider }
             val candidates = if (config.detailPreloadAllowWebView) {
-                ranked.take(config.detailPreloadMaxSources)
+                buildList {
+                    addAll(ranked.take(config.detailPreloadMaxSources))
+                    if (preferred != null && none { it.source.identity == preferred.source.identity } &&
+                        !ProviderHealthTracker.store.isInCooldown(preferred.source.identity)) {
+                        add(preferred)
+                    }
+                }
             } else {
                 ranked.filter { it.source.identity.resolutionTier() == ProviderResolutionTier.LIGHTWEIGHT_HTTP }
                     .take(config.detailPreloadMaxSources)

@@ -123,11 +123,12 @@ internal fun nativePreparationScript(): String = """
       for (const type of [window.AudioContext, window.webkitAudioContext]) {
         if (type) type.prototype.resume = function() { return Promise.resolve(); };
       }
-      const deadline = Date.now() + 45000;
+      const startedAt = Date.now();
+      const deadline = startedAt + 45000;
       const clicked = new WeakMap();
       const host = location.hostname;
       const isHost = name => host === name || host.endsWith('.' + name);
-      const selectors = ['.vjs-big-play-button', '.jw-icon-display', '.plyr__control--overlaid', 'button[aria-label="Play"]', 'button[title="Play Video"]'];
+      const selectors = ['.vjs-big-play-button', '.vjs-poster', '.jw-icon-display', '.jw-display-icon-container', '.plyr__control--overlaid', '#play', '.play-btn', '[data-play]', 'button[aria-label="Play"]', 'button[title="Play Video"]'];
       // Flix has an idle cover before mounting its video; other controls toggle playback.
       if (isHost('vidbolt.xyz')) selectors.unshift('.embed-idle__play-btn');
       // Peach uses an icon-only overlay with no accessible label; target that play cover only.
@@ -153,7 +154,7 @@ internal fun nativePreparationScript(): String = """
             }
           }
         }
-        if (Date.now() < deadline) setTimeout(prepare, 750);
+        if (Date.now() < deadline) setTimeout(prepare, Date.now() - startedAt < 3500 ? 200 : 500);
       };
       prepare();
     })();

@@ -216,9 +216,7 @@ class NativePlaybackService : MediaSessionService() {
             val current = request
             current?.resolveStreamSpec(spec) ?: spec
         }
-        val bandwidthMeter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(this)
-            .setInitialBitrateEstimate(NetworkPlaybackProfile.current(this).initialBitrateEstimateBps)
-            .build()
+        val bandwidthMeter = StartupStreamCache.bandwidthMeter(this)
         localPlayer = ExoPlayer.Builder(this)
             .setBandwidthMeter(bandwidthMeter)
             .setRenderersFactory(SpeechCaptureRenderers(this, speechCapture).setEnableDecoderFallback(true))
@@ -485,7 +483,8 @@ class NativePlaybackService : MediaSessionService() {
             .setSelectUndeterminedTextLanguage(false)
             // Enable embedded text only after onTracksChanged finds this exact language.
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, next.subtitlesVtt.isBlank()).build()
-        relay = if (next.offlineDownloadId.isBlank() && !next.isLocalMedia) runCatching { CastStreamRelay(prepared, lanAddress()) }.getOrNull() else null
+        // CastStreamRelay is created lazily inside relayConverter() only when a Cast device connects.
+        relay = null
         playbackReady = false; playbackFailure = null; hasSelectedAudio = false
         activeRequest = prepared
         activeStreamUrl = next.url

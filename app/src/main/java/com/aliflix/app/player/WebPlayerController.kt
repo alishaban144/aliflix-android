@@ -762,7 +762,7 @@ class WebPlayerController(
             moviepireProtectedNativeMode = false
             installMoviepireMessageListener(view, sourceHost)
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                val shield = if (selection.source.identity == MobilePlaybackProvider.FLIXER) mobileMoviepireAdShieldScript() else ""
+                val shield = if (nativePreparation || selection.source.identity == MobilePlaybackProvider.FLIXER) mobileMoviepireAdShieldScript() else ""
                 // The native resolver already gives the HLS master time to arrive after a variant.
                 val discovery = nativeStreamDiscoveryScript(
                     reportVariantsImmediately = nativePreparation && selection.source.identity.isIndianCatalogue,
@@ -1219,8 +1219,37 @@ class WebPlayerController(
                                 ByteArrayInputStream(ByteArray(0)),
                             )
                         }
+                        // Network-level manifest sniffer across ALL frames & nested cross-origin iframes:
+                        // rescues embeds whose sub-iframe origin isn't in DOCUMENT_START_SCRIPT rules and
+                        // eliminates JS polling lag the moment the .m3u8 request leaves WebView.
+                        if (nativePreparation && !blockedByShield && isLikelySniffedHlsUrl(targetUrl)) {
+                            val reqReferer = request.requestHeaders?.entries
+                                ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                                ?.value?.takeIf { isNativeStreamUrl(it) }
+                                ?: nativeEmbedUrl
+                                ?: activeSelection?.entryUrl.orEmpty()
+                            val candidate = JSONObject()
+                                .put("url", targetUrl)
+                                .put("mimeType", "application/x-mpegURL")
+                                .put("referer", reqReferer)
+                                .put("manifestKind", if (targetUrl.contains("master", ignoreCase = true) || targetUrl.contains("playlist", ignoreCase = true)) "master" else "variant")
+                            view?.post {
+                                if (nativePreparation && shouldReplaceNativeStream(nativeStream, candidate)) {
+                                    nativeStream = candidate
+                                    if (nativeStreamReceivedAt == 0L) nativeStreamReceivedAt = SystemClock.elapsedRealtime()
+                                }
+                            }
+                        }
                     }
                     return super.shouldInterceptRequest(view, request)
+                }
+
+                private fun isLikelySniffedHlsUrl(url: String): Boolean {
+                    val lower = url.lowercase()
+                    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
+                    if (!lower.contains(".m3u8")) return false
+                    val path = lower.substringBefore('?').substringBefore('#')
+                    return path.endsWith(".m3u8")
                 }
 
                 override fun onReceivedError(
