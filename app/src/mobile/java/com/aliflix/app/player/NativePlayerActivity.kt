@@ -629,6 +629,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (activeCorr.model !in setOf("asr_fuzzy_local", "piecewise_act_breaks", "local_scene")) return
         val posMs = controller?.currentPosition ?: return
         if (kotlin.math.abs(posMs - lastActGuardCheckMs) < 120_000L) return
+        val mediaDurationSec = NativePlaybackService.mediaDurationSeconds()
         val liveWindows = NativePlaybackService.softSpeechEvidence()
         if (liveWindows.isEmpty()) return
         val cues = activeSubtitleCues.toList()
@@ -649,7 +650,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         cues = cues,
                         windows = nearWindows,
                         currentPositionSeconds = posSec,
-                        mediaDurationSeconds = NativePlaybackService.mediaDurationSeconds(),
+                        mediaDurationSeconds = mediaDurationSec,
                         maxOffsetSeconds = SubtitleAudioSyncEngine.UNVERIFIED_OFFSET_RADIUS_SECONDS,
                         allowLocalSceneFallback = true,
                         requireWideSpan = false,
