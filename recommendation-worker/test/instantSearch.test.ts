@@ -24,9 +24,58 @@ describe('instant typo-tolerant search engine', () => {
     expect(instantQueryRewrite('HIMYM')).toBe('how i met your mother');
     expect(instantQueryRewrite('tlou')).toBe('the last of us');
     expect(instantQueryRewrite('interstllar')).toBe('interstellar');
-    expect(instantQueryRewrite('breeking badd')).toContain('breaking');
+    expect(instantQueryRewrite('breeking badd')).toBe('breaking bad');
+    expect(instantQueryRewrite('dark nite')).toBe('dark knight');
+    expect(instantQueryRewrite('how i met yur muther')).toBe('how i met your mother');
     expect(instantQueryRewrite('cristofer nolan')).toContain('christopher');
-    expect(instantQueryRewrite('the artifise grl')).toContain('artifice');
+    expect(instantQueryRewrite('the artifise grl')).toBe('the artifice girl');
+  });
+
+  it('ranks blockbuster plural franchise ahead of obscure exact singular', () => {
+    const theAvengers = scoreSearchCandidate('avenger', 'The Avengers', '', 200, 30000, 7.7);
+    const obscureAvenger = scoreSearchCandidate('avenger', 'Avenger', '', 3, 25, 5.2);
+    expect(theAvengers.totalScore).toBeGreaterThan(obscureAvenger.totalScore);
+  });
+
+  it('prevents photo-less obscure people from setting personFirst over a major franchise', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes('/genre/')) return jsonRes({ genres: [] });
+      return jsonRes({
+        total_pages: 1,
+        results: [
+          { id: 101, media_type: 'person', name: 'Harry Potter', profile_path: null, popularity: 0.6 },
+          { id: 671, media_type: 'movie', title: "Harry Potter and the Philosopher's Stone", poster_path: '/hp.jpg', vote_count: 26000, vote_average: 7.9, popularity: 180 },
+        ],
+      });
+    }));
+    const res = await catalogueSearch(env, 'harry poter', 'all', 1);
+    expect(res.personFirst).toBeUndefined();
+    expect(res.results[0]?.tmdbId).toBe(671);
+  });
+
+  it('drops raw-typo noise titles when a high-confidence correction exists', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes('/genre/')) return jsonRes({ genres: [] });
+      const q = (url.searchParams.get('query') || '').toLowerCase();
+      if (q.includes('artifice')) {
+        return jsonRes({
+          total_pages: 1,
+          results: [
+            { id: 983282, media_type: 'movie', title: 'The Artifice Girl', poster_path: '/ag.jpg', vote_count: 366, vote_average: 6.7, popularity: 25 },
+          ],
+        });
+      }
+      return jsonRes({
+        total_pages: 1,
+        results: [
+          { id: 999, media_type: 'movie', title: 'Bitterness in the Throat', original_title: 'Jagode u grlu', poster_path: '/x.jpg', vote_count: 10, vote_average: 6, popularity: 2 },
+        ],
+      });
+    }));
+    const res = await catalogueSearch(env, 'the artifise grl', 'all', 1);
+    expect(res.results.map(r => r.tmdbId)).toEqual([983282]);
   });
 
   it('matches warm cached titles with minor typos immediately', () => {

@@ -256,23 +256,49 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
     return corrS.totalScore > rawS.totalScore ? corrS : rawS;
   };
 
-  // Filter out pure noise only when rescue variants contributed unrelated items.
+  // Filter out pure noise when rescue variants contributed unrelated items,
+  // and drop raw-typo junk when a high-confidence spelling correction exists.
+  const dropTypoJunk = effectiveQuery !== query && bestScoreFor(effectiveQuery) >= 0.85;
   const rankedTitles = rows
     .filter(item => !item.adult && (filter === 'all' ? (item.media_type === 'movie' || item.media_type === 'tv') : filter !== 'person'))
-    .map(item => ({ item, score: scoreItem(item) }))
-    .filter(({ score }, _idx, all) => all.length <= 20 || score.textScore >= 0.30 || score.totalScore >= 320)
+    .map(item => ({
+      item,
+      score: scoreItem(item),
+      corrScore: dropTypoJunk
+        ? scoreSearchCandidate(effectiveQuery, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average)
+        : null,
+    }))
+    .filter(({ score, corrScore }, _idx, all) => {
+      if (corrScore && corrScore.textScore < 0.40 && corrScore.totalScore < 500) return false;
+      return all.length <= 20 || score.textScore >= 0.30 || score.totalScore >= 320;
+    })
     .sort((a, b) => b.score.totalScore - a.score.totalScore || a.item.id - b.item.id);
 
   const rankedPeople = rows
     .filter(item => !item.adult && (item.media_type === 'person' || filter === 'person'))
     .map(item => ({ item, score: scoreItem(item) }))
-    .sort((a, b) => b.score.totalScore - a.score.totalScore || a.item.id - b.item.id);
+    .sort((a, b) => {
+      const aHasPhoto = a.item.profile_path ? 1 : 0;
+      const bHasPhoto = b.item.profile_path ? 1 : 0;
+      if (aHasPhoto !== bHasPhoto && Math.abs(b.score.textScore - a.score.textScore) < 0.12) {
+        return bHasPhoto - aHasPhoto;
+      }
+      return b.score.totalScore - a.score.totalScore || a.item.id - b.item.id;
+    });
 
-  const topTitleScore = rankedTitles[0]?.score.textScore ?? 0;
-  const topPersonScore = rankedPeople[0]?.score.textScore ?? 0;
+  const topTitle = rankedTitles[0];
+  const topPerson = rankedPeople[0];
+  const topTitleScore = topTitle?.score.textScore ?? 0;
+  const topPersonScore = topPerson?.score.textScore ?? 0;
+  const topTitleVotes = topTitle?.item.vote_count ?? 0;
+  const topTitlePop = topTitle?.item.popularity ?? 0;
+  const topPersonPop = topPerson?.item.popularity ?? 0;
   const personFirst = rankedPeople.length > 0 && (
     filter === 'person' ||
-    topPersonScore >= 0.88 && topPersonScore > topTitleScore + 0.08
+    (topPersonScore >= 0.88 &&
+      topPersonScore > topTitleScore + 0.08 &&
+      Boolean(topPerson?.item.profile_path) &&
+      (topTitleVotes < 200 || topPersonPop >= Math.max(8, topTitlePop * 0.5)))
   );
 
   // Warm isolate-level LRU with fresh popular results for instant future prefix/typo matching.

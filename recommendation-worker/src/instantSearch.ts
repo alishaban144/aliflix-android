@@ -274,8 +274,24 @@ function ensureSymSpell(): { deletes: Map<string, string[]>; vocab: Set<string>;
   return { deletes, vocab, phonetics };
 }
 
+const TOKEN_HOMOPHONES: Record<string, string> = {
+  nite: 'knight',
+  tonite: 'tonight',
+  fite: 'fight',
+  lite: 'light',
+  rite: 'right',
+  fone: 'phone',
+  grl: 'girl',
+  yur: 'your',
+  muther: 'mother',
+  breeking: 'breaking',
+  badd: 'bad',
+};
+
 function symSpellToken(token: string): string | null {
-  if (token.length < 4 || /^\d+$/.test(token)) return null;
+  if (token.length < 3 || /^\d+$/.test(token)) return null;
+  if (TOKEN_HOMOPHONES[token]) return TOKEN_HOMOPHONES[token];
+  if (token.length < 4) return null;
   const { deletes, vocab, phonetics } = ensureSymSpell();
   if (vocab.has(token)) return null;
 
@@ -559,6 +575,9 @@ function singleFormRelevance(rawQuery: string, qNorm: string, qStripped: string,
 
   if (qNorm === tNorm || qStripped === tStripped || qCompact === tCompact || qCompact === tStrippedCompact) {
     return 1.0;
+  }
+  if (qStripped.length >= 4 && stemPlural(qStripped) === stemPlural(tStripped)) {
+    return 0.985;
   }
   if (qStripped === tBase && qStripped.length >= 2) {
     return 0.97;
