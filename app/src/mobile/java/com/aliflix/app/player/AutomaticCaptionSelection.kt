@@ -20,14 +20,6 @@ internal fun rankCompleteSubtitleCandidates(tracks: List<SubtitleTrack>, frameRa
     return tracks.sortedWith(compareByDescending<SubtitleTrack> { it.hashMatched }
         .thenBy { split.containsMatchIn(it.fileName + " " + it.releaseName) }
         .thenBy { it.hearingImpaired }
-        .thenBy {
-            val name = it.fileName + " " + it.releaseName
-            when {
-                modernEdition.containsMatchIn(name) -> 0
-                hdtvEdition.containsMatchIn(name) -> 2
-                else -> 1
-            }
-        }
         .thenBy { track ->
             val name = track.fileName + " " + track.releaseName
             // A release hint ranks an automatic candidate; it never certifies
@@ -39,6 +31,14 @@ internal fun rankCompleteSubtitleCandidates(tracks: List<SubtitleTrack>, frameRa
                     else -> null
                 }
             if (frameRate > 0 && rate != null && rate > 0) abs(rate - frameRate) else Double.MAX_VALUE
+        }
+        .thenBy { track ->
+            val name = track.fileName + " " + track.releaseName
+            when {
+                hdtvEdition.containsMatchIn(name) -> 2
+                frameRate > 0f && modernEdition.containsMatchIn(name) -> 0
+                else -> 1
+            }
         })
 }
 
