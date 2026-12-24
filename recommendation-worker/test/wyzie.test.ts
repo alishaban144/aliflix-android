@@ -8,7 +8,7 @@ const env: RecommendationEnv = {
   ...bindings,
   CURSOR_SIGNING_SECRET: 'test-only-signing-key',
   WYZIE_API_KEY: 'private-test-key',
-  SUBDL_API_KEY: 'unused-test-key',
+  SUBDL_API_KEY: '',
   TMDB_API_KEY: 'tmdb-test-key',
   RECOMMENDATION_RATE_LIMITER: { limit: async () => ({ success: true }) },
 };
