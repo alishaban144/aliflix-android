@@ -2,15 +2,15 @@ package com.aliflix.app.player
 
 import kotlin.math.*
 
-internal const val SPEECH_HZ = 50
-internal data class SpeechWindow(val start: Double, val speech: DoubleArray)
+const val SPEECH_HZ = 50
+data class SpeechWindow(val start: Double, val speech: DoubleArray)
 
-internal fun List<SpeechWindow>.hasDialogueAfter(positionSeconds: Double): Boolean = any { window ->
+fun List<SpeechWindow>.hasDialogueAfter(positionSeconds: Double): Boolean = any { window ->
     val first = ((positionSeconds - window.start) * SPEECH_HZ).toInt().coerceIn(0, window.speech.size)
     window.speech.asSequence().drop(first).filter { it >= 0.6 }.take(SPEECH_HZ).count() == SPEECH_HZ
 }
-internal data class TimingRegion(val firstCue: Int, val offset: Double)
-internal data class AudioSubtitleCorrection(
+data class TimingRegion(val firstCue: Int, val offset: Double)
+data class AudioSubtitleCorrection(
     val offset: Double, val rate: Double, val confidence: Double,
     val regions: List<TimingRegion> = emptyList(),
     val model: String = if (rate == 1.0) "offset" else "drift",
@@ -59,8 +59,8 @@ internal data class AudioSubtitleCorrection(
 /** Cancellable native FFT primitive shared by the adaptive synchroniser.
  * Timing hypotheses and acceptance live in AdaptiveSubtitleSynchronizer and SubtitleAudioSyncEngine.
  */
-internal object AudioSubtitleAlignment {
-    internal fun convolution(a: DoubleArray, b: DoubleArray, checkCancelled: () -> Unit = {}): DoubleArray {
+object AudioSubtitleAlignment {
+    fun convolution(a: DoubleArray, b: DoubleArray, checkCancelled: () -> Unit = {}): DoubleArray {
         var n = 1
         while (n < a.size + b.size - 1) n *= 2
         val ar = a.copyOf(n); val ai = DoubleArray(n)
@@ -78,7 +78,7 @@ internal object AudioSubtitleAlignment {
      * Valid cross-correlation: out[shift] = sum_{i=0..needle.lastIndex} needle[i] * haystack[shift + i]
      * for shift in 0..(haystack.size - needle.size).
      */
-    internal fun crossCorrelate(
+    fun crossCorrelate(
         needle: DoubleArray,
         haystack: DoubleArray,
         checkCancelled: () -> Unit = {},
@@ -114,7 +114,7 @@ internal object AudioSubtitleAlignment {
     }
 
     /** Quadratic sub-bin peak refinement in [-0.5, +0.5] around [peakIndex]. */
-    internal fun parabolicSubBin(scores: DoubleArray, peakIndex: Int): Double {
+    fun parabolicSubBin(scores: DoubleArray, peakIndex: Int): Double {
         if (peakIndex <= 0 || peakIndex >= scores.lastIndex) return 0.0
         val left = scores[peakIndex - 1]
         val center = scores[peakIndex]
@@ -124,7 +124,7 @@ internal object AudioSubtitleAlignment {
         return (0.5 * (left - right) / denom).coerceIn(-0.5, 0.5)
     }
 
-    internal fun fftInPlace(real: DoubleArray, imag: DoubleArray, inverse: Boolean, checkCancelled: () -> Unit = {}) {
+    fun fftInPlace(real: DoubleArray, imag: DoubleArray, inverse: Boolean, checkCancelled: () -> Unit = {}) {
         val n = real.size
         var j = 0
         for (i in 1 until n) {

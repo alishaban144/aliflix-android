@@ -16,11 +16,11 @@ class AdaptiveSubtitleSynchronizerTest {
             SpeechWindow(w.getDouble("start"), w.getString("bits").map { if (it == '1') 1.0 else 0.0 }.toDoubleArray())
         } } }
         val result = AdaptiveSubtitleSynchronizer.matchQuick(originals, observed)
-        assertNotNull(result.toString(), result.correction)
-        assertEquals(4.5, result.correction!!.offset, .6)
-        assertTrue(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(result.correction.apply(originals), observed))
+        val corr = requireNotNull(result.correction) { result.toString() }
+        assertEquals(4.5, corr.offset, .6)
+        assertTrue(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(corr.apply(originals), observed))
         val contradicted = observed + windows(originals, 18.0, starts = listOf(150.0, 180.0))
-        assertFalse(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(result.correction.apply(originals), contradicted))
+        assertFalse(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(corr.apply(originals), contradicted))
         assertFalse(AdaptiveSubtitleSynchronizer.dialogue(SubtitleCue(1.0, 3.0, "HOWLING WIND")))
         assertTrue(AdaptiveSubtitleSynchronizer.dialogue(SubtitleCue(1.0, 3.0, "DON'T MOVE!")))
     }
@@ -58,9 +58,9 @@ class AdaptiveSubtitleSynchronizerTest {
                 if (originals.any { time in it.startSeconds..it.endSeconds }) 1.0 else 0.0
             })
             val result = AdaptiveSubtitleSynchronizer.matchCurrent(originals, current)
-            assertNotNull(result.toString(), result.correction)
-            assertEquals(offset, result.correction!!.offset, .6)
-            assertEquals(1.0, result.correction.rate, .0001)
+            val corr = requireNotNull(result.correction) { result.toString() }
+            assertEquals(offset, corr.offset, .6)
+            assertEquals(1.0, corr.rate, .0001)
             assertNull(AdaptiveSubtitleSynchronizer.matchCurrent(cues(455), current).correction)
         }
     }
@@ -75,9 +75,9 @@ class AdaptiveSubtitleSynchronizerTest {
         assertNull(AdaptiveSubtitleSynchronizer.matchQuick(originals, windows(cues(455), 2.0)).correction)
         val observed = windows(originals, -47.0, starts = listOf(700.0, 721.0))
         val result = AdaptiveSubtitleSynchronizer.matchQuick(originals, observed)
-        assertNotNull(result.toString(), result.correction)
-        assertEquals(-47.0, result.correction!!.offset, .12)
-        assertEquals(1.0, result.correction.rate, .0001)
+        val corr = requireNotNull(result.correction) { result.toString() }
+        assertEquals(-47.0, corr.offset, .12)
+        assertEquals(1.0, corr.rate, .0001)
     }
     @Test fun shortReferenceChecksVerifyTheSuppliedClockWithoutSearchingForAnotherOffset() {
         val originals = cues()
@@ -114,9 +114,9 @@ class AdaptiveSubtitleSynchronizerTest {
         val cues = cues()
         for (offset in listOf(-285.0, 0.0, 310.0)) {
             val result = AdaptiveSubtitleSynchronizer.match(cues, windows(cues, offset))
-            assertNotNull("$offset: $result", result.correction)
-            assertEquals(offset, result.correction!!.offset, .12)
-            assertEquals(1.0, result.correction.rate, 1e-8)
+            val corr = requireNotNull(result.correction) { "$offset: $result" }
+            assertEquals(offset, corr.offset, .12)
+            assertEquals(1.0, corr.rate, 1e-8)
             assertTrue(result.margin >= .04)
             assertEquals(cues.first().startSeconds, cues.first().startSeconds, 0.0)
         }
@@ -125,10 +125,10 @@ class AdaptiveSubtitleSynchronizerTest {
         val cues = cues()
         for (rate in listOf(25.0 / 24.0, 24.0 / 25.0, 1.0123)) {
             val result = AdaptiveSubtitleSynchronizer.match(cues, windows(cues, 8.0, rate))
-            assertNotNull("$rate: $result", result.correction)
-            assertEquals(rate, result.correction!!.rate, .0004)
-            assertEquals(8.0, result.correction.offset, .65)
-            assertTrue(abs(result.correction.apply(cues).last().endSeconds - (cues.last().endSeconds * rate + 8)) < 2.5)
+            val corr = requireNotNull(result.correction) { "$rate: $result" }
+            assertEquals(rate, corr.rate, .0004)
+            assertEquals(8.0, corr.offset, .65)
+            assertTrue(abs(corr.apply(cues).last().endSeconds - (cues.last().endSeconds * rate + 8)) < 2.5)
         }
     }
     @Test fun withheldWrongSceneCannotBeSilentlyOutvotedByTrainingScenes() {
@@ -151,7 +151,8 @@ class AdaptiveSubtitleSynchronizerTest {
         val originals = cues()
         val result = AdaptiveSubtitleSynchronizer.match(originals,
             windows(originals, 8.0, 1.0123, starts = (0 until 8).map { 700.0 + it * 20 }))
-        assertTrue(result.toString(), result.correction == null || kotlin.math.abs(result.correction.rate - 1.0123) < .0004)
+        val corr = result.correction
+        assertTrue(result.toString(), corr == null || kotlin.math.abs(corr.rate - 1.0123) < .0004)
     }
     @Test fun threeEarlyScenesWithSmallConsistentDriftCannotVerifyAWholeFilmOffset() {
         val originals = cues()
@@ -213,12 +214,12 @@ class AdaptiveSubtitleSynchronizerTest {
             val starts = (0 until 12).map { 700.0 + it * 200 }
             val observed = windows(reference, 0.0, starts = starts)
             val result = AdaptiveSubtitleSynchronizer.match(originals, observed, reference)
-            assertNotNull("$rate: $result", result.correction)
-            assertEquals("piecewise", result.correction!!.model)
-            assertEquals(rate, result.correction.rate, .0003)
-            assertEquals(listOf(0, boundary), result.correction.regions.map { it.firstCue })
-            assertEquals(4.0, result.correction.regions[0].offset, .15)
-            assertEquals(16.0, result.correction.regions[1].offset, .15)
+            val corr = requireNotNull(result.correction) { "$rate: $result" }
+            assertEquals("piecewise", corr.model)
+            assertEquals(rate, corr.rate, .0003)
+            assertEquals(listOf(0, boundary), corr.regions.map { it.firstCue })
+            assertEquals(4.0, corr.regions[0].offset, .15)
+            assertEquals(16.0, corr.regions[1].offset, .15)
             // Unobserved streaming edit boundaries cannot be guessed.
             assertNull(AdaptiveSubtitleSynchronizer.match(originals, observed).correction)
         }

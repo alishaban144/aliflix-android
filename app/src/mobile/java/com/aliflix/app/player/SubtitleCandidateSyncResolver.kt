@@ -192,7 +192,7 @@ internal object SubtitleCandidateSyncResolver {
         downloadTrack: suspend (SubtitleTrack) -> List<SubtitleCue>,
         cancelled: () -> Unit = {},
         knownCandidates: List<SubtitleTrack> = emptyList(),
-        candidateBudgetMs: () -> Long = { 6_000L },
+        candidateBudgetMs: () -> Long = { 8_000L },
         fetchProviderCandidates: (suspend () -> List<SubtitleTrack>)? = null,
     ): Resolution? {
         val sameLang = !spokenLanguage.isNullOrBlank() &&
@@ -217,32 +217,43 @@ internal object SubtitleCandidateSyncResolver {
                 cancelled = cancelled,
             )
         }
-        if (activeGlobal != null) {
+        val activeIsCleanLinear = activeGlobal?.correction?.let { corr ->
+            corr.regions.isEmpty() &&
+                abs(corr.rate - 1.0) < 0.0002 &&
+                abs(corr.offset) <= 2.0 &&
+                activeGlobal.agreeingWindows >= 2
+        } == true
+        if (activeGlobal != null && activeIsCleanLinear) {
             return Resolution(result = activeGlobal)
         }
 
-        // 2. Active track failed global sync -> inspect same-language candidates cleanly in background.
+        // 2. Active track failed clean linear multi-anchor sync (e.g. commercial-break cut,
+        //    large shift, or drift) -> inspect diverse same-language alternate editions first!
         val canonicalCaption = canonicalSubtitleLanguageCode(captionLanguage)
         val minDialogueCues = if (mediaDurationSeconds.isFinite() && mediaDurationSeconds >= 600.0) 40 else 8
         var bestSwitch: Resolution? = null
         var bestRank = -1.0
 
-        withTimeoutOrNull(candidateBudgetMs().coerceIn(0L, 6_000L)) {
+        withTimeoutOrNull(candidateBudgetMs().coerceIn(0L, 8_000L)) {
             if (canonicalCaption.isBlank()) return@withTimeoutOrNull
             val downloads = channelFlow {
                 val queued = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                 val capacity = Semaphore(4)
                 fun enqueue(tracks: List<SubtitleTrack>, limit: Int) {
-                    tracks.asSequence().filter { track ->
+                    val filtered = tracks.filter { track ->
                         canonicalSubtitleLanguageCode(track.languageCode) == canonicalCaption &&
                             track.downloadToken != activeTrackToken &&
                             !track.releaseName.contains("forced", ignoreCase = true) &&
                             !track.fileName.contains("forced", ignoreCase = true) &&
                             queued.add(track.downloadToken)
-                    }.take(limit).forEach { track ->
+                    }
+                    // Prioritize distinct release editions (WEB-DL, WEBRip, BluRay, DVD, HDTV)
+                    // so we test different episode cuts instead of duplicates of the same wrong rip.
+                    val ordered = orderByEditionDiversity(filtered).take(limit)
+                    ordered.forEach { track ->
                         launch {
                             val cues = try {
-                                capacity.withPermit { withTimeoutOrNull(3_000) { downloadTrack(track) }.orEmpty() }
+                                capacity.withPermit { withTimeoutOrNull(3_500) { downloadTrack(track) }.orEmpty() }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
@@ -252,20 +263,20 @@ internal object SubtitleCandidateSyncResolver {
                         }
                     }
                 }
-                enqueue(knownCandidates, 4)
+                enqueue(knownCandidates, 6)
                 for (lookup in listOfNotNull(fetchSameLanguageCandidates, fetchProviderCandidates)) {
                     launch {
                         val fresh = try {
-                            withTimeoutOrNull(4_000) { lookup() }.orEmpty()
+                            withTimeoutOrNull(4_500) { lookup() }.orEmpty()
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
                             emptyList()
                         }
-                        enqueue(fresh, if (fetchProviderCandidates == null) 4 else 3)
+                        enqueue(fresh, if (fetchProviderCandidates == null) 8 else 4)
                     }
                 }
-            }.buffer(8)
+            }.buffer(12)
             downloads.firstOrNull { (track, cues) ->
                 cancelled()
                 if (cues.size < minDialogueCues) return@firstOrNull false
@@ -292,10 +303,12 @@ internal object SubtitleCandidateSyncResolver {
                 } ?: return@firstOrNull false
 
                 val corr = evaluated.correction ?: return@firstOrNull false
-                // Strongly prefer a candidate already at near-zero shift (same edition) or unit rate over an off-cut file.
+                // Strongly prefer a candidate already at near-zero shift, unit rate, zero act-break cuts.
                 val rank = evaluated.score * 2.0 +
+                    (if (corr.regions.isEmpty()) 2.0 else 0.0) +
                     (if (abs(corr.offset) <= 2.0) 1.5 else 0.0) +
-                    (if (abs(corr.rate - 1.0) < 0.0002) 0.5 else 0.0) -
+                    (if (abs(corr.rate - 1.0) < 0.0002) 0.8 else 0.0) +
+                    (if (evaluated.agreeingWindows >= 2) 0.6 else 0.0) -
                     (if (track.hearingImpaired) 0.1 else 0.0)
                 if (rank > bestRank) {
                     bestRank = rank
@@ -305,10 +318,18 @@ internal object SubtitleCandidateSyncResolver {
                         switchedCues = cues,
                     )
                 }
-                evaluated.score >= 0.85 && abs(corr.offset) <= 3.0
+                corr.regions.isEmpty() && evaluated.agreeingWindows >= 2 &&
+                    evaluated.score >= 0.82 && abs(corr.offset) <= 2.5 && abs(corr.rate - 1.0) < 0.0002
             }
         }
-        bestSwitch?.let { return it }
+        val candidate = bestSwitch
+        if (candidate != null) {
+            val activeScore = if (activeGlobal?.correction?.regions?.isEmpty() == true && abs(activeGlobal.correction!!.rate - 1.0) < 0.0002) {
+                activeGlobal.score * 2.0 + 2.0 + (if (abs(activeGlobal.correction!!.offset) <= 2.0) 1.5 else 0.0)
+            } else -1.0
+            if (bestRank > activeScore + 0.35) return candidate
+        }
+        if (activeGlobal != null) return Resolution(result = activeGlobal)
 
         // 3. Final rescue: playhead-local fit on the active subtitle track.
         val activeLocal = withContext(Dispatchers.Default) {
@@ -327,5 +348,41 @@ internal object SubtitleCandidateSyncResolver {
             )
         }
         return activeLocal?.let { Resolution(result = it) }
+    }
+
+    private fun editionBucket(track: SubtitleTrack): String {
+        val text = "${track.releaseName} ${track.fileName}".uppercase()
+        return when {
+            Regex("\\b(AMZN|AMAZON|NF|NETFLIX|DSNP|DISNEY|HMAX|MAX|ATVP|HULU)\\b").containsMatchIn(text) -> "STREAM"
+            Regex("\\bWEB[.\\-_ ]?DL\\b").containsMatchIn(text) -> "WEBDL"
+            Regex("\\bWEB[.\\-_ ]?RIP\\b").containsMatchIn(text) -> "WEBRIP"
+            Regex("\\b(BLURAY|BLU[.\\-_ ]?RAY|BDRIP|BRRIP)\\b").containsMatchIn(text) -> "BLURAY"
+            Regex("\\b(DVD|DVDRIP)\\b").containsMatchIn(text) -> "DVD"
+            Regex("\\b(HDTV|PDTV|DSR)\\b").containsMatchIn(text) -> "HDTV"
+            else -> "OTHER"
+        }
+    }
+
+    private fun orderByEditionDiversity(tracks: List<SubtitleTrack>): List<SubtitleTrack> {
+        val prioritized = tracks.sortedWith(
+            compareBy<SubtitleTrack> { it.hearingImpaired }
+                .thenBy {
+                    when (editionBucket(it)) {
+                        "STREAM", "WEBDL" -> 0
+                        "WEBRIP", "BLURAY" -> 1
+                        "DVD" -> 2
+                        "OTHER" -> 3
+                        else -> 4
+                    }
+                },
+        )
+        val firstPass = mutableListOf<SubtitleTrack>()
+        val rest = mutableListOf<SubtitleTrack>()
+        val seen = HashSet<String>()
+        for (track in prioritized) {
+            val key = "${editionBucket(track)}:${track.hearingImpaired}"
+            if (seen.add(key)) firstPass += track else rest += track
+        }
+        return firstPass + rest
     }
 }

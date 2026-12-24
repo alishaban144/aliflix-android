@@ -6,7 +6,7 @@ import kotlin.math.*
  * scenes never become silence. Search and acceptance use different scenes.
  * Scores are correlations, not probabilities. See docs/mobile-audio-sync.md.
  */
-internal object AdaptiveSubtitleSynchronizer {
+object AdaptiveSubtitleSynchronizer {
     private const val HZ = 25
     private val markup = Regex("<[^>]*>")
     private val soundDescription = Regex("(?:(?:SOFT|LOUD|LOUDER|DISTANT|BACKGROUND|HOWLING|BUZZING|RINGING|RUMBLING|CHATTERY)\\s+)+(?:WIND|MUSIC|WIRES|VOICES|CONVERSATIONS|FOOTSTEPS|THUNDER|RAIN|BELLS|SIRENS)(?:\\s+AND\\s+.*)?")

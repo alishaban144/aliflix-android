@@ -15,9 +15,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-internal data class HeardWord(val text: String, val start: Double, val end: Double, val endReliable: Boolean = true,
-                              val playedThrough: Double = end, val measuredEnd: Boolean = false, val startReliable: Boolean = true)
-
 /** A terminal token cannot expose decode-ahead: wait until the actual PCM
  * supplied for its completed recognition segment has passed the playhead. */
 internal fun playedRecognitionWords(words: List<HeardWord>, position: Double): List<HeardWord> =

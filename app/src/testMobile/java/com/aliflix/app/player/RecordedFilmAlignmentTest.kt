@@ -22,9 +22,9 @@ class RecordedFilmAlignmentTest {
         println("real_film_runs:${audio.map { listOf(it.start, it.speech.size / 50.0, it.speech.average()) }}")
         val result = AdaptiveSubtitleSynchronizer.matchQuick(target, audio)
         println("real_film_result:$result")
-        assertNotNull(result.toString(), result.correction)
-        assertEquals(-7.25, result.correction!!.offset, .65)
-        assertEquals(1.0, result.correction.rate, .0001)
+        val corr = requireNotNull(result.correction) { result.toString() }
+        assertEquals(-7.25, corr.offset, .65)
+        assertEquals(1.0, corr.rate, .0001)
         val truth = parseTimedTextSubtitleCues(nativeSubtitlesVtt(data.getString("truth"), 0.0))
         assertTrue("The published reference must independently agree with selected decoded audio",
             AdaptiveSubtitleSynchronizer.verifyReferenceQuick(truth, audio))
@@ -32,8 +32,8 @@ class RecordedFilmAlignmentTest {
         val drifting = truth.map { it.copy(startSeconds = it.startSeconds / rate + 7.25, endSeconds = it.endSeconds / rate + 7.25) }
         val fromReference = AdaptiveSubtitleSynchronizer.match(drifting,
             AdaptiveSubtitleSynchronizer.referenceWindows(truth), truth)
-        assertNotNull("Complete verified reference can establish a full-film FPS clock: $fromReference", fromReference.correction)
-        assertEquals(rate, fromReference.correction!!.rate, .0004)
-        assertTrue(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(fromReference.correction.apply(drifting), audio))
+        val refCorr = requireNotNull(fromReference.correction) { "Complete verified reference can establish a full-film FPS clock: $fromReference" }
+        assertEquals(rate, refCorr.rate, .0004)
+        assertTrue(AdaptiveSubtitleSynchronizer.verifyReferenceQuick(refCorr.apply(drifting), audio))
     }
 }

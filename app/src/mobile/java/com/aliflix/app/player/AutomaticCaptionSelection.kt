@@ -14,10 +14,20 @@ internal fun refreshAutomaticCaptionCache(automatic: Boolean, policy: Int, onlin
 /** Metadata ranks candidates only. Actual dialogue independently verifies timing. */
 internal fun rankCompleteSubtitleCandidates(tracks: List<SubtitleTrack>, frameRate: Float): List<SubtitleTrack> {
     val split = Regex("(?i)(?:^|[ ._()\\[\\]-])(?:cd|disc|disk|part)[ ._-]*[12](?:$|[ ._()\\[\\]-])")
-    val modernEdition = Regex("(?i)(?:blu[ ._-]?ray|bd[ ._-]?rip|br[ ._-]?rip|web[ ._-]?(?:dl|rip))")
+    val modernEdition = Regex("(?i)(?:blu[ ._-]?ray|bd[ ._-]?rip|br[ ._-]?rip|web[ ._-]?(?:dl|rip)|amzn|netflix|dsnp|atvp|hmax)")
+    val hdtvEdition = Regex("(?i)(?:hdtv|pdtv|dsr)")
     val palEdition = Regex("(?i)(?:^|[ ._()\\[\\]-])(?:pal|25r)(?:$|[ ._()\\[\\]-])")
     return tracks.sortedWith(compareByDescending<SubtitleTrack> { it.hashMatched }
         .thenBy { split.containsMatchIn(it.fileName + " " + it.releaseName) }
+        .thenBy { it.hearingImpaired }
+        .thenBy {
+            val name = it.fileName + " " + it.releaseName
+            when {
+                modernEdition.containsMatchIn(name) -> 0
+                hdtvEdition.containsMatchIn(name) -> 2
+                else -> 1
+            }
+        }
         .thenBy { track ->
             val name = track.fileName + " " + track.releaseName
             // A release hint ranks an automatic candidate; it never certifies

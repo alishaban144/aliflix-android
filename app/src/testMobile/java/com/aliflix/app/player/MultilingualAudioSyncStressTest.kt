@@ -360,4 +360,54 @@ class MultilingualAudioSyncStressTest {
         assertEquals(SyncStatus.SYNCED, rescued.status)
         assertEquals(19.0, requireNotNull(rescued.correction).offset, 0.25)
     }
+
+    @Test fun himymS2E11AutomaticallySwitchesFromCutHdtvToCleanWebDlSubtitle() = runBlocking {
+        // Active file is an HDTV rip with a +4.5s commercial-break cut between Act 1 and Act 2.
+        val filler = (0 until 40).map { i -> SubtitleCue(300.0 + i * 5.0, 302.5 + i * 5.0, "Filler sitcom banter line $i around the apartment") }
+        val hdtvCues = listOf(
+            SubtitleCue(60.0, 63.0, "Barney always wears a tailored suit to MacLarens pub"),
+            SubtitleCue(64.0, 67.0, "Nobody expects the slap bet commissioner to arrive early"),
+            SubtitleCue(250.0, 253.0, "Robin remembers the Canadian mall tour from nineteen ninety three"),
+            SubtitleCue(254.0, 257.0, "Marshall brought the entire wedding guest list inside the envelope"),
+        ) + filler
+        // Clean WEB-DL candidate matches the exact streaming timeline across BOTH acts (offset ~ 0.0s, rate = 1.0).
+        val webDlCues = listOf(
+            SubtitleCue(60.0, 63.0, "Barney always wears a tailored suit to MacLarens pub"),
+            SubtitleCue(64.0, 67.0, "Nobody expects the slap bet commissioner to arrive early"),
+            SubtitleCue(254.5, 257.5, "Robin remembers the Canadian mall tour from nineteen ninety three"),
+            SubtitleCue(258.5, 261.5, "Marshall brought the entire wedding guest list inside the envelope"),
+        ) + filler.map { it.copy(startSeconds = it.startSeconds + 4.5, endSeconds = it.endSeconds + 4.5) }
+        val clip1 = listOf(
+            HeardWord("Barney", 60.0, 60.5), HeardWord("always", 60.5, 61.0), HeardWord("wears", 61.0, 61.5),
+            HeardWord("tailored", 61.5, 62.0), HeardWord("suit", 62.0, 62.5), HeardWord("MacLarens", 62.5, 63.0),
+        )
+        val clip2 = listOf(
+            HeardWord("Robin", 254.5, 255.0), HeardWord("remembers", 255.0, 255.5), HeardWord("Canadian", 255.5, 256.0),
+            HeardWord("mall", 256.0, 256.5), HeardWord("tour", 256.5, 257.0), HeardWord("nineteen", 257.0, 257.5),
+        )
+        val hdtvTrack = SubtitleTrack("hdtv", "EN", "English", "HIMYM.S02E11.HDTV.XviD", "himym.hdtv.srt", false, "srt", null, "tok-hdtv")
+        val webDlTrack = SubtitleTrack("webdl", "EN", "English", "HIMYM.S02E11.1080p.WEB-DL", "himym.webdl.srt", false, "srt", null, "tok-webdl")
+
+        val resolution = SubtitleCandidateSyncResolver.resolveWithCandidateSwitching(
+            activeCues = hdtvCues,
+            activeTrackToken = hdtvTrack.downloadToken,
+            captionLanguage = "EN",
+            spokenLanguage = "EN",
+            mediaDurationSeconds = 1320.0,
+            selection = null,
+            whisperClips = listOf(clip1, clip2),
+            whisperWindows = emptyList(),
+            acousticWindows = emptyList(),
+            verifiedRefs = emptyList(),
+            existingReferences = emptyList(),
+            positionSeconds = 60.0,
+            fetchSameLanguageCandidates = { listOf(hdtvTrack, webDlTrack) },
+            downloadTrack = { track -> if (track.downloadToken == "tok-webdl") webDlCues else hdtvCues },
+        )
+        assertNotNull(resolution)
+        assertEquals("Should switch automatically to clean WEB-DL file!", "tok-webdl", resolution!!.switchedTrack?.downloadToken)
+        assertEquals(0.0, resolution.result.correction!!.offset, 0.25)
+        assertEquals(1.0, resolution.result.correction!!.rate, 0.0001)
+        assertTrue(resolution.result.correction!!.regions.isEmpty())
+    }
 }

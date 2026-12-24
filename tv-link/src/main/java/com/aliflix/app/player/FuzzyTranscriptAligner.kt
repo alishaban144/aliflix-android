@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
  * - Engine W3 (`whisperSpeechWindows`): Pure speech-only SpeechWindows rasterized from
  *   Whisper word timestamps, stripping background score/choir from acoustic sync.
  */
-internal object FuzzyTranscriptAligner {
+object FuzzyTranscriptAligner {
     private val tokenRegex = Regex("[\\p{L}\\p{N}']+")
     private val arabicDiacritics = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
     private val bidiRegex = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
@@ -58,14 +58,14 @@ internal object FuzzyTranscriptAligner {
         "chinese" to "zh", "zh" to "zh", "zho" to "zh", "chi" to "zh",
     )
 
-    internal fun whisperLanguageToIso(raw: String?): String? {
+    fun whisperLanguageToIso(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val cleaned = raw.trim().lowercase().substringBefore('-').substringBefore('_')
         return whisperLangMap[cleaned]
             ?: cleaned.takeIf { it.length == 2 && it.all { ch -> ch in 'a'..'z' } }
     }
 
-    internal fun normalizeTokens(raw: String): List<String> {
+    fun normalizeTokens(raw: String): List<String> {
         val cleaned = raw
             .replace(bidiRegex, "")
             .replace(arabicDiacritics, "")
@@ -138,7 +138,7 @@ internal object FuzzyTranscriptAligner {
         return word
     }
 
-    internal fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
+    fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
         if (abs(a.length - b.length) > maxDist) return maxDist + 1
         var prev = IntArray(b.length + 1) { it }
         var curr = IntArray(b.length + 1)
@@ -163,7 +163,7 @@ internal object FuzzyTranscriptAligner {
         return prev[b.length]
     }
 
-    internal fun tokenSimilarity(a: String, b: String): Double {
+    fun tokenSimilarity(a: String, b: String): Double {
         if (a == b) return 1.0
         if (umlautPlain(a) == umlautPlain(b)) return 0.98
         val aC = stripArabicClitic(a)
@@ -428,13 +428,29 @@ internal object FuzzyTranscriptAligner {
         val strongFirsts = perClipHypotheses.map { it.first() }
         if (strongFirsts.isEmpty()) return null
 
-        // 2. Single-clip fallback when multi-clip wide spans aren't available.
         val allAnchors = perClipHypotheses.flatten()
+        val strongSyncAnchors = strongFirsts
+            .filter { it.matchedWords >= 4 && it.contentWords >= 2 && it.weight >= 10.0 && it.uniquenessRatio >= 1.35 }
+            .map {
+                PiecewiseActBreakAligner.SyncAnchor(
+                    audioTime = it.audioTime,
+                    subTime = it.subTime,
+                    weight = it.weight,
+                    source = "whisper_clip_${it.clipIndex}",
+                )
+            }
+        val hasCutDivergence = PiecewiseActBreakAligner.hasActBreakDivergence(
+            strongSyncAnchors,
+            minJumpSeconds = 0.75,
+            minSpanSeconds = 25.0,
+        )
+
         val timeSpread = if (strongFirsts.size >= 2) {
             strongFirsts.maxOf { it.audioTime } - strongFirsts.minOf { it.audioTime }
         } else 0.0
 
-        if (!requireWideClock && (strongFirsts.size == 1 || timeSpread < 35.0)) {
+        // 2. Single-clip fallback ONLY when multi-clip wide spans aren't available AND clips don't diverge.
+        if (!requireWideClock && !hasCutDivergence && (strongFirsts.size == 1 || timeSpread < 35.0)) {
             val anchor = if (currentPositionSeconds.isFinite()) {
                 strongFirsts.minBy { abs(it.audioTime - currentPositionSeconds) }
             } else {
@@ -455,18 +471,23 @@ internal object FuzzyTranscriptAligner {
             }
         }
 
-        // 3. Multi-clip joint model fitting: rate = 1.0, standard FPS ratios, and optional bounded OLS.
+        // 3. Multi-clip joint model fitting: rate = 1.0 first, strict evidence required for drift rates!
+        //    Prevents 2 clips separated by a commercial-break cut (e.g. HIMYM S2E11 HDTV) from
+        //    overfitting a bogus 1.026x slope that drifts out of sync after ~5-15 seconds.
+        val distinctClipsCount = allAnchors.map { it.clipIndex }.distinct().size
         val ratesToTest = buildList {
             add(1.0)
-            for (r in SubtitleAudioSyncEngine.STANDARD_RATES) if (r != 1.0) add(r)
-            if (allAnchors.size >= 3) {
+            if (distinctClipsCount >= 3) {
+                for (r in SubtitleAudioSyncEngine.STANDARD_RATES) if (r != 1.0) add(r)
+            }
+            if (distinctClipsCount >= 4) {
                 for (i in allAnchors.indices) {
                     for (j in i + 1 until allAnchors.size) {
                         val a1 = allAnchors[i]
                         val a2 = allAnchors[j]
                         if (a1.clipIndex == a2.clipIndex) continue
                         val ds = a2.subTime - a1.subTime
-                        if (abs(ds) < 60.0) continue
+                        if (abs(ds) < 120.0) continue
                         val r = (a2.audioTime - a1.audioTime) / ds
                         if (r in 0.94..1.06 && abs(r - 1.0) >= 0.0004 && none { abs(it - r) < 0.00025 }) {
                             add(r)
@@ -488,12 +509,14 @@ internal object FuzzyTranscriptAligner {
 
         val candidates = mutableListOf<JointModel>()
         for (rate in ratesToTest) {
+            val isUnit = abs(rate - 1.0) < 0.0002
+            val isStandard = rate in SubtitleAudioSyncEngine.STANDARD_RATES
             for (seed in allAnchors) {
                 val seedOff = seed.audioTime - seed.subTime * rate
                 val matchedPerClip = HashMap<Int, Pair<ClipHypothesis, Double>>()
                 for (hyp in allAnchors) {
                     val residual = hyp.audioTime - (hyp.subTime * rate + seedOff)
-                    if (abs(residual) <= 1.25) {
+                    if (abs(residual) <= if (isUnit) 1.25 else 0.70) {
                         val prev = matchedPerClip[hyp.clipIndex]
                         if (prev == null || hyp.weight > prev.first.weight) {
                             matchedPerClip[hyp.clipIndex] = hyp to (hyp.audioTime - hyp.subTime * rate)
@@ -503,16 +526,25 @@ internal object FuzzyTranscriptAligner {
                 if (matchedPerClip.size < 2) continue
                 val refinedOff = median(matchedPerClip.values.map { it.second })
                 val span = matchedPerClip.values.maxOf { it.first.audioTime } - matchedPerClip.values.minOf { it.first.audioTime }
-                if (requireWideClock && span < 45.0) continue
-                if (span < 35.0 && abs(rate - 1.0) > 0.0002) continue
-                if (abs(rate - 1.0) > 0.0002 && span * abs(rate - 1.0) < 0.45 && matchedPerClip.size < 3) continue
                 val maxRes = matchedPerClip.values.maxOf { abs(it.second - refinedOff) }
-                if (maxRes > 0.85) continue
+                if (requireWideClock && span < 45.0) continue
+                if (!isUnit) {
+                    if (isStandard) {
+                        // Standard FPS conversions (25/24, 24/23.976, etc.) require >= 3 agreeing clips
+                        // spanning >= 180 s with tight residual <= 0.45 s.
+                        if (matchedPerClip.size < 3 || span < 180.0 || maxRes > 0.45) continue
+                    } else {
+                        // Arbitrary continuous slope requires >= 4 agreeing clips spanning >= 300 s and <= 0.35 s residual.
+                        if (matchedPerClip.size < 4 || span < 300.0 || maxRes > 0.35) continue
+                    }
+                } else {
+                    if (maxRes > 0.85) continue
+                }
 
                 val totalW = matchedPerClip.values.sumOf { it.first.weight }
                 val ocBonus = when {
-                    rate == 1.0 -> 3.0
-                    rate in SubtitleAudioSyncEngine.STANDARD_RATES -> 1.5
+                    isUnit -> 4.0
+                    isStandard -> 1.5
                     else -> 0.0
                 }
                 val modelScore = totalW + matchedPerClip.size * 5.0 + ocBonus - maxRes * 4.0
@@ -525,7 +557,7 @@ internal object FuzzyTranscriptAligner {
             val contradiction = strongFirsts.count { a ->
                 abs(a.audioTime - (a.subTime * bestModel.rate + bestModel.offset)) > 1.8 && a.weight >= 14.0
             }
-            if (contradiction == 0 || bestModel.clipCount >= contradiction * 2) {
+            if (contradiction == 0 || bestModel.clipCount >= contradiction * 2 && !hasCutDivergence) {
                 val conf = (0.78 + min(0.20, bestModel.totalWeight / 120.0)).coerceIn(0.78, 0.98)
                 return SyncResult(
                     status = SyncStatus.SYNCED,
@@ -541,6 +573,39 @@ internal object FuzzyTranscriptAligner {
                     score = min(0.98, bestModel.totalWeight / 30.0),
                     psr = 7.0,
                     margin = 0.30,
+                )
+            }
+        }
+
+        // 3b. Piecewise act-break alignment (commercial-break / recap cuts across a TV episode).
+        if (hasCutDivergence) {
+            val piecewise = PiecewiseActBreakAligner.solve(
+                cues = cues,
+                anchors = strongSyncAnchors,
+                speechWindows = clips.mapNotNull { clip ->
+                    val start = clip.firstOrNull()?.start ?: return@mapNotNull null
+                    val end = clip.lastOrNull()?.end ?: return@mapNotNull null
+                    val bins = ((end - start + 0.5) * SPEECH_HZ).toInt().coerceIn(SPEECH_HZ, SPEECH_HZ * 60)
+                    val arr = DoubleArray(bins)
+                    for (w in clip) {
+                        if (!w.start.isFinite() || !w.end.isFinite() || w.end <= w.start) continue
+                        val from = floor((w.start - start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                        val to = ceil((w.end - start) * SPEECH_HZ).toInt().coerceIn(0, bins)
+                        for (b in from until to) arr[b] = 1.0
+                    }
+                    SpeechWindow(start, arr)
+                },
+            )
+            if (piecewise != null) {
+                return SyncResult(
+                    status = SyncStatus.SYNCED,
+                    correction = piecewise,
+                    reason = "piecewise_${piecewise.regions.size}acts",
+                    windowsUsed = clips.size,
+                    agreeingWindows = strongSyncAnchors.size,
+                    score = 0.86,
+                    psr = 6.8,
+                    margin = 0.25,
                 )
             }
         }

@@ -7,8 +7,6 @@ import android.os.ParcelFileDescriptor
 import android.speech.*
 import kotlinx.coroutines.*
 
-internal data class PlayedDialoguePcm(val start: Double, val frames: List<ShortArray>)
-
 /** Finite, already played PCM closes at EOF. A sync tap therefore requests a
  * complete local recognition result instead of depending on a live segment's
  * next silence boundary. Never opens the microphone or moves the real player.

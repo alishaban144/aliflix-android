@@ -6,7 +6,7 @@ import kotlin.math.abs
  * full sentences. Their complete timelines can establish an edition's frame
  * rate before matching current speech; translated files use presence alignment.
  */
-internal fun matchCaptionTimelines(target: List<SubtitleCue>, reference: List<SubtitleCue>, cancelled: () -> Unit = {}): AudioSubtitleCorrection? {
+fun matchCaptionTimelines(target: List<SubtitleCue>, reference: List<SubtitleCue>, cancelled: () -> Unit = {}): AudioSubtitleCorrection? {
     fun phrase(text: String) = text.replace(Regex("<[^>]*>"), "").lowercase()
         .replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim().takeIf { it.length >= 18 && it.split(' ').distinct().size >= 4 }
     val references = reference.mapNotNull { cue -> phrase(cue.text)?.let { it to cue } }.groupBy({ it.first }, { it.second })

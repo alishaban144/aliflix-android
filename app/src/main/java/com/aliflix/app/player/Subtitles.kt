@@ -30,12 +30,6 @@ data class SubtitleTrack(
     val referer: String? = null,
 )
 
-data class SubtitleCue(
-    val startSeconds: Double,
-    val endSeconds: Double,
-    val text: String,
-)
-
 internal fun subtitleContentKey(selection: PlaybackSelection): String = when (selection.media.type) {
     MediaType.MOVIE -> "movie:${selection.media.id}"
     MediaType.TV -> "tv:${selection.media.id}:s${selection.seasonNumber ?: 1}:e${selection.episodeNumber ?: 1}"

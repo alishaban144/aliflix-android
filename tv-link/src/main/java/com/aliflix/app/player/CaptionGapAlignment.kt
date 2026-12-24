@@ -7,7 +7,7 @@ import kotlin.math.*
  * the complete release, and verify occupancy in every informative timeline block.
  * This supplies a caption-to-caption clock only; heard words must still verify it.
  */
-internal fun matchCaptionGaps(target: List<SubtitleCue>, reference: List<SubtitleCue>, cancelled: () -> Unit = {}): AudioSubtitleCorrection? {
+fun matchCaptionGaps(target: List<SubtitleCue>, reference: List<SubtitleCue>, cancelled: () -> Unit = {}): AudioSubtitleCorrection? {
     data class Gap(val end: Double, val duration: Double)
     fun signal(cues: List<SubtitleCue>) = cues.filter(AdaptiveSubtitleSynchronizer::dialogue).sortedBy { it.startSeconds }
     if (target.size > 20_000 || reference.size > 20_000 || (target + reference).any { it.endSeconds > 21_600 }) return null

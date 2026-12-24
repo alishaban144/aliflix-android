@@ -12,10 +12,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.*
 
-internal interface PlaybackSpeechDetector : AutoCloseable {
-    fun speech(frame: ShortArray): Boolean
-}
-
 private class WebRtcPlaybackSpeechDetector : PlaybackSpeechDetector {
     private val vad = VadWebRTC(SampleRate.SAMPLE_RATE_8K, FrameSize.FRAME_SIZE_160, Mode.AGGRESSIVE)
     override fun speech(frame: ShortArray) = vad.isSpeech(frame)

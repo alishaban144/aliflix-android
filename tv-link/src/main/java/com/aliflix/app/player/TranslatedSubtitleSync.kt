@@ -2,7 +2,7 @@ package com.aliflix.app.player
 
 import kotlin.math.min
 
-internal data class SubtitleSyncReference(val cues: List<SubtitleCue>, val targetToReference: AudioSubtitleCorrection, val targetCues: List<SubtitleCue> = emptyList(),
+data class SubtitleSyncReference(val cues: List<SubtitleCue>, val targetToReference: AudioSubtitleCorrection, val targetCues: List<SubtitleCue> = emptyList(),
                                           val exactTextClock: Boolean = false, val verifiedEditionClock: Boolean = false)
 
 /** Translation changes words, not the independently verified playback clock.
@@ -10,7 +10,7 @@ internal data class SubtitleSyncReference(val cues: List<SubtitleCue>, val targe
  * verify that reference against current spoken phrases. Neither affiliation nor
  * similar filenames can certify a reference, and the chosen text never changes.
  */
-internal object TranslatedSubtitleSync {
+object TranslatedSubtitleSync {
     fun prepare(target: List<SubtitleCue>, reference: List<SubtitleCue>, cancelled: () -> Unit = {}): SubtitleSyncReference? {
         matchCaptionTimelines(target, reference, cancelled)?.let { return SubtitleSyncReference(reference, it, target, exactTextClock = true, verifiedEditionClock = true) }
         matchCaptionGaps(target, reference, cancelled)?.let { return SubtitleSyncReference(reference, it, target) }
@@ -32,19 +32,19 @@ internal object TranslatedSubtitleSync {
         }
         if (!reference.exactTextClock && independentClips.isNotEmpty() && comparisonClips.size < 2) return null
         val verified = (if (independentClips.isNotEmpty()) DialogueWordAlignment.matchClips(reference.cues, comparisonClips, audio,
-            recentAfter = recentAfter, diagnostic = { android.util.Log.i("AliflixAudioSync", "reference_clips:$it") },
+            recentAfter = recentAfter, diagnostic = { audioSyncLogger("reference_clips:$it") },
             cancelled = cancelled, boundaries = { boundaries = it }, requireWideClock = differentEditionRate,
             candidateRates = if (reference.verifiedEditionClock) listOf(1.0, reference.targetToReference.rate, 1.0 / reference.targetToReference.rate) else null) else null)
             ?: (if (differentEditionRate || independentClips.isNotEmpty()) null else DialogueWordAlignment.match(reference.cues, heard, audio, recentAfter = recentAfter,
-                diagnostic = { android.util.Log.i("AliflixAudioSync", "reference_current:$it") }, cancelled = cancelled, boundaries = { boundaries = it })
+                diagnostic = { audioSyncLogger("reference_current:$it") }, cancelled = cancelled, boundaries = { boundaries = it })
             ?: (if (history.any { it.end >= recentAfter }) { verifiedWords = history; DialogueWordAlignment.match(reference.cues, history, audio,
                 recentAfter = recentAfter,
-                diagnostic = { android.util.Log.i("AliflixAudioSync", "reference_history:$it") }, cancelled = cancelled, boundaries = { boundaries = it }) } else null))
+                diagnostic = { audioSyncLogger("reference_history:$it") }, cancelled = cancelled, boundaries = { boundaries = it }) } else null))
             ?: return null
         if (!reference.exactTextClock && independentClips.isNotEmpty() &&
             boundaries.filter { it.distinctiveWords >= 4 && it.independentMeasurements >= 2 }.map { it.cue }.distinct().size < 2) return null
         if (!AdaptiveSubtitleSynchronizer.verifyEarlierClock(reference.cues, verified, audio, position, cancelled,
-            diagnostic = { android.util.Log.i("AliflixAudioSync", "reference_verification:$it") })) return null
+            diagnostic = { audioSyncLogger("reference_verification:$it") })) return null
         val composed = composeSubtitleClocks(reference.targetToReference, verified) ?: return null
         // Full-file text proves the relationship between two caption editions,
         // not which edition rate matches this stream. Verify that with widely
@@ -57,7 +57,7 @@ internal object TranslatedSubtitleSync {
 }
 
 /** Region indexes belong to the chosen translation. Never transplant reference indexes. */
-internal fun composeSubtitleClocks(target: AudioSubtitleCorrection, reference: AudioSubtitleCorrection): AudioSubtitleCorrection? {
+fun composeSubtitleClocks(target: AudioSubtitleCorrection, reference: AudioSubtitleCorrection): AudioSubtitleCorrection? {
     if (reference.regions.isNotEmpty()) return null
     val rate = target.rate * reference.rate
     val offset = target.offset * reference.rate + reference.offset
@@ -69,7 +69,7 @@ internal fun composeSubtitleClocks(target: AudioSubtitleCorrection, reference: A
 /** A full-file translation clock identifies corresponding cue boundaries, but
  * editors vary their hold times. Verify the chosen captions against measured
  * phrase boundaries too; never inherit a reference's local bias unchecked. */
-internal fun refineTranslatedBoundaries(reference: SubtitleSyncReference, boundaries: List<VerifiedDialogueBoundary>,
+fun refineTranslatedBoundaries(reference: SubtitleSyncReference, boundaries: List<VerifiedDialogueBoundary>,
     composed: AudioSubtitleCorrection, cancelled: () -> Unit = {}, heard: List<HeardWord> = emptyList()): AudioSubtitleCorrection? {
     if (composed.regions.isNotEmpty() || reference.targetCues.isEmpty()) return null
     val clock = reference.targetToReference
@@ -131,7 +131,7 @@ internal fun refineTranslatedBoundaries(reference: SubtitleSyncReference, bounda
     val richExchange = pairs.size >= 2 && pairs.all { it.distinctiveWords >= 4 } && verifiedPhrases.size >= 2 &&
         boundaries.maxOf { it.audioTime } - boundaries.minOf { it.phraseStart } >= minimumExchange &&
         pairs.last().audio - pairs.first().audio >= 3 && kotlin.math.abs(composed.rate - 1.0) < .0003
-    android.util.Log.i("AliflixAudioSync", "translation_boundaries:count=${pairs.size},rich=$richExchange,offsets=${pairs.map { it.offset }}")
+    audioSyncLogger("translation_boundaries:count=${pairs.size},rich=$richExchange,offsets=${pairs.map { it.offset }}")
     if (!richExchange && (pairs.size < 3 || pairs.last().audio - pairs.first().audio < 8)) return null
     val training = pairs.dropLast(1).map { it.offset }.sorted()
     val fitted = (training[(training.size-1)/2] + training[training.size/2]) / 2

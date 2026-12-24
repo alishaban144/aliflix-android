@@ -2,13 +2,17 @@ package com.aliflix.app.player
 
 import kotlin.math.*
 
+interface PlaybackSpeechDetector : AutoCloseable {
+    fun speech(frame: ShortArray): Boolean
+}
+
 /**
  * Pure-Kotlin speech-band energy, spectral-flatness, and spectral-flux VAD operating on
  * 8 kHz 20 ms PCM frames (160 samples). Serves as a zero-JNI fallback whenever neither
  * Silero ONNX nor WebRTC VAD is available, and provides calibrated continuous probabilities
  * for deterministic JVM testing and offline DSP validation.
  */
-internal class SpectralSpeechDetector : PlaybackSpeechDetector {
+class SpectralSpeechDetector : PlaybackSpeechDetector {
     private val real = DoubleArray(FFT_SIZE)
     private val imag = DoubleArray(FFT_SIZE)
     private val prevLogMag = DoubleArray(SPEECH_END_BIN - SPEECH_START_BIN + 1)

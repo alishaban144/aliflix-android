@@ -55,10 +55,10 @@ class HumanSpeechAlignmentTest {
         // comes from real neural decisions; subtitle spans are human annotations.
         val late = cues.map { it.copy(startSeconds = it.startSeconds + 47, endSeconds = it.endSeconds + 47) }
         val result = AdaptiveSubtitleSynchronizer.match(late, windows)
-        assertNotNull(result.toString(), result.correction)
-        assertEquals(-47.0, result.correction!!.offset, .35)
-        assertEquals(1.0, result.correction.rate, .0001)
+        val corr = requireNotNull(result.correction) { result.toString() }
+        assertEquals(-47.0, corr.offset, .35)
+        assertEquals(1.0, corr.rate, .0001)
         assertTrue(result.score > .6)
-        assertEquals(cues.first().text, result.correction.apply(late).first().text)
+        assertEquals(cues.first().text, corr.apply(late).first().text)
     }
 }

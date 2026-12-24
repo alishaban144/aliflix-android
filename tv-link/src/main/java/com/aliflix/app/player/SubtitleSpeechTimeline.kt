@@ -11,7 +11,7 @@ import kotlin.math.*
  * 1. Activity envelope: macro dialogue cadence with short intra-phrase gap closing (<= 320 ms).
  * 2. Turn-onset pulse channel: silence-to-speech transitions immune to subtitle reading-speed hangover.
  */
-internal object SubtitleSpeechTimeline {
+object SubtitleSpeechTimeline {
     private val assOverrideRegex = Regex("\\{[^}]*\\}")
     private val htmlTagRegex = Regex("<[^>]*>")
     private val bracketSdhRegex = Regex("\\[[^\\]]*\\]")
@@ -52,8 +52,8 @@ internal object SubtitleSpeechTimeline {
         ")[!.]*$"
     )
 
-    internal const val MAX_TIMELINE_SECONDS = 21_600.0
-    internal const val MAX_CUE_DURATION_SECONDS = 18.0
+    const val MAX_TIMELINE_SECONDS = 21_600.0
+    const val MAX_CUE_DURATION_SECONDS = 18.0
     private const val PHRASE_GAP_CLOSE_SECONDS = 0.32
     private const val ONSET_MIN_SUBTITLE_GAP_SECONDS = 0.35
     private const val ONSET_FULL_SUBTITLE_GAP_SECONDS = 0.85
@@ -222,7 +222,7 @@ internal object SubtitleSpeechTimeline {
         return gaussianPulse(resampled, sigmaBins = if (targetHz <= 15) 1.0 else 4.0)
     }
 
-    internal fun closeShortGaps(signal: DoubleArray, maxGapBins: Int, threshold: Double): DoubleArray {
+    fun closeShortGaps(signal: DoubleArray, maxGapBins: Int, threshold: Double): DoubleArray {
         val out = signal.copyOf()
         if (maxGapBins <= 0 || out.size < 3) return out
         var gapStart = -1
@@ -242,7 +242,7 @@ internal object SubtitleSpeechTimeline {
         return out
     }
 
-    internal fun downsample50Hz(signal50Hz: DoubleArray, targetHz: Int): DoubleArray {
+    fun downsample50Hz(signal50Hz: DoubleArray, targetHz: Int): DoubleArray {
         if (targetHz == SPEECH_HZ) return signal50Hz.copyOf()
         val factor = SPEECH_HZ / targetHz
         require(factor > 0 && SPEECH_HZ % targetHz == 0) { "targetHz=$targetHz must divide $SPEECH_HZ" }
@@ -267,7 +267,7 @@ internal object SubtitleSpeechTimeline {
         }
     }
 
-    internal fun gaussianSmooth(signal: DoubleArray, sigmaBins: Double): DoubleArray {
+    fun gaussianSmooth(signal: DoubleArray, sigmaBins: Double): DoubleArray {
         if (signal.isEmpty() || sigmaBins <= 0.05) return signal.copyOf()
         val radius = ceil(sigmaBins * 2.5).toInt().coerceAtLeast(1)
         val kernel = DoubleArray(2 * radius + 1)
@@ -300,7 +300,7 @@ internal object SubtitleSpeechTimeline {
      * Unlike DC-normalized [gaussianSmooth], a single 1.0 impulse expands to a unit-height
      * bell curve of width [sigmaBins], preserving full onset energy across 10 Hz and 50 Hz.
      */
-    internal fun gaussianPulse(impulses: DoubleArray, sigmaBins: Double): DoubleArray {
+    fun gaussianPulse(impulses: DoubleArray, sigmaBins: Double): DoubleArray {
         if (impulses.isEmpty() || sigmaBins <= 0.05) return impulses.copyOf()
         val radius = ceil(sigmaBins * 2.5).toInt().coerceAtLeast(1)
         val kernel = DoubleArray(2 * radius + 1)

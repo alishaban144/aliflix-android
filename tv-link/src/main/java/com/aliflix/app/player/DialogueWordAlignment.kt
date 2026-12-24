@@ -7,12 +7,12 @@ import kotlin.math.abs
  */
 /** Recognition may finish at a silence boundary; every played phrase in the
  * same 30-second analysis window remains eligible evidence. */
-internal const val CURRENT_DIALOGUE_SECONDS = 30.0
+const val CURRENT_DIALOGUE_SECONDS = 30.0
 
-internal data class VerifiedDialogueBoundary(val cue: Int, val captionTime: Double, val audioTime: Double, val ending: Boolean,
+data class VerifiedDialogueBoundary(val cue: Int, val captionTime: Double, val audioTime: Double, val ending: Boolean,
     val phraseStart: Double = audioTime, val distinctiveWords: Int = 0, val independentMeasurements: Int = 1)
 
-internal object DialogueWordAlignment {
+object DialogueWordAlignment {
     private val token = Regex("[\\p{L}\\p{N}']+")
     private val markup = Regex("<[^>]*>")
     private val arabicDiacritics = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")

@@ -2,7 +2,7 @@ package com.aliflix.app.player
 
 import kotlin.math.*
 
-internal enum class SyncStatus {
+enum class SyncStatus {
     SYNCED,
     NO_DIALOGUE,
     NO_MATCH,
@@ -10,7 +10,7 @@ internal enum class SyncStatus {
     INVALID_INPUT,
 }
 
-internal data class SyncRequest(
+data class SyncRequest(
     val cues: List<SubtitleCue>,
     val windows: List<SpeechWindow>,
     val currentPositionSeconds: Double = Double.NaN,
@@ -22,7 +22,7 @@ internal data class SyncRequest(
     val verifyLargeOffset: Boolean = false,
 )
 
-internal data class SyncResult(
+data class SyncResult(
     val status: SyncStatus,
     val correction: AudioSubtitleCorrection? = null,
     val reason: String = "",
@@ -48,7 +48,7 @@ internal data class SyncResult(
  * Peak-to-Sidelobe Ratio (PSR) gating, true-contradiction detection, framerate drift resolution,
  * piecewise edit segmentation, and commercial-break scene-local fallback.
  */
-internal object SubtitleAudioSyncEngine {
+object SubtitleAudioSyncEngine {
     const val MAX_OFFSET_SECONDS = 600.0
     // Similar speech cadences across distant scenes are easy to confuse. Use
     // the wider search only when an independent transcript or reference can anchor it.

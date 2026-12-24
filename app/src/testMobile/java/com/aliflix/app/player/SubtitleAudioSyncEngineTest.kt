@@ -258,8 +258,9 @@ class SubtitleAudioSyncEngineTest {
         }
         val tosRes = SubtitleAudioSyncEngine.align(SyncRequest(tosTarget, tosAudio, mediaDurationSeconds = 734.0))
         assertEquals("Tears of Steel failed: $tosRes", SyncStatus.SYNCED, tosRes.status)
-        assertEquals(-7.25, tosRes.correction!!.offset, 0.55)
-        assertEquals(1.0, tosRes.correction.rate, 0.0001)
+        val tosCorr = requireNotNull(tosRes.correction)
+        assertEquals(-7.25, tosCorr.offset, 0.55)
+        assertEquals(1.0, tosCorr.rate, 0.0001)
 
         // Extra shifted Tears of Steel offsets: -140s (late subs) and +125s (extra 125s intro before audio)
         val lateTosCues = tosTruth.map { it.copy(startSeconds = it.startSeconds + 140.0, endSeconds = it.endSeconds + 140.0) }
@@ -300,8 +301,9 @@ class SubtitleAudioSyncEngineTest {
         val driftingHuman = humanTruth.map { it.copy(startSeconds = it.startSeconds / palRate + 47.0, endSeconds = it.endSeconds / palRate + 47.0) }
         val driftRes = SubtitleAudioSyncEngine.align(SyncRequest(driftingHuman, humanWindows, mediaDurationSeconds = 350.0))
         assertEquals("Human speech PAL drift failed: $driftRes", SyncStatus.SYNCED, driftRes.status)
-        assertEquals(palRate, driftRes.correction!!.rate, 0.001)
-        assertEquals(-47.0 * palRate, driftRes.correction.offset, 0.65)
+        val driftCorr = requireNotNull(driftRes.correction)
+        assertEquals(palRate, driftCorr.rate, 0.001)
+        assertEquals(-47.0 * palRate, driftCorr.offset, 0.65)
 
         // 3. Published caption hangover fixture
         val hangover = JSONObject(javaClass.getResource("/audio-sync/published-caption-hangover.json")!!.readText())
@@ -354,10 +356,11 @@ class SubtitleAudioSyncEngineTest {
             SyncRequest(cues, completeWindows, completeReference = cutReference, mediaDurationSeconds = 4000.0),
         )
         assertEquals("Complete piecewise failed: $piecewiseRes", SyncStatus.SYNCED, piecewiseRes.status)
-        assertEquals("piecewise", piecewiseRes.correction!!.model)
-        assertEquals(listOf(0, cutIndex), piecewiseRes.correction.regions.map { it.firstCue })
-        assertEquals(4.0, piecewiseRes.correction.regions[0].offset, 0.20)
-        assertEquals(22.0, piecewiseRes.correction.regions[1].offset, 0.20)
+        val pwCorr = requireNotNull(piecewiseRes.correction)
+        assertEquals("piecewise", pwCorr.model)
+        assertEquals(listOf(0, cutIndex), pwCorr.regions.map { it.firstCue })
+        assertEquals(4.0, pwCorr.regions[0].offset, 0.20)
+        assertEquals(22.0, pwCorr.regions[1].offset, 0.20)
 
         // Case B: Sparse online stream (no complete reference) -> Act 1 & Act 2 windows conflict globally,
         // so scene-local fallback syncs the user's CURRENT act cleanly!
@@ -597,13 +600,15 @@ class SubtitleAudioSyncEngineTest {
         val first = SubtitleAudioSyncEngine.align(SyncRequest(cues, windows, mediaDurationSeconds = 3000.0))
         val second = SubtitleAudioSyncEngine.align(SyncRequest(cues, windows, mediaDurationSeconds = 3000.0))
         assertEquals(SyncStatus.SYNCED, first.status)
-        assertEquals(first.correction!!.offset, second.correction!!.offset, 1e-9)
+        val firstCorr = requireNotNull(first.correction)
+        val secondCorr = requireNotNull(second.correction)
+        assertEquals(firstCorr.offset, secondCorr.offset, 1e-9)
 
         val manualDelay = 3.5
-        val compensated = requireNotNull(first.correction.compensatingManualDelay(manualDelay))
+        val compensated = requireNotNull(firstCorr.compensatingManualDelay(manualDelay))
         assertTrue("Confidence must satisfy SubtitleCorrectionStore [0.46..1.0]", compensated.confidence in 0.46..1.00001)
         val rendered = compensated.apply(cues, manualDelay)
-        val direct = first.correction.apply(cues, 0.0)
+        val direct = firstCorr.apply(cues, 0.0)
         assertEquals(direct.size, rendered.size)
         rendered.zip(direct).forEach { (a, b) ->
             assertEquals(b.startSeconds, a.startSeconds, 1e-6)

@@ -128,10 +128,11 @@ class FuzzyTranscriptAlignerTest {
             currentPositionSeconds = 262.0,
             requireWideClock = true,
         )
-        assertNotNull("Expected alignment across 312.5s offset & Caroline/Coraline typos", result)
-        assertEquals(SyncStatus.SYNCED, result!!.status)
-        assertEquals(1.0, result.correction!!.rate, 0.001)
-        assertEquals(312.5, result.correction.offset, 1.5)
+        val res = requireNotNull(result) { "Expected alignment across 312.5s offset & Caroline/Coraline typos" }
+        assertEquals(SyncStatus.SYNCED, res.status)
+        val corr = requireNotNull(res.correction)
+        assertEquals(1.0, corr.rate, 0.001)
+        assertEquals(312.5, corr.offset, 1.5)
     }
 
     @Test
@@ -195,11 +196,12 @@ class FuzzyTranscriptAlignerTest {
             currentPositionSeconds = 925.0,
             requireWideClock = true,
         )
-        assertNotNull("Expected wide multi-clip 25fps PAL drift detection", wideEn)
-        assertEquals(palRate, wideEn!!.correction!!.rate, 0.0012)
+        val wide = requireNotNull(wideEn) { "Expected wide multi-clip 25fps PAL drift detection" }
+        val wideCorr = requireNotNull(wide.correction)
+        assertEquals(palRate, wideCorr.rate, 0.0012)
         // Verify prediction accuracy at end of movie (4825.0s cue) is within ~1.5 seconds (without drift fix error would exceed 200 seconds!)
         val testCueAt4825 = palEnglishCues.last().startSeconds
-        val predictedAudio = testCueAt4825 * wideEn.correction.rate + wideEn.correction.offset
+        val predictedAudio = testCueAt4825 * wideCorr.rate + wideCorr.offset
         assertTrue("Expected <1.5s error at end of movie, got ${abs(predictedAudio - 4825.0)}", abs(predictedAudio - 4825.0) < 1.5)
 
         // Now verify cross-lingual Engine W2: realistic non-periodic Arabic 25fps target aligned via Verified English reference.
@@ -236,11 +238,12 @@ class FuzzyTranscriptAlignerTest {
             referenceCues = denseEnRef,
             refToAudio = AudioSubtitleCorrection(offset = audioOffset, rate = 1.0, confidence = 0.92),
         )
-        assertNotNull("Expected cross-lingual 25fps Arabic-to-English reference bridge to succeed", bridged)
-        assertEquals(palRate, bridged!!.correction!!.rate, 0.002)
+        val br = requireNotNull(bridged) { "Expected cross-lingual 25fps Arabic-to-English reference bridge to succeed" }
+        val brCorr = requireNotNull(br.correction)
+        assertEquals(palRate, brCorr.rate, 0.002)
         val arTestCue = denseAr25fpsTarget.last().startSeconds
         val expectedLastAudio = denseAr25fpsTarget.last().startSeconds * palRate + 15.0
-        val bridgedLastAudio = arTestCue * bridged.correction.rate + bridged.correction.offset
+        val bridgedLastAudio = arTestCue * brCorr.rate + brCorr.offset
         assertTrue(
             "Cross-lingual 25fps bridge drifted at movie end: expected=$expectedLastAudio actual=$bridgedLastAudio",
             abs(bridgedLastAudio - expectedLastAudio) < 2.0,

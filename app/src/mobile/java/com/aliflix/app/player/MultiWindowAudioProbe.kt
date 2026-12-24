@@ -114,8 +114,8 @@ internal object MultiWindowProbePlanner {
         if (hasDuration) {
             val maxStart = (durationSeconds - anchorDuration).coerceAtLeast(0.0)
             // Spread across the media so span is >= 50% of total runtime (disambiguates 25/24 vs 25/23.976 & 24/23.976).
-            val fractions = if (isLocalOrOffline) {
-                listOf(0.16, 0.42, 0.68, 0.84)
+            val fractions = if (isLocalOrOffline || durationSeconds in 900.0..3600.0) {
+                listOf(0.15, 0.40, 0.65, 0.85)
             } else {
                 listOf(0.18, 0.46, 0.74)
             }
