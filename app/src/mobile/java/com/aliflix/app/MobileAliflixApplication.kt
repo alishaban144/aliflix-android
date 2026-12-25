@@ -13,6 +13,8 @@ class MobileAliflixApplication : AliflixApplication() {
             com.aliflix.app.talk.TalkDownloadWork.get(this@MobileAliflixApplication)
             accountServices
             com.aliflix.app.talk.TalkAccountArchive.get(this@MobileAliflixApplication)
+            delay(150)
+            com.aliflix.app.tv.TvBackgroundSync.get(this@MobileAliflixApplication)
         }
     }
 }

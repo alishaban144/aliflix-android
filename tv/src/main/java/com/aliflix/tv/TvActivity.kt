@@ -3,6 +3,8 @@
 package com.aliflix.tv
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.audiofx.LoudnessEnhancer
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -16,30 +18,24 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Text
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.media3.common.C
+import androidx.compose.ui.focus.FocusRequester
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import coil.size.Precision
 import com.aliflix.app.player.LightweightSpeechBuffer
 import com.aliflix.app.player.LightweightSpeechRenderersFactory
 import com.aliflix.tv.data.*
@@ -58,14 +54,24 @@ import java.util.concurrent.TimeUnit
 private enum class TvRoute {
     PAIRING,
     MAIN,
-    DETAIL,
     PLAYER,
+}
+
+private sealed interface TvOverlayRoute {
+    data class Detail(val media: TvMedia) : TvOverlayRoute
+    data class Person(val person: TvPerson) : TvOverlayRoute
+}
+
+private enum class TvConfirmAction {
+    UNLINK,
+    CLEAR_HISTORY,
 }
 
 class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private lateinit var deviceProfile: TvDeviceProfile
     private lateinit var libraryStore: TvLibraryStore
     private lateinit var catalog: TvCatalogClient
     private lateinit var streamResolver: TvStreamResolver
@@ -81,6 +87,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     private val speechBuffer = LightweightSpeechBuffer()
     private var exo: ExoPlayer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var session: MediaSession? = null
     private lateinit var playerView: PlayerView
     private lateinit var externalCaptions: TvExternalCaptions
@@ -93,6 +100,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private var failedPinAttempts = 0
     private var linkedSecret by mutableStateOf<String?>(null)
     private var guestMode by mutableStateOf(false)
+    private var pairingFromSettings by mutableStateOf(false)
     private var pairingStatus by mutableStateOf<String?>(null)
 
     // Active playback & handoff session state
@@ -112,14 +120,18 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     // Navigation & UI state
     private var route by mutableStateOf(TvRoute.PAIRING)
     private var activeTab by mutableStateOf(TvNavTab.HOME)
-    private var detailMedia by mutableStateOf<TvMedia?>(null)
+    private var overlayStack by mutableStateOf<List<TvOverlayRoute>>(emptyList())
+    private var navBarFocused by mutableStateOf(false)
     private var homeFeed by mutableStateOf<TvHomeFeed?>(null)
     private var homeLoading by mutableStateOf(false)
-    private var confirmUnlink by mutableStateOf(false)
-    private var updateLabel by mutableStateOf<String?>(null)
+    private var confirmAction by mutableStateOf<TvConfirmAction?>(null)
+    private var updateUi by mutableStateOf(TvUpdateUi())
+    private var cacheCleared by mutableStateOf(false)
 
     // Player HUD state
     private var controlsVisible by mutableStateOf(false)
+    private var playerDrawer by mutableStateOf<String?>(null)
+    private var nextOverlayVisible = false
     private var isPlaying by mutableStateOf(false)
     private var isEnded by mutableStateOf(false)
     private var buffering by mutableStateOf(false)
@@ -132,6 +144,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private var hideControlsRunnable: Runnable? = null
     private var resolveJob: Job? = null
     private var syncJob: Job? = null
+    private var tickerRunning = false
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -152,28 +165,36 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                         libraryStore.saveProgress(m, activeSeason, activeEpisodeNumber, currentPlayback?.title.orEmpty(), pos, dur)
                     }
                 }
+                main.postDelayed(this, 100L)
+            } else {
+                tickerRunning = false
             }
-            main.postDelayed(this, 100L)
         }
     }
 
-    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
-        .memoryCache { MemoryCache.Builder(this).maxSizePercent(0.20).build() }
-        .diskCache { DiskCache.Builder().directory(File(cacheDir, "tv_images")).maxSizeBytes(80L * 1024 * 1024).build() }
-        .crossfade(220)
-        .build()
+    override fun newImageLoader(): ImageLoader {
+        val profile = if (::deviceProfile.isInitialized) deviceProfile else TvDeviceProfile.get(this)
+        return ImageLoader.Builder(this)
+            .memoryCache { MemoryCache.Builder(this).maxSizePercent(profile.coilMemoryPercent).build() }
+            .diskCache { DiskCache.Builder().directory(File(cacheDir, "tv_images")).maxSizeBytes(profile.coilDiskBytes).build() }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .allowRgb565(true)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        coil.Coil.setImageLoader(this)
+        deviceProfile = TvDeviceProfile.get(this)
+        Coil.setImageLoader(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         libraryStore = TvLibraryStore(this)
         catalog = TvCatalogClient(this)
         streamResolver = TvStreamResolver(this)
         standaloneSync = TvStandaloneSubtitleSync(catalog)
-        updater = TvUpdater(this) { state ->
-            updateLabel = state.action.takeIf { it.startsWith("Update") || it.startsWith("Install") }
-        }
+        updater = TvUpdater(this) { state -> updateUi = state }
+        updateUi = updater.state
 
         linkedSecret = prefs.getString("secret", null)?.takeIf { it.isNotBlank() }
         rotatePairingCredentials()
@@ -186,18 +207,41 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         externalCaptions = TvExternalCaptions(playerView.subtitleView!!)
 
         homeFeed = catalog.loadCachedHome()
+        homeFeed?.let { feed ->
+            libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
+        }
         route = if (linkedSecret != null) TvRoute.MAIN else TvRoute.PAIRING
         if (linkedSecret != null) loadHome()
+
+        val navFocus = FocusRequester()
+        val contentFocus = FocusRequester()
 
         onBackPressedDispatcher.addCallback(
             this,
             object : androidx.activity.OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     when {
-                        confirmUnlink -> confirmUnlink = false
-                        route == TvRoute.PLAYER -> if (controlsVisible) hideControls() else exitPlayer()
-                        route == TvRoute.DETAIL -> route = TvRoute.MAIN
-                        route == TvRoute.MAIN && activeTab != TvNavTab.HOME -> activeTab = TvNavTab.HOME
+                        confirmAction != null -> confirmAction = null
+                        route == TvRoute.PLAYER -> when {
+                            playerDrawer != null -> playerDrawer = null
+                            controlsVisible -> hideControls()
+                            else -> exitPlayer()
+                        }
+                        route == TvRoute.PAIRING && pairingFromSettings -> {
+                            pairingFromSettings = false
+                            route = TvRoute.MAIN
+                            activeTab = TvNavTab.SETTINGS
+                        }
+                        overlayStack.isNotEmpty() -> {
+                            overlayStack = overlayStack.dropLast(1)
+                        }
+                        route == TvRoute.MAIN && !navBarFocused -> {
+                            runCatching { navFocus.requestFocus() }
+                        }
+                        route == TvRoute.MAIN && activeTab != TvNavTab.HOME -> {
+                            activeTab = TvNavTab.HOME
+                            runCatching { navFocus.requestFocus() }
+                        }
                         else -> {
                             isEnabled = false
                             onBackPressedDispatcher.onBackPressed()
@@ -211,170 +255,243 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         setContent {
             AliflixTvTheme {
                 val library by libraryStore.state.collectAsState()
+                val homeListState = rememberLazyListState()
+                val hasUpdate = updateUi.action.startsWith("Update") || updateUi.action.startsWith("Install")
+
+                // Return to top smoothly when pressing Back from deep in Home.
+                LaunchedEffect(navBarFocused, activeTab, overlayStack.isEmpty()) {
+                    if (navBarFocused && activeTab == TvNavTab.HOME && overlayStack.isEmpty() && homeListState.firstVisibleItemIndex > 0) {
+                        homeListState.animateScrollToItem(0)
+                    }
+                }
+
                 Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
-                    AnimatedContent(
-                        targetState = route,
-                        transitionSpec = {
-                            fadeIn(tween(260)) togetherWith fadeOut(tween(200))
-                        },
-                        label = "tv-route",
-                    ) { screen ->
-                        when (screen) {
-                            TvRoute.PAIRING -> TvPairingScreen(
-                                qrPayload = buildQrPayload(),
-                                pin = pairingPin,
-                                statusLabel = pairingStatus,
-                                onBrowseGuest = {
-                                    guestMode = true
-                                    route = TvRoute.MAIN
-                                    loadHome()
-                                },
-                            )
-                            TvRoute.MAIN -> Box(Modifier.fillMaxSize()) {
-                                AnimatedContent(
-                                    targetState = activeTab,
-                                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(160)) },
-                                    label = "tv-tab",
-                                ) { tab ->
-                                    when (tab) {
-                                        TvNavTab.HOME -> TvHomeScreen(
-                                            feed = homeFeed,
-                                            loading = homeLoading,
-                                            library = library,
-                                            onPlay = { m -> startStandaloneMedia(m) },
-                                            onOpenDetail = { m -> detailMedia = m; route = TvRoute.DETAIL },
-                                            onToggleMyList = { m -> libraryStore.toggleMyList(m) },
-                                        )
-                                        TvNavTab.SEARCH -> TvSearchScreen(
-                                            catalog = catalog,
-                                            onOpenDetail = { m -> detailMedia = m; route = TvRoute.DETAIL },
-                                        )
-                                        TvNavTab.MY_SPACE -> TvMySpaceScreen(
-                                            library = library,
-                                            onOpenDetail = { m -> detailMedia = m; route = TvRoute.DETAIL },
-                                            onPlay = { m -> startStandaloneMedia(m) },
-                                        )
-                                    }
-                                }
-                                TvTopNavBar(
-                                    activeTab = activeTab,
-                                    updateLabel = updateLabel,
-                                    onSelectTab = { activeTab = it },
-                                    onUpdate = { updater.activate { startActivity(it) } },
-                                    onUnlink = { confirmUnlink = true },
-                                    modifier = Modifier.align(Alignment.TopStart),
-                                )
-                            }
-                            TvRoute.DETAIL -> {
-                                val target = detailMedia
-                                if (target != null) {
-                                    TvDetailScreen(
-                                        media = target,
+                    when (route) {
+                        TvRoute.PAIRING -> TvPairingScreen(
+                            qrPayload = buildQrPayload(),
+                            pin = pairingPin,
+                            statusLabel = pairingStatus,
+                            onBrowseGuest = {
+                                guestMode = true
+                                pairingFromSettings = false
+                                route = TvRoute.MAIN
+                                activeTab = TvNavTab.HOME
+                                loadHome()
+                            },
+                            onOpenSettings = {
+                                guestMode = true
+                                pairingFromSettings = false
+                                route = TvRoute.MAIN
+                                activeTab = TvNavTab.SETTINGS
+                                loadHome()
+                            },
+                        )
+
+                        TvRoute.MAIN -> {
+                            val topOverlay = overlayStack.lastOrNull()
+                            if (topOverlay != null) {
+                                when (topOverlay) {
+                                    is TvOverlayRoute.Detail -> TvDetailScreen(
+                                        media = topOverlay.media,
                                         catalog = catalog,
                                         library = library,
-                                        onBack = { route = TvRoute.MAIN },
-                                        onPlay = { m, s, e, title, eps ->
-                                            startStandaloneMedia(m, s, e, title, eps)
+                                        profile = deviceProfile,
+                                        onBack = { overlayStack = overlayStack.dropLast(1) },
+                                        onPlay = { m, s, e, title, eps, restart ->
+                                            startStandaloneMedia(m, s, e, title, eps, restart)
                                         },
-                                        onOpenDetail = { m -> detailMedia = m },
+                                        onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                        onOpenPerson = { p -> overlayStack = overlayStack + TvOverlayRoute.Person(p) },
                                         onToggleMyList = { m -> libraryStore.toggleMyList(m) },
                                         onToggleFavorite = { m -> libraryStore.toggleFavorite(m) },
                                     )
+                                    is TvOverlayRoute.Person -> TvPersonScreen(
+                                        person = topOverlay.person,
+                                        catalog = catalog,
+                                        profile = deviceProfile,
+                                        onBack = { overlayStack = overlayStack.dropLast(1) },
+                                        onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                    )
+                                }
+                            } else {
+                                Column(Modifier.fillMaxSize()) {
+                                    TvTopNavBar(
+                                        activeTab = activeTab,
+                                        isLinked = linkedSecret != null,
+                                        hasUpdate = hasUpdate,
+                                        navFocusRequester = navFocus,
+                                        contentFocusRequester = contentFocus,
+                                        onSelectTab = { tab ->
+                                            activeTab = tab
+                                            if (tab == TvNavTab.SETTINGS) cacheCleared = false
+                                        },
+                                        onFocusChanged = { navBarFocused = it },
+                                    )
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        when (activeTab) {
+                                            TvNavTab.HOME -> TvHomeScreen(
+                                                feed = homeFeed,
+                                                loading = homeLoading,
+                                                library = library,
+                                                profile = deviceProfile,
+                                                listState = homeListState,
+                                                navFocusRequester = navFocus,
+                                                contentFocusRequester = contentFocus,
+                                                onPlay = { m -> startStandaloneMedia(m) },
+                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                                onToggleMyList = { m -> libraryStore.toggleMyList(m) },
+                                            )
+                                            TvNavTab.SEARCH -> TvSearchScreen(
+                                                catalog = catalog,
+                                                homeFeed = homeFeed,
+                                                profile = deviceProfile,
+                                                navFocusRequester = navFocus,
+                                                contentFocusRequester = contentFocus,
+                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                                onOpenPerson = { p -> overlayStack = overlayStack + TvOverlayRoute.Person(p) },
+                                            )
+                                            TvNavTab.MY_SPACE -> TvMySpaceScreen(
+                                                library = library,
+                                                profile = deviceProfile,
+                                                navFocusRequester = navFocus,
+                                                contentFocusRequester = contentFocus,
+                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                            )
+                                            TvNavTab.SETTINGS -> TvSettingsScreen(
+                                                preferences = library.preferences,
+                                                updateUi = updateUi,
+                                                isLinked = linkedSecret != null,
+                                                deviceIp = localIpv4Address().orEmpty(),
+                                                cacheCleared = cacheCleared,
+                                                navFocusRequester = navFocus,
+                                                contentFocusRequester = contentFocus,
+                                                onActivateUpdate = { updater.activate { startActivity(it) } },
+                                                onCheckUpdate = { updater.check() },
+                                                onUpdatePrefs = { transform -> libraryStore.updatePreferences(transform) },
+                                                onOpenPairing = {
+                                                    rotatePairingCredentials()
+                                                    pairingFromSettings = true
+                                                    route = TvRoute.PAIRING
+                                                },
+                                                onRequestUnlink = { confirmAction = TvConfirmAction.UNLINK },
+                                                onClearImageCache = {
+                                                    val loader = Coil.imageLoader(this@TvActivity)
+                                                    loader.memoryCache?.clear()
+                                                    scope.launch(Dispatchers.IO) {
+                                                        @OptIn(coil.annotation.ExperimentalCoilApi::class)
+                                                        runCatching { loader.diskCache?.clear() }
+                                                    }
+                                                    cacheCleared = true
+                                                },
+                                                onRequestClearHistory = { confirmAction = TvConfirmAction.CLEAR_HISTORY },
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            TvRoute.PLAYER -> {
-                                val pb = currentPlayback
-                                val nextEp = computeNextEpisodeRef()
-                                val outro = pb?.outroStartMs?.takeIf { it >= 0 }
-                                    ?: activeSkipSegments.firstOrNull { it.isOutro }?.startMs ?: -1L
-                                val intro = activeSkipSegments.firstOrNull { !it.isOutro }
-                                val showSkip = intro != null && positionMs in intro.startMs until intro.endMs ||
-                                    (pb != null && pb.introStartMs >= 0 && pb.introEndMs > pb.introStartMs && positionMs in pb.introStartMs until pb.introEndMs)
-                                TvPlayerScreen(
-                                    playerView = playerView,
-                                    title = pb?.title.orEmpty(),
-                                    subtitleBadge = activeMedia
-                                        ?.takeIf { it.type == TvMediaType.TV && activeEpisodeNumber > 0 }
-                                        ?.let { "S$activeSeason E$activeEpisodeNumber" }
-                                        ?.takeUnless { badge -> pb?.title?.endsWith(badge) == true },
-                                    isPlaying = isPlaying,
-                                    isEnded = isEnded,
-                                    buffering = buffering,
-                                    positionMs = positionMs,
-                                    durationMs = durationMs,
-                                    controlsVisible = controlsVisible,
-                                    syncStatus = syncStatus,
-                                    syncBusy = syncBusy,
-                                    hasCaptions = currentVtt.isNotBlank(),
-                                    showSkipIntro = showSkip,
-                                    nextEpisode = nextEp,
-                                    outroStartMs = outro,
-                                    autoPlayNext = library.preferences.playNextEpisode,
-                                    episodes = activeEpisodes,
-                                    currentSeason = activeSeason,
-                                    currentEpisodeNumber = activeEpisodeNumber,
-                                    subtitleOptions = subtitleOptions,
-                                    loadingSubtitles = loadingSubtitles,
-                                    onToggleControls = { toggleControls() },
-                                    onBack = { exitPlayer() },
-                                    onPlayPause = {
-                                        exo?.let { p -> if (p.isPlaying) p.pause() else p.play() }
-                                        scheduleHideControls()
-                                    },
-                                    onSeekBy = { delta ->
-                                        exo?.let { p -> p.seekTo((p.currentPosition + delta).coerceIn(0L, p.duration.coerceAtLeast(0L))) }
-                                        scheduleHideControls()
-                                    },
-                                    onSyncSubtitles = { requestSubtitleSync() },
-                                    onOpenSubtitles = { fetchOnlineSubtitles() },
-                                    onPickSubtitle = { opt -> applyOnlineSubtitle(opt) },
-                                    onDisableSubtitles = {
-                                        currentVtt = ""
-                                        externalCaptions.replace(TvCaptions("", "", 24f, 0f, 0))
-                                    },
-                                    onSkipIntro = {
-                                        val end = intro?.endMs ?: pb?.introEndMs ?: -1L
-                                        if (end > 0L) exo?.seekTo(end)
-                                    },
-                                    onPlayNext = { playNextEpisode() },
-                                    onPickEpisode = { ep ->
-                                        activeMedia?.let { m -> startStandaloneMedia(m, ep.season, ep.number, ep.title, activeEpisodes) }
-                                    },
-                                    onUserActivity = { scheduleHideControls() },
-                                )
-                            }
+                        }
+
+                        TvRoute.PLAYER -> {
+                            val pb = currentPlayback
+                            val nextEp = computeNextEpisodeRef()
+                            val outro = pb?.outroStartMs?.takeIf { it >= 0 }
+                                ?: activeSkipSegments.firstOrNull { it.isOutro }?.startMs ?: -1L
+                            val intro = activeSkipSegments.firstOrNull { !it.isOutro }
+                            val showSkip = (intro != null && positionMs in intro.startMs until intro.endMs) ||
+                                (pb != null && pb.introStartMs >= 0 && pb.introEndMs > pb.introStartMs && positionMs in pb.introStartMs until pb.introEndMs)
+                            TvPlayerScreen(
+                                playerView = playerView,
+                                title = pb?.title.orEmpty(),
+                                subtitleBadge = activeMedia
+                                    ?.takeIf { it.type == TvMediaType.TV && activeEpisodeNumber > 0 }
+                                    ?.let { "S$activeSeason E$activeEpisodeNumber" }
+                                    ?.takeUnless { badge -> pb?.title?.endsWith(badge) == true },
+                                isPlaying = isPlaying,
+                                isEnded = isEnded,
+                                buffering = buffering,
+                                positionMs = positionMs,
+                                durationMs = durationMs,
+                                controlsVisible = controlsVisible,
+                                drawerOpen = playerDrawer,
+                                onDrawerChange = { next ->
+                                    playerDrawer = next
+                                    if (next == null) scheduleHideControls() else hideControlsRunnable?.let(main::removeCallbacks)
+                                },
+                                syncStatus = syncStatus,
+                                syncBusy = syncBusy,
+                                hasCaptions = currentVtt.isNotBlank(),
+                                showSkipIntro = showSkip,
+                                nextEpisode = nextEp,
+                                outroStartMs = outro,
+                                autoPlayNext = library.preferences.playNextEpisode,
+                                episodes = activeEpisodes,
+                                currentSeason = activeSeason,
+                                currentEpisodeNumber = activeEpisodeNumber,
+                                subtitleOptions = subtitleOptions,
+                                loadingSubtitles = loadingSubtitles,
+                                onNextOverlayVisibleChanged = { nextOverlayVisible = it },
+                                onBack = { exitPlayer() },
+                                onPlayPause = {
+                                    exo?.let { p -> if (p.isPlaying) p.pause() else p.play() }
+                                    scheduleHideControls()
+                                },
+                                onSeekBy = { delta ->
+                                    exo?.let { p -> p.seekTo((p.currentPosition + delta).coerceIn(0L, p.duration.coerceAtLeast(0L))) }
+                                    scheduleHideControls()
+                                },
+                                onSyncSubtitles = { requestSubtitleSync() },
+                                onOpenSubtitles = { fetchOnlineSubtitles() },
+                                onPickSubtitle = { opt -> applyOnlineSubtitle(opt) },
+                                onDisableSubtitles = {
+                                    currentVtt = ""
+                                    externalCaptions.replace(TvCaptions("", "", 24f, 0f, 0))
+                                },
+                                onSkipIntro = {
+                                    val end = intro?.endMs ?: pb?.introEndMs ?: -1L
+                                    if (end > 0L) exo?.seekTo(end)
+                                },
+                                onPlayNext = { playNextEpisode() },
+                                onPickEpisode = { ep ->
+                                    activeMedia?.let { m -> startStandaloneMedia(m, ep.season, ep.number, ep.title, activeEpisodes) }
+                                },
+                                onUserActivity = { scheduleHideControls() },
+                            )
                         }
                     }
 
-                    if (confirmUnlink) {
-                        AlertDialog(
-                            onDismissRequest = { confirmUnlink = false },
-                            containerColor = TvPalette.SurfaceElevated,
-                            titleContentColor = TvPalette.ContentPrimary,
-                            textContentColor = TvPalette.ContentSecondary,
-                            title = { Text("Unlink TV?") },
-                            text = { Text("Clear library and link?") },
-                            confirmButton = {
-                                TvPillButton(label = "Unlink", primary = true, onClick = {
-                                    confirmUnlink = false
-                                    performUnlink()
-                                })
+                    when (confirmAction) {
+                        TvConfirmAction.UNLINK -> TvConfirmOverlay(
+                            title = "Unlink TV?",
+                            confirmLabel = "Unlink",
+                            destructive = true,
+                            onConfirm = {
+                                confirmAction = null
+                                performUnlink()
                             },
-                            dismissButton = {
-                                TvPillButton(label = "Cancel", onClick = { confirmUnlink = false })
-                            },
+                            onDismiss = { confirmAction = null },
                         )
+                        TvConfirmAction.CLEAR_HISTORY -> TvConfirmOverlay(
+                            title = "Clear Watch History?",
+                            confirmLabel = "Clear",
+                            destructive = true,
+                            onConfirm = {
+                                confirmAction = null
+                                libraryStore.clearHistory()
+                            },
+                            onDismiss = { confirmAction = null },
+                        )
+                        null -> Unit
                     }
                 }
             }
         }
-        main.post(ticker)
     }
 
     override fun onStart() {
         super.onStart()
         startLinkServices()
         updater.check()
+        if (route == TvRoute.PLAYER) startPlayerTicker()
     }
 
     override fun onResume() {
@@ -383,12 +500,13 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     }
 
     override fun onStop() {
+        stopPlayerTicker()
         stopLinkServices()
         super.onStop()
     }
 
     override fun onDestroy() {
-        main.removeCallbacks(ticker)
+        stopPlayerTicker()
         resolveJob?.cancel()
         syncJob?.cancel()
         scope.cancel()
@@ -400,11 +518,11 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && route == TvRoute.PLAYER) {
+        if (event.action == KeyEvent.ACTION_DOWN && route == TvRoute.PLAYER && confirmAction == null) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU -> {
-                    if (!controlsVisible) {
+                    if (!controlsVisible && playerDrawer == null && !nextOverlayVisible) {
                         showControls()
                         return true
                     }
@@ -426,6 +544,17 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun startPlayerTicker() {
+        if (tickerRunning) return
+        tickerRunning = true
+        main.post(ticker)
+    }
+
+    private fun stopPlayerTicker() {
+        tickerRunning = false
+        main.removeCallbacks(ticker)
     }
 
     private fun startLinkServices() {
@@ -501,10 +630,12 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             prefs.edit().putString("secret", minted).apply()
             linkedSecret = minted
             guestMode = false
+            pairingFromSettings = false
             failedPinAttempts = 0
             pairingStatus = null
             if (route == TvRoute.PAIRING) {
                 route = TvRoute.MAIN
+                activeTab = TvNavTab.HOME
                 loadHome()
             }
             refreshNsdPairingFlag()
@@ -525,6 +656,9 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 runCatching {
                     val state = TvSyncPayload.parse(req.getJSONObject("state"))
                     libraryStore.applySync(state)
+                    homeFeed?.let { feed ->
+                        libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
+                    }
                 }
                 JSONObject().put("state", "accepted")
             }
@@ -541,7 +675,9 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                     handoffStarted = true
                     handoffState = "playing"
                     route = TvRoute.PLAYER
+                    playerDrawer = null
                     hideControls()
+                    startPlayerTicker()
                     exo?.play()
                 }
                 JSONObject().put("state", handoffState)
@@ -597,6 +733,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         episode: Int = 0,
         episodeTitle: String = "",
         episodeList: List<TvEpisode> = emptyList(),
+        restart: Boolean = false,
     ) {
         resolveJob?.cancel()
         val saved = if (media.type == TvMediaType.TV && season > 0 && episode > 0) {
@@ -604,12 +741,15 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         } else libraryStore.progressFor(media)
         val startSeason = if (season > 0) season else (saved?.season?.takeIf { it > 0 } ?: 1)
         val startEpisode = if (episode > 0) episode else (saved?.episode?.takeIf { it > 0 } ?: 1)
-        val resumeMs = if (saved != null && saved.durationMs > 0 && saved.positionMs < saved.durationMs * 0.9) saved.positionMs else 0L
+        val resumeMs = if (!restart && saved != null && saved.durationMs > 0 && saved.positionMs < saved.durationMs * 0.9) saved.positionMs else 0L
+        val prefsSnapshot = libraryStore.state.value.preferences
 
         activeMedia = media
         activeSeason = if (media.type == TvMediaType.TV) startSeason else 0
         activeEpisodeNumber = if (media.type == TvMediaType.TV) startEpisode else 0
         activeEpisodes = episodeList
+        playerDrawer = null
+        nextOverlayVisible = false
         route = TvRoute.PLAYER
         buffering = true
         syncStatus = "Loading…"
@@ -617,6 +757,9 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             stream = TvStream("https://aliflix.local/pending.m3u8", "application/x-mpegURL"),
             title = if (media.type == TvMediaType.TV) "${media.title} · S$startSeason E$startEpisode" else media.title,
             positionMs = resumeMs,
+            speed = prefsSnapshot.playbackSpeed,
+            lowQuality = prefsSnapshot.lowQuality,
+            boostAudio = prefsSnapshot.boostAudio,
             tmdbId = media.id,
             mediaType = media.type.route,
             season = activeSeason,
@@ -624,6 +767,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             originalLanguage = media.originalLanguage,
         )
         libraryStore.markPlayed(media)
+        startPlayerTicker()
 
         resolveJob = scope.launch {
             if (media.type == TvMediaType.TV && activeEpisodes.isEmpty()) {
@@ -635,7 +779,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 episode = startEpisode,
                 episodeTitle = episodeTitle,
                 positionMs = resumeMs,
-                lowQuality = libraryStore.state.value.preferences.lowQuality,
+                preferredProvider = prefsSnapshot.preferredProvider.takeIf { it.isNotBlank() },
+                lowQuality = prefsSnapshot.lowQuality,
                 onStatus = { label -> syncStatus = label },
             )
             if (resolved == null) {
@@ -643,12 +788,19 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 syncStatus = "Stream unavailable"
                 return@launch
             }
-            val (_, playback) = resolved
+            val (_, basePlayback) = resolved
+            val playback = basePlayback.copy(
+                speed = prefsSnapshot.playbackSpeed,
+                lowQuality = prefsSnapshot.lowQuality,
+                boostAudio = prefsSnapshot.boostAudio,
+                subtitleSize = prefsSnapshot.subtitleSize,
+                subtitleOpacity = prefsSnapshot.subtitleOpacity,
+            )
             currentPlayback = playback
             syncStatus = null
             startExoPlayer(playback, playWhenReady = true)
-            if (libraryStore.state.value.preferences.autoSubtitles) {
-                val lang = libraryStore.state.value.preferences.subtitleLanguage
+            if (prefsSnapshot.autoSubtitles) {
+                val lang = prefsSnapshot.subtitleLanguage
                 runCatching {
                     val opts = catalog.searchSubtitles(media.type.route, media.id, startSeason, startEpisode, lang)
                     subtitleOptions = opts
@@ -656,7 +808,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                         val vtt = catalog.downloadSubtitleVtt(first)
                         if (vtt.isNotBlank()) {
                             currentVtt = vtt
-                            externalCaptions.replace(TvCaptions(vtt, lang, libraryStore.state.value.preferences.subtitleSize, libraryStore.state.value.preferences.subtitleOpacity, 0))
+                            externalCaptions.replace(TvCaptions(vtt, lang, prefsSnapshot.subtitleSize, prefsSnapshot.subtitleOpacity, 0))
                         }
                     }
                 }
@@ -696,6 +848,14 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             this.playWhenReady = playWhenReady
             prepare()
         }
+        if (payload.boostAudio) {
+            runCatching {
+                loudnessEnhancer = LoudnessEnhancer(player.audioSessionId).apply {
+                    setTargetGain(600)
+                    enabled = true
+                }
+            }
+        }
         exo = player
         playerView.player = player
         session = MediaSession.Builder(this, player).build()
@@ -705,12 +865,15 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     }
 
     private fun releasePlayer() {
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
         session?.release(); session = null
         playerView.player = null
         exo?.release(); exo = null
     }
 
     private fun exitPlayer() {
+        stopPlayerTicker()
         resolveJob?.cancel()
         syncJob?.cancel()
         activeMedia?.let { m ->
@@ -726,10 +889,11 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         syncStatus = null
         syncBusy = false
         controlsVisible = false
+        playerDrawer = null
+        nextOverlayVisible = false
         route = if (linkedSecret != null || guestMode) TvRoute.MAIN else TvRoute.PAIRING
     }
 
-    /** Standalone TV Sync With Audio: works with phone closed/locked/unlinked AND keeps LAN nonce compatible! */
     private fun requestSubtitleSync() {
         val pb = currentPlayback ?: return
         val nonce = tvSecret()
@@ -792,8 +956,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             val vtt = runCatching { catalog.downloadSubtitleVtt(option) }.getOrNull().orEmpty()
             if (vtt.isNotBlank()) {
                 currentVtt = vtt
-                val prefs = libraryStore.state.value.preferences
-                externalCaptions.replace(TvCaptions(vtt, option.languageCode, prefs.subtitleSize, prefs.subtitleOpacity, 0))
+                val p = libraryStore.state.value.preferences
+                externalCaptions.replace(TvCaptions(vtt, option.languageCode, p.subtitleSize, p.subtitleOpacity, 0))
                 syncStatus = option.languageName
                 main.postDelayed({ if (!syncBusy) syncStatus = null }, 2_500L)
             }
@@ -820,7 +984,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         if (homeLoading) return
         homeLoading = true
         scope.launch {
-            runCatching { catalog.fetchHome() }.onSuccess { homeFeed = it }
+            runCatching { catalog.fetchHome() }.onSuccess { feed ->
+                homeFeed = feed
+                libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
+            }
             homeLoading = false
         }
     }
@@ -829,6 +996,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         prefs.edit().remove("secret").apply()
         linkedSecret = null
         guestMode = false
+        pairingFromSettings = false
+        overlayStack = emptyList()
         libraryStore.clear()
         rotatePairingCredentials()
         refreshNsdPairingFlag()
@@ -873,10 +1042,6 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         controlsVisible = false
         externalCaptions.setControlsVisible(false)
         hideControlsRunnable?.let(main::removeCallbacks)
-    }
-
-    private fun toggleControls() {
-        if (controlsVisible) hideControls() else showControls()
     }
 
     private fun scheduleHideControls() {

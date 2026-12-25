@@ -297,6 +297,9 @@ data class TvLibraryEntry(
     val backdropPath: String = "",
     val year: String = "",
     val rating: Double = 0.0,
+    val originalLanguage: String = "",
+    val genres: List<String> = emptyList(),
+    val lastPlayedAt: Long = 0L,
 ) {
     fun json() = JSONObject()
         .put("id", id)
@@ -306,6 +309,9 @@ data class TvLibraryEntry(
         .put("backdropPath", backdropPath)
         .put("year", year)
         .put("rating", rating)
+        .put("originalLanguage", originalLanguage)
+        .put("genres", org.json.JSONArray().apply { genres.take(6).forEach(::put) })
+        .put("lastPlayedAt", lastPlayedAt.coerceAtLeast(0L))
 
     companion object {
         fun parse(j: JSONObject): TvLibraryEntry? {
@@ -313,6 +319,10 @@ data class TvLibraryEntry(
             val title = j.optString("title").trim()
             if (id <= 0 || title.isEmpty()) return null
             val type = if (j.optString("type").equals("tv", true)) "tv" else "movie"
+            val genresArr = j.optJSONArray("genres")
+            val genres = (0 until (genresArr?.length() ?: 0)).mapNotNull { i ->
+                genresArr?.optString(i)?.trim()?.takeIf { it.isNotEmpty() }
+            }.take(6)
             return TvLibraryEntry(
                 id = id,
                 type = type,
@@ -321,6 +331,9 @@ data class TvLibraryEntry(
                 backdropPath = j.optString("backdropPath"),
                 year = j.optString("year"),
                 rating = j.optDouble("rating", 0.0).takeIf { it.isFinite() } ?: 0.0,
+                originalLanguage = j.optString("originalLanguage"),
+                genres = genres,
+                lastPlayedAt = j.optLong("lastPlayedAt", 0L).coerceAtLeast(0L),
             )
         }
     }
@@ -361,6 +374,8 @@ data class TvProgressEntry(
     }
 }
 
+private val VALID_PLAYBACK_SPEEDS = setOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
 data class TvSyncedPreferences(
     val subtitleLanguage: String = "en",
     val subtitleSize: Float = 24f,
@@ -368,6 +383,10 @@ data class TvSyncedPreferences(
     val lowQuality: Boolean = false,
     val playNextEpisode: Boolean = true,
     val autoSubtitles: Boolean = true,
+    val playbackSpeed: Float = 1.0f,
+    val boostAudio: Boolean = false,
+    val preferredProvider: String = "",
+    val updatedAt: Long = 0L,
 ) {
     fun json() = JSONObject()
         .put("subtitleLanguage", subtitleLanguage)
@@ -376,26 +395,39 @@ data class TvSyncedPreferences(
         .put("lowQuality", lowQuality)
         .put("playNextEpisode", playNextEpisode)
         .put("autoSubtitles", autoSubtitles)
+        .put("playbackSpeed", (if (playbackSpeed in VALID_PLAYBACK_SPEEDS) playbackSpeed else 1.0f).toDouble())
+        .put("boostAudio", boostAudio)
+        .put("preferredProvider", preferredProvider)
+        .put("updatedAt", updatedAt.coerceAtLeast(0L))
 
     companion object {
-        fun parse(j: JSONObject?) = TvSyncedPreferences(
-            subtitleLanguage = j?.optString("subtitleLanguage")?.ifBlank { "en" } ?: "en",
-            subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.coerceIn(12f, 48f) ?: 24f,
-            subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f,
-            lowQuality = j?.optBoolean("lowQuality", false) ?: false,
-            playNextEpisode = j?.optBoolean("playNextEpisode", true) ?: true,
-            autoSubtitles = j?.optBoolean("autoSubtitles", true) ?: true,
-        )
+        fun parse(j: JSONObject?): TvSyncedPreferences {
+            val rawSpeed = j?.optDouble("playbackSpeed", 1.0)?.toFloat() ?: 1.0f
+            val speed = if (rawSpeed in VALID_PLAYBACK_SPEEDS) rawSpeed else 1.0f
+            return TvSyncedPreferences(
+                subtitleLanguage = j?.optString("subtitleLanguage")?.ifBlank { "en" } ?: "en",
+                subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.coerceIn(12f, 48f) ?: 24f,
+                subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f,
+                lowQuality = j?.optBoolean("lowQuality", false) ?: false,
+                playNextEpisode = j?.optBoolean("playNextEpisode", true) ?: true,
+                autoSubtitles = j?.optBoolean("autoSubtitles", true) ?: true,
+                playbackSpeed = speed,
+                boostAudio = j?.optBoolean("boostAudio", false) ?: false,
+                preferredProvider = j?.optString("preferredProvider").orEmpty(),
+                updatedAt = j?.optLong("updatedAt", 0L)?.coerceAtLeast(0L) ?: 0L,
+            )
+        }
     }
 }
 
-/** Snapshot pushed from phone to TV on link & opportunistically on connect so TV works standalone forever after. */
+/** Snapshot pushed from phone to TV on link & automatically in background so TV works standalone forever after. */
 data class TvSyncPayload(
     val myList: List<TvLibraryEntry> = emptyList(),
     val favorites: List<TvLibraryEntry> = emptyList(),
     val recent: List<TvLibraryEntry> = emptyList(),
     val progress: List<TvProgressEntry> = emptyList(),
     val preferences: TvSyncedPreferences = TvSyncedPreferences(),
+    val syncedAt: Long = 0L,
 ) {
     fun json() = JSONObject()
         .put("myList", org.json.JSONArray().apply { myList.take(200).forEach { put(it.json()) } })
@@ -403,6 +435,7 @@ data class TvSyncPayload(
         .put("recent", org.json.JSONArray().apply { recent.take(100).forEach { put(it.json()) } })
         .put("progress", org.json.JSONArray().apply { progress.take(300).forEach { put(it.json()) } })
         .put("preferences", preferences.json())
+        .put("syncedAt", syncedAt.coerceAtLeast(0L))
 
     companion object {
         private fun parseList(arr: org.json.JSONArray?): List<TvLibraryEntry> {
@@ -419,6 +452,7 @@ data class TvSyncPayload(
             recent = parseList(j.optJSONArray("recent")),
             progress = parseProgress(j.optJSONArray("progress")),
             preferences = TvSyncedPreferences.parse(j.optJSONObject("preferences")),
+            syncedAt = j.optLong("syncedAt", 0L).coerceAtLeast(0L),
         )
     }
 }

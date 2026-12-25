@@ -1,9 +1,9 @@
 package com.aliflix.tv.ui
 
 import androidx.compose.animation.*
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,9 +27,7 @@ import coil.compose.AsyncImage
 import com.aliflix.tvlink.TvEpisodeRef
 
 /**
- * Netflix-style TV "Next Episode" countdown overlay.
- * Appears at bottom-right inside overscan safe margin; clicking Next Episode plays immediately,
- * letting the progress bar reach 100% triggers auto-play automatically.
+ * Netflix-style TV "Next Episode" countdown overlay using single-node TvActionButton.
  */
 @Composable
 fun TvNextEpisodeOverlay(
@@ -46,34 +44,38 @@ fun TvNextEpisodeOverlay(
     val playFocus = remember { FocusRequester() }
 
     LaunchedEffect(visible) {
-        if (visible) runCatching { playFocus.requestFocus() }
+        if (visible) {
+            kotlinx.coroutines.delay(50)
+            runCatching { playFocus.requestFocus() }
+        }
     }
 
     AnimatedVisibility(
         visible = visible && cached != null,
-        enter = fadeIn(tween(220)) + scaleIn(spring(dampingRatio = 0.85f, stiffness = 400f), initialScale = 0.92f) +
-            slideInVertically(spring(dampingRatio = 0.88f, stiffness = 400f)) { it / 4 },
-        exit = fadeOut(tween(160)) + slideOutVertically(tween(160)) { it / 4 },
+        enter = fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 5 },
+        exit = fadeOut(tween(140)),
         modifier = modifier.padding(end = TvPalette.SafeMargin, bottom = TvPalette.SafeMargin),
     ) {
         val ep = cached ?: return@AnimatedVisibility
+        val thumbReq = rememberTvImageRequest(ep.stillUrl, 132.dp, 84.dp)
         Row(
             modifier = Modifier
                 .width(440.dp)
-                .clip(RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape(14.dp))
                 .background(TvPalette.SurfaceElevated.copy(alpha = 0.96f))
-                .padding(14.dp),
+                .padding(14.dp)
+                .focusGroup(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Box(
                 Modifier
                     .size(width = 132.dp, height = 84.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(TvPalette.SurfacePrimary),
             ) {
                 if (ep.stillUrl.isNotBlank()) {
-                    AsyncImage(model = ep.stillUrl, contentDescription = ep.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    AsyncImage(model = thumbReq, contentDescription = ep.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 }
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f)))))
                 Text(
@@ -93,8 +95,8 @@ fun TvNextEpisodeOverlay(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvPillButton(
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TvActionButton(
                         label = "Next Episode",
                         icon = Icons.Rounded.PlayArrow,
                         primary = true,
@@ -102,7 +104,7 @@ fun TvNextEpisodeOverlay(
                         onClick = onPlayNow,
                         modifier = Modifier.weight(1f).focusRequester(playFocus),
                     )
-                    TvPillButton(
+                    TvActionButton(
                         label = "Credits",
                         icon = Icons.Rounded.Close,
                         onClick = onDismiss,

@@ -1,5 +1,6 @@
 package com.aliflix.tv.data
 
+import androidx.compose.runtime.Immutable
 import com.aliflix.tvlink.TvLibraryEntry
 
 enum class TvMediaType(val route: String) {
@@ -11,6 +12,7 @@ enum class TvMediaType(val route: String) {
     }
 }
 
+@Immutable
 data class TvMedia(
     val id: Int,
     val type: TvMediaType,
@@ -21,16 +23,52 @@ data class TvMedia(
     val rating: Double = 0.0,
     val genres: List<String> = emptyList(),
     val originalLanguage: String = "",
+    val lastPlayedAt: Long = 0L,
 ) {
     val key: String get() = "${type.route}:$id"
-    val posterUrl: String get() = if (posterPath.startsWith("/")) "https://image.tmdb.org/t/p/w342$posterPath" else posterPath
-    val backdropUrl: String get() = when {
-        backdropPath.startsWith("/") -> "https://image.tmdb.org/t/p/w1280$backdropPath"
+    val posterUrl: String get() = posterUrl("w342")
+    val backdropUrl: String get() = heroUrl("w1280")
+
+    fun posterUrl(tmdbSize: String): String =
+        if (posterPath.startsWith("/")) "https://image.tmdb.org/t/p/$tmdbSize$posterPath" else posterPath
+
+    fun landscapeUrl(tmdbSize: String = "w500"): String = when {
+        backdropPath.startsWith("/") -> "https://image.tmdb.org/t/p/$tmdbSize$backdropPath"
         backdropPath.startsWith("http") -> backdropPath
-        else -> posterUrl
+        else -> posterUrl(tmdbSize)
     }
 
-    fun toEntry() = TvLibraryEntry(id, type.route, title, posterPath, backdropPath, year, rating)
+    fun heroUrl(tmdbSize: String = "w1280"): String = when {
+        backdropPath.startsWith("/") -> "https://image.tmdb.org/t/p/$tmdbSize$backdropPath"
+        backdropPath.startsWith("http") -> backdropPath
+        else -> posterUrl(tmdbSize)
+    }
+
+    fun enrichWith(other: TvMedia?): TvMedia {
+        if (other == null) return this
+        return copy(
+            posterPath = posterPath.ifBlank { other.posterPath },
+            backdropPath = backdropPath.ifBlank { other.backdropPath },
+            year = year.ifBlank { other.year },
+            rating = if (rating > 0.0) rating else other.rating,
+            genres = genres.ifEmpty { other.genres },
+            originalLanguage = originalLanguage.ifBlank { other.originalLanguage },
+            lastPlayedAt = maxOf(lastPlayedAt, other.lastPlayedAt),
+        )
+    }
+
+    fun toEntry() = TvLibraryEntry(
+        id = id,
+        type = type.route,
+        title = title,
+        posterPath = posterPath,
+        backdropPath = backdropPath,
+        year = year,
+        rating = rating,
+        originalLanguage = originalLanguage,
+        genres = genres,
+        lastPlayedAt = lastPlayedAt,
+    )
 
     companion object {
         fun fromEntry(e: TvLibraryEntry) = TvMedia(
@@ -41,10 +79,14 @@ data class TvMedia(
             backdropPath = e.backdropPath,
             year = e.year,
             rating = e.rating,
+            genres = e.genres,
+            originalLanguage = e.originalLanguage,
+            lastPlayedAt = e.lastPlayedAt,
         )
     }
 }
 
+@Immutable
 data class TvPerson(
     val id: Int,
     val name: String,
@@ -53,6 +95,13 @@ data class TvPerson(
     val profileUrl: String get() = if (profilePath.startsWith("/")) "https://image.tmdb.org/t/p/w185$profilePath" else profilePath
 }
 
+@Immutable
+data class TvPersonCredits(
+    val person: TvPerson,
+    val results: List<TvMedia>,
+)
+
+@Immutable
 data class TvRail(
     val id: String,
     val title: String,
@@ -60,11 +109,13 @@ data class TvRail(
     val ranked: Boolean = false,
 )
 
+@Immutable
 data class TvHomeFeed(
     val hero: List<TvMedia>,
     val rails: List<TvRail>,
 )
 
+@Immutable
 data class TvEpisode(
     val season: Int,
     val number: Int,
@@ -72,18 +123,24 @@ data class TvEpisode(
     val stillPath: String = "",
     val runtimeMinutes: Int = 0,
 ) {
-    val stillUrl: String get() = if (stillPath.startsWith("/")) "https://image.tmdb.org/t/p/w500$stillPath" else stillPath
+    val stillUrl: String get() = stillUrl("w500")
+    fun stillUrl(tmdbSize: String): String =
+        if (stillPath.startsWith("/")) "https://image.tmdb.org/t/p/$tmdbSize$stillPath" else stillPath
 }
 
+@Immutable
 data class TvTitleDetail(
     val media: TvMedia,
     val imdbId: String = "",
+    val imdbRating: Double = 0.0,
+    val rottenTomatoesRating: Int = -1,
     val runtimeMinutes: Int = 0,
     val seasons: List<Int> = emptyList(),
     val cast: List<TvPerson> = emptyList(),
     val recommendations: List<TvMedia> = emptyList(),
 )
 
+@Immutable
 data class TvSubtitleOption(
     val id: String,
     val languageCode: String,
@@ -94,6 +151,7 @@ data class TvSubtitleOption(
     val downloadToken: String,
 )
 
+@Immutable
 data class TvSkipSegment(
     val isOutro: Boolean,
     val startMs: Long,

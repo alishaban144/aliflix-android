@@ -3,11 +3,12 @@ package com.aliflix.tv.ui
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.widget.ImageView
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -15,8 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -31,11 +33,10 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 /**
- * Netflix-modern minimal TV pairing screen.
+ * Lightweight static-gradient TV pairing screen (zero infinite GPU animations, zero shadowElevation).
  * Preserves exact accessibility/View hooks for TvHandoffTest:
- * - ImageView contentDescription = "Aliflix TV pairing QR code" (native-resolution ALIFLIX2: bitmap)
+ * - ImageView contentDescription = "Aliflix TV pairing QR code"
  * - PIN View contentDescription = "Pairing code <6digits>"
- * Zero descriptive prose paragraphs.
  */
 @Composable
 fun TvPairingScreen(
@@ -43,28 +44,29 @@ fun TvPairingScreen(
     pin: String,
     statusLabel: String?,
     onBrowseGuest: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
 ) {
-    val qrBitmap = remember(qrPayload) { renderQrBitmap(qrPayload, 520) }
-    val glow = rememberInfiniteTransition(label = "pair-glow")
-    val pulse by glow.animateFloat(
-        initialValue = 0.20f,
-        targetValue = 0.36f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "pair-alpha",
-    )
+    val qrBitmap = remember(qrPayload) { renderQrBitmap(qrPayload, 480) }
+    val continueFocus = remember { FocusRequester() }
+
+    LaunchedEffect(onBrowseGuest != null) {
+        if (onBrowseGuest != null) {
+            kotlinx.coroutines.delay(60)
+            runCatching { continueFocus.requestFocus() }
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(TvPalette.Background),
     ) {
-        // Subtle ambient obsidian-violet radial wash.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        colors = listOf(TvPalette.AccentPrimary.copy(alpha = pulse), TvPalette.Background),
+                        colors = listOf(TvPalette.AccentPrimary.copy(alpha = 0.24f), TvPalette.Background),
                         radius = 900f,
                     ),
                 ),
@@ -88,12 +90,12 @@ fun TvPairingScreen(
                         painter = painterResource(R.drawable.aliflix_logo),
                         contentDescription = null,
                         tint = TvPalette.AccentFocus,
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(36.dp),
                     )
                     Text(
                         text = "ALIFLIX TV",
                         color = TvPalette.ContentPrimary,
-                        fontSize = 30.sp,
+                        fontSize = 28.sp,
                         fontWeight = FontWeight.Black,
                         letterSpacing = 2.5.sp,
                     )
@@ -106,11 +108,10 @@ fun TvPairingScreen(
                     Text(
                         text = "Link TV",
                         color = TvPalette.ContentPrimary,
-                        fontSize = 44.sp,
+                        fontSize = 42.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
-                // PIN digit tiles with exact Android View contentDescription for TvHandoffTest.
                 AndroidView(
                     factory = { ctx ->
                         android.widget.TextView(ctx).apply {
@@ -128,8 +129,8 @@ fun TvPairingScreen(
                         tv.contentDescription = "Pairing code $pin"
                     },
                     modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvPalette.SurfaceElevated.copy(alpha = 0.92f))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(TvPalette.SurfaceElevated)
                         .padding(horizontal = 28.dp, vertical = 18.dp)
                         .semantics { contentDescription = "Pairing code $pin" },
                 )
@@ -141,18 +142,33 @@ fun TvPairingScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                if (onBrowseGuest != null) {
-                    Spacer(Modifier.height(8.dp))
-                    TvPillButton(label = "Continue", onClick = onBrowseGuest)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(top = 6.dp).focusGroup(),
+                ) {
+                    if (onBrowseGuest != null) {
+                        TvActionButton(
+                            label = "Continue",
+                            primary = true,
+                            onClick = onBrowseGuest,
+                            modifier = Modifier.focusRequester(continueFocus),
+                        )
+                    }
+                    if (onOpenSettings != null) {
+                        TvActionButton(
+                            label = "Settings",
+                            icon = Icons.Rounded.Settings,
+                            onClick = onOpenSettings,
+                        )
+                    }
                 }
             }
 
-            // Native-resolution QR card with crisp quiet zone.
             Box(
                 modifier = Modifier
-                    .size(340.dp)
-                    .graphicsLayer { shadowElevation = 24f; shape = RoundedCornerShape(28.dp); clip = true }
-                    .background(androidx.compose.ui.graphics.Color.White, RoundedCornerShape(28.dp))
+                    .size(336.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(androidx.compose.ui.graphics.Color.White)
                     .padding(18.dp),
                 contentAlignment = Alignment.Center,
             ) {

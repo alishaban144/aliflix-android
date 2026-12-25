@@ -77,6 +77,8 @@ class TvCatalogClient(private val context: Context) {
         TvTitleDetail(
             media = resolved,
             imdbId = json.optString("imdbId"),
+            imdbRating = json.optDouble("imdbRating", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
+            rottenTomatoesRating = json.optInt("rottenTomatoesRating", -1),
             runtimeMinutes = json.optInt("runtimeMinutes"),
             seasons = seasons.ifEmpty { if (resolved.type == TvMediaType.TV) listOf(1) else emptyList() },
             cast = json.optJSONArray("cast").mapObjects { o ->
@@ -86,6 +88,18 @@ class TvCatalogClient(private val context: Context) {
             },
             recommendations = json.optJSONArray("recommendations").mapObjects(::parseMedia),
         )
+    }
+
+    suspend fun personCredits(personId: Int): TvPersonCredits = withContext(Dispatchers.IO) {
+        val json = JSONObject(get("$baseUrl/v3/people/$personId/credits"))
+        val p = json.optJSONObject("person")
+        val person = TvPerson(
+            id = p?.optInt("tmdbId", personId) ?: personId,
+            name = p?.optString("name").orEmpty(),
+            profilePath = p?.optString("profilePath").orEmpty(),
+        )
+        val results = json.optJSONArray("results").mapObjects(::parseMedia)
+        TvPersonCredits(person, results)
     }
 
     suspend fun episodes(tvId: Int, season: Int): List<TvEpisode> = withContext(Dispatchers.IO) {

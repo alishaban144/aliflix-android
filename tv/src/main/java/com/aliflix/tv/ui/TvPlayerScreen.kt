@@ -5,6 +5,7 @@ package com.aliflix.tv.ui
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,15 +35,8 @@ import com.aliflix.tvlink.TvEpisodeRef
 import kotlinx.coroutines.delay
 
 /**
- * Brand-new Netflix-modern Compose TV Player HUD wrapping Media3 PlayerView +
- * TvExternalCaptions. Supports:
- * - Animated top/bottom translucent chrome
- * - D-pad seek controls (-15s, Play/Pause, +15s)
- * - Standalone "Sync subtitles" button (works with phone closed/locked/unlinked!)
- * - Online Worker subtitle picker drawer
- * - In-player Episodes drawer
- * - Skip Intro pill
- * - Netflix-style progressing "Next Episode" countdown + auto-play overlay
+ * 10-foot Netflix-modern Compose TV Player HUD wrapping Media3 PlayerView + TvExternalCaptions.
+ * All buttons use single-node TvActionButton / TvCardSurface so DPAD_CENTER works reliably everywhere.
  */
 @Composable
 fun TvPlayerScreen(
@@ -55,6 +49,8 @@ fun TvPlayerScreen(
     positionMs: Long,
     durationMs: Long,
     controlsVisible: Boolean,
+    drawerOpen: String?,
+    onDrawerChange: (String?) -> Unit,
     syncStatus: String?,
     syncBusy: Boolean,
     hasCaptions: Boolean,
@@ -67,7 +63,7 @@ fun TvPlayerScreen(
     currentEpisodeNumber: Int,
     subtitleOptions: List<TvSubtitleOption>,
     loadingSubtitles: Boolean,
-    onToggleControls: () -> Unit,
+    onNextOverlayVisibleChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
     onPlayPause: () -> Unit,
     onSeekBy: (Long) -> Unit,
@@ -80,12 +76,12 @@ fun TvPlayerScreen(
     onPickEpisode: (TvEpisode) -> Unit,
     onUserActivity: () -> Unit,
 ) {
-    var drawer by remember { mutableStateOf<String?>(null) } // "subs" | "episodes" | null
     var nextDismissed by remember(title, currentSeason, currentEpisodeNumber) { mutableStateOf(false) }
     var nextAdvanced by remember(title, currentSeason, currentEpisodeNumber) { mutableStateOf(false) }
-    var countdownMs by remember(title, currentSeason, currentEpisodeNumber) { mutableStateOf(0L) }
+    var countdownMs by remember(title, currentSeason, currentEpisodeNumber) { mutableLongStateOf(0L) }
     val syncFocus = remember { FocusRequester() }
     val playFocus = remember { FocusRequester() }
+    val drawerCloseFocus = remember { FocusRequester() }
 
     val nextWindowStart = remember(durationMs, outroStartMs) {
         if (durationMs <= 0L) null
@@ -96,8 +92,12 @@ fun TvPlayerScreen(
         }
     }
     val inNextWindow = nextEpisode != null && (isEnded || (nextWindowStart != null && positionMs >= nextWindowStart))
-    val showNext = inNextWindow && !nextDismissed && !nextAdvanced && drawer == null
+    val showNext = inNextWindow && !nextDismissed && !nextAdvanced && drawerOpen == null
     val countdownTotal = if (isEnded) 3_000L else 10_000L
+
+    LaunchedEffect(showNext) {
+        onNextOverlayVisibleChanged(showNext)
+    }
 
     LaunchedEffect(inNextWindow) {
         if (!inNextWindow) countdownMs = 0L
@@ -121,8 +121,12 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(controlsVisible, drawer) {
-        if (controlsVisible && drawer == null) {
+    LaunchedEffect(controlsVisible, drawerOpen) {
+        if (drawerOpen != null) {
+            delay(40)
+            runCatching { drawerCloseFocus.requestFocus() }
+        } else if (controlsVisible) {
+            delay(40)
             runCatching {
                 if (hasCaptions) syncFocus.requestFocus() else playFocus.requestFocus()
             }
@@ -142,39 +146,35 @@ fun TvPlayerScreen(
             )
         }
 
-        // Skip Intro pill
-        AnimatedVisibility(
-            visible = showSkipIntro && !showNext && drawer == null,
-            enter = fadeIn(tween(180)) + slideInHorizontally { it / 3 },
-            exit = fadeOut(tween(150)),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = TvPalette.SafeMargin, bottom = if (controlsVisible) 180.dp else 56.dp),
-        ) {
-            TvPillButton(label = "Skip Intro", icon = Icons.Rounded.SkipNext, primary = true, onClick = onSkipIntro)
-        }
-
-        // Persistent small sync status badge while syncing or right after sync
-        AnimatedVisibility(
-            visible = !syncStatus.isNullOrBlank() && !controlsVisible,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(240)),
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = TvPalette.SafeMargin),
-        ) {
+        if (showSkipIntro && !showNext && drawerOpen == null) {
             Box(
-                Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(TvPalette.SurfaceElevated.copy(alpha = 0.9f))
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = TvPalette.SafeMargin, bottom = if (controlsVisible) 180.dp else 56.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (syncBusy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = TvPalette.AccentFocus)
-                    Text(syncStatus.orEmpty(), color = TvPalette.ContentPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
+                TvActionButton(label = "Skip Intro", icon = Icons.Rounded.SkipNext, primary = true, onClick = onSkipIntro)
             }
         }
 
-        // Netflix-style Next Episode progressing countdown overlay
+        AnimatedVisibility(
+            visible = !syncStatus.isNullOrBlank() && !controlsVisible,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(200)),
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = TvPalette.SafeMargin),
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TvPalette.SurfaceElevated.copy(alpha = 0.92f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (syncBusy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = TvPalette.AccentFocus)
+                Text(syncStatus.orEmpty(), color = TvPalette.ContentPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
         TvNextEpisodeOverlay(
             visible = showNext,
             episode = nextEpisode,
@@ -190,11 +190,10 @@ fun TvPlayerScreen(
             modifier = Modifier.align(Alignment.BottomEnd),
         )
 
-        // Animated translucent HUD chrome
         AnimatedVisibility(
-            visible = controlsVisible && drawer == null,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
+            visible = controlsVisible && drawerOpen == null,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(150)),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
@@ -211,16 +210,15 @@ fun TvPlayerScreen(
                         ),
                     ),
             ) {
-                // Top bar
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .padding(horizontal = TvPalette.SafeMargin, vertical = 32.dp),
+                        .padding(horizontal = TvPalette.SafeMargin, vertical = 30.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    TvPillButton(label = "Back", icon = Icons.AutoMirrored.Rounded.ArrowBack, onClick = onBack)
+                    TvActionButton(label = "Back", icon = Icons.AutoMirrored.Rounded.ArrowBack, onClick = onBack)
                     Column(Modifier.weight(1f)) {
                         Text(title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!subtitleBadge.isNullOrBlank()) {
@@ -228,65 +226,55 @@ fun TvPlayerScreen(
                         }
                     }
                     if (!syncStatus.isNullOrBlank()) {
-                        TvMetaChip(syncStatus, if (syncBusy) TvPalette.AccentFocus else TvPalette.Success)
+                        Text(
+                            syncStatus,
+                            color = if (syncBusy) TvPalette.AccentFocus else TvPalette.Success,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
 
-                // Bottom controls + seek bar
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .padding(horizontal = TvPalette.SafeMargin, vertical = 36.dp),
+                        .padding(horizontal = TvPalette.SafeMargin, vertical = 34.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(formatClock(positionMs), color = TvPalette.ContentPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color.White.copy(alpha = 0.25f)),
-                        ) {
-                            Box(
-                                Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(fraction)
-                                    .background(TvPalette.AccentFocus),
-                            )
-                        }
-                        Text(formatClock(durationMs), color = TvPalette.ContentSecondary, fontSize = 13.sp)
-                    }
+                    TvSeekBarRow(positionMs = positionMs, durationMs = durationMs)
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TvPillButton(label = "−15 s", icon = Icons.Rounded.FastRewind, onClick = { onUserActivity(); onSeekBy(-15_000L) })
-                        TvPillButton(
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.focusGroup(),
+                    ) {
+                        TvActionButton(label = "−15 s", icon = Icons.Rounded.FastRewind, onClick = { onUserActivity(); onSeekBy(-15_000L) })
+                        TvActionButton(
                             label = if (isPlaying) "Pause" else "Play",
                             icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             primary = true,
                             onClick = { onUserActivity(); onPlayPause() },
                             modifier = Modifier.focusRequester(playFocus),
                         )
-                        TvPillButton(label = "+15 s", icon = Icons.Rounded.FastForward, onClick = { onUserActivity(); onSeekBy(15_000L) })
+                        TvActionButton(label = "+15 s", icon = Icons.Rounded.FastForward, onClick = { onUserActivity(); onSeekBy(15_000L) })
                         Spacer(Modifier.weight(1f))
-                        TvPillButton(
+                        TvActionButton(
                             label = if (syncBusy) "Syncing…" else "Sync subtitles",
                             icon = Icons.Rounded.Sync,
                             onClick = { onUserActivity(); onSyncSubtitles() },
                             modifier = Modifier.focusRequester(syncFocus),
                         )
-                        TvPillButton(
+                        TvActionButton(
                             label = "Subtitles",
                             icon = Icons.Rounded.Subtitles,
-                            onClick = { onUserActivity(); onOpenSubtitles(); drawer = "subs" },
+                            onClick = { onUserActivity(); onOpenSubtitles(); onDrawerChange("subs") },
                         )
                         if (episodes.isNotEmpty()) {
-                            TvPillButton(
+                            TvActionButton(
                                 label = "Episodes",
                                 icon = Icons.AutoMirrored.Rounded.List,
-                                onClick = { onUserActivity(); drawer = "episodes" },
+                                onClick = { onUserActivity(); onDrawerChange("episodes") },
                             )
                         }
                     }
@@ -294,47 +282,52 @@ fun TvPlayerScreen(
             }
         }
 
-        // Slide-in Subtitles / Episodes drawer
-        AnimatedVisibility(
-            visible = drawer != null,
-            enter = fadeIn(tween(180)) + slideInHorizontally { it / 2 },
-            exit = fadeOut(tween(150)) + slideOutHorizontally { it / 2 },
-            modifier = Modifier.align(Alignment.CenterEnd),
-        ) {
+        if (drawerOpen != null) {
             Column(
                 modifier = Modifier
+                    .align(Alignment.CenterEnd)
                     .width(420.dp)
                     .fillMaxHeight()
                     .background(TvPalette.SurfacePrimary.copy(alpha = 0.96f))
-                    .padding(28.dp),
+                    .padding(28.dp)
+                    .focusGroup(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text(
-                        if (drawer == "subs") "Subtitles" else "Episodes",
+                        if (drawerOpen == "subs") "Subtitles" else "Episodes",
                         color = TvPalette.ContentPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    TvPillButton(label = "Close", icon = Icons.Rounded.Close, onClick = { drawer = null })
+                    TvActionButton(
+                        label = "Close",
+                        icon = Icons.Rounded.Close,
+                        onClick = { onDrawerChange(null) },
+                        modifier = Modifier.focusRequester(drawerCloseFocus),
+                    )
                 }
-                if (drawer == "subs") {
+                if (drawerOpen == "subs") {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvPillButton(label = "Sync subtitles", icon = Icons.Rounded.Sync, primary = true, onClick = { onSyncSubtitles(); drawer = null })
-                        TvPillButton(label = "Off", onClick = { onDisableSubtitles(); drawer = null })
+                        TvActionButton(label = "Sync subtitles", icon = Icons.Rounded.Sync, primary = true, onClick = { onSyncSubtitles(); onDrawerChange(null) })
+                        TvActionButton(label = "Off", onClick = { onDisableSubtitles(); onDrawerChange(null) })
                     }
                     if (loadingSubtitles) {
                         Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = TvPalette.AccentFocus)
                         }
                     } else {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
                             items(subtitleOptions, key = { it.id }) { opt ->
-                                TvFocusableSurface(
-                                    onClick = { onPickSubtitle(opt); drawer = null },
+                                TvCardSurface(
+                                    onClick = { onPickSubtitle(opt); onDrawerChange(null) },
                                     containerColor = TvPalette.SurfaceSecondary,
-                                    shape = RoundedCornerShape(12.dp),
-                                    focusedScale = 1.03f,
+                                    shape = RoundedCornerShape(10.dp),
+                                    focusedScale = 1.02f,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -357,14 +350,14 @@ fun TvPlayerScreen(
                         }
                     }
                 } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
                         items(episodes, key = { "dr:${it.season}:${it.number}" }) { ep ->
                             val current = ep.season == currentSeason && ep.number == currentEpisodeNumber
-                            TvFocusableSurface(
-                                onClick = { onPickEpisode(ep); drawer = null },
+                            TvCardSurface(
+                                onClick = { onPickEpisode(ep); onDrawerChange(null) },
                                 containerColor = if (current) TvPalette.AccentContainer else TvPalette.SurfaceSecondary,
-                                shape = RoundedCornerShape(12.dp),
-                                focusedScale = 1.03f,
+                                shape = RoundedCornerShape(10.dp),
+                                focusedScale = 1.02f,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -377,6 +370,29 @@ fun TvPlayerScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TvSeekBarRow(positionMs: Long, durationMs: Long) {
+    val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(formatClock(positionMs), color = TvPalette.ContentPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Box(
+            Modifier
+                .weight(1f)
+                .height(5.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White.copy(alpha = 0.25f)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fraction)
+                    .background(TvPalette.AccentFocus),
+            )
+        }
+        Text(formatClock(durationMs), color = TvPalette.ContentSecondary, fontSize = 13.sp)
     }
 }
 

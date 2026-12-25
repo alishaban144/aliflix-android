@@ -100,4 +100,60 @@ class TvProtocolTest {
             writeTvFrame(DataOutputStream(ByteArrayOutputStream()), JSONObject().put("large", "a".repeat(8 * 1024 * 1024)))
         }
     }
+
+    @Test fun syncPayloadRoundTripsExtendedFieldsAndLegacyJson() {
+        val entry = TvLibraryEntry(
+            id = 155,
+            type = "movie",
+            title = "The Dark Knight",
+            posterPath = "/p.jpg",
+            backdropPath = "/b.jpg",
+            year = "2008",
+            rating = 8.5,
+            originalLanguage = "en",
+            genres = listOf("Action", "Crime"),
+            lastPlayedAt = 1_700_000_000_000L,
+        )
+        val prefs = TvSyncedPreferences(
+            subtitleLanguage = "ar",
+            subtitleSize = 28f,
+            subtitleOpacity = 0.5f,
+            lowQuality = true,
+            playNextEpisode = false,
+            autoSubtitles = false,
+            playbackSpeed = 1.25f,
+            boostAudio = true,
+            preferredProvider = "FLIXER",
+            updatedAt = 1_700_000_001_000L,
+        )
+        val payload = TvSyncPayload(
+            myList = listOf(entry),
+            recent = listOf(entry),
+            progress = listOf(TvProgressEntry("movie:155", 12_000L, 90_000L, 1_700_000_002_000L)),
+            preferences = prefs,
+            syncedAt = 1_700_000_003_000L,
+        )
+        val parsed = TvSyncPayload.parse(payload.json())
+        assertEquals(payload, parsed)
+
+        val legacyJson = JSONObject("""
+            {
+              "myList": [{"id": 550, "type": "movie", "title": "Fight Club"}],
+              "favorites": [],
+              "recent": [{"id": 550, "type": "movie", "title": "Fight Club"}],
+              "progress": [],
+              "preferences": {"subtitleLanguage": "de", "playbackSpeed": 9.0}
+            }
+        """.trimIndent())
+        val legacy = TvSyncPayload.parse(legacyJson)
+        assertEquals("Fight Club", legacy.myList.single().title)
+        assertEquals("", legacy.myList.single().originalLanguage)
+        assertTrue(legacy.myList.single().genres.isEmpty())
+        assertEquals(0L, legacy.myList.single().lastPlayedAt)
+        assertEquals("de", legacy.preferences.subtitleLanguage)
+        assertEquals(1.0f, legacy.preferences.playbackSpeed, 0.001f)
+        assertFalse(legacy.preferences.boostAudio)
+        assertEquals("", legacy.preferences.preferredProvider)
+        assertEquals(0L, legacy.syncedAt)
+    }
 }
