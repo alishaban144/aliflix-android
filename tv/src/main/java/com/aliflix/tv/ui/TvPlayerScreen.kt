@@ -63,6 +63,8 @@ fun TvPlayerScreen(
     currentEpisodeNumber: Int,
     subtitleOptions: List<TvSubtitleOption>,
     loadingSubtitles: Boolean,
+    playbackError: String? = null,
+    onRetryPlayback: () -> Unit = {},
     onNextOverlayVisibleChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
     onPlayPause: () -> Unit,
@@ -82,6 +84,7 @@ fun TvPlayerScreen(
     val syncFocus = remember { FocusRequester() }
     val playFocus = remember { FocusRequester() }
     val drawerCloseFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
 
     val nextWindowStart = remember(durationMs, outroStartMs) {
         if (durationMs <= 0L) null
@@ -121,6 +124,13 @@ fun TvPlayerScreen(
         }
     }
 
+    LaunchedEffect(playbackError) {
+        if (playbackError != null) {
+            delay(50)
+            runCatching { retryFocus.requestFocus() }
+        }
+    }
+
     LaunchedEffect(controlsVisible, drawerOpen) {
         if (drawerOpen != null) {
             delay(40)
@@ -139,11 +149,45 @@ fun TvPlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        if (buffering && !controlsVisible) {
+        if (buffering && !controlsVisible && playbackError == null) {
             CircularProgressIndicator(
                 color = TvPalette.AccentFocus,
                 modifier = Modifier.align(Alignment.Center).size(42.dp),
             )
+        }
+
+        if (playbackError != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(TvPalette.SurfaceElevated.copy(alpha = 0.96f))
+                    .padding(horizontal = 36.dp, vertical = 28.dp)
+                    .focusGroup(),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = playbackError,
+                    color = TvPalette.ContentPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvActionButton(
+                        label = "Retry",
+                        icon = Icons.Rounded.Refresh,
+                        primary = true,
+                        onClick = onRetryPlayback,
+                        modifier = Modifier.focusRequester(retryFocus),
+                    )
+                    TvActionButton(
+                        label = "Back",
+                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                        onClick = onBack,
+                    )
+                }
+            }
         }
 
         if (showSkipIntro && !showNext && drawerOpen == null) {

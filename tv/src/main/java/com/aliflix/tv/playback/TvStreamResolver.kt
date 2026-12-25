@@ -106,10 +106,11 @@ class TvStreamResolver(private val context: Context) {
                 if (found != null) result.complete(found)
             }
 
-            // Lanes 1..N: staggered WebView sniffing with a 1.5s head start for the HTTP lane.
+            // Lanes 1..N: staggered WebView sniffing (longer head start on constrained TVs to avoid WebView RAM pressure).
+            val headStartMs = if (profile.isConstrainedTv) 2_800L else 1_500L
             val webJobs = orderedWeb.mapIndexed { index, candidate ->
                 async {
-                    delay(1_500L + (index * 1_100L).coerceAtMost(2_200L))
+                    delay(headStartMs + (index * 1_100L).coerceAtMost(2_200L))
                     if (result.isCompleted) return@async
                     webGate.withPermit {
                         if (result.isCompleted) return@withPermit
@@ -323,9 +324,10 @@ class TvStreamResolver(private val context: Context) {
                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                             }
                             if (isHlsUrl(url) && !found.isCompleted) {
-                                val ref = req.requestHeaders?.entries
+                                val rawRef = req.requestHeaders?.entries
                                     ?.firstOrNull { it.key.equals("Referer", true) }?.value
                                     ?: candidate.referer
+                                val ref = if (candidate.referer.contains("flixer.gd")) "https://flixer.gd/" else rawRef
                                 val ua = view?.settings?.userAgentString.orEmpty()
                                 val cookie = runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
                                 found.complete(
@@ -373,7 +375,8 @@ class TvStreamResolver(private val context: Context) {
         val lower = raw.lowercase()
         if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
         val path = lower.substringBefore('?').substringBefore('#')
-        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".mp4") || path.endsWith(".js") || path.endsWith(".css")) return false
+        if (listOf(".ts", ".m4s", ".mp4", ".js", ".css", ".vtt", ".srt", ".ass", ".png", ".jpg", ".webp").any { path.endsWith(it) }) return false
+        if (listOf("/sub/", "/subs/", "/subtitle", "/captions", "audio_only", "audio-only", "video_only", "iframe").any { it in lower }) return false
         return path.endsWith(".m3u8") ||
             path.endsWith("/master") ||
             lower.contains(".m3u8?") ||

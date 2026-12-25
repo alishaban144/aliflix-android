@@ -156,9 +156,12 @@ fun TvHomeScreen(
     onPlay: (TvMedia) -> Unit,
     onOpenDetail: (TvMedia) -> Unit,
     onToggleMyList: (TvMedia) -> Unit,
+    onRetryHome: () -> Unit = {},
 ) {
     var filter by remember { mutableStateOf("All") }
     val heroFocusFlow = remember { MutableStateFlow<TvMedia?>(null) }
+    val heroVisible by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+    val retryFocus = remember { FocusRequester() }
 
     val defaultHero = remember(feed, library.recent) {
         library.recent.firstOrNull() ?: feed?.hero?.firstOrNull()
@@ -216,6 +219,13 @@ fun TvHomeScreen(
         }
     }
 
+    LaunchedEffect(loading, feed == null, recentlyPlayed.isEmpty()) {
+        if (!loading && feed == null && recentlyPlayed.isEmpty()) {
+            kotlinx.coroutines.delay(60)
+            runCatching { retryFocus.requestFocus() }
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
         // Isolated debounced hero backdrop — never recomposes LazyColumn or any LazyRow!
         TvHeroBackdropLayer(
@@ -228,6 +238,32 @@ fun TvHomeScreen(
         if (loading && feed == null && recentlyPlayed.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = TvPalette.AccentFocus)
+            }
+            return@Box
+        }
+
+        if (!loading && feed == null && recentlyPlayed.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "Unavailable",
+                    color = TvPalette.ContentSecondary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TvActionButton(
+                    label = "Retry",
+                    icon = Icons.Rounded.Refresh,
+                    primary = true,
+                    onClick = onRetryHome,
+                    modifier = Modifier
+                        .focusRequester(retryFocus)
+                        .focusRequester(contentFocusRequester)
+                        .focusProperties { up = navFocusRequester },
+                )
             }
             return@Box
         }
@@ -283,7 +319,7 @@ fun TvHomeScreen(
                                     profile = profile,
                                     progress = fraction,
                                     badge = badge,
-                                    onFocused = { heroFocusFlow.value = media },
+                                    onFocused = { if (heroVisible) heroFocusFlow.value = media },
                                     onClick = { onOpenDetail(media) },
                                 )
                             }
@@ -311,7 +347,7 @@ fun TvHomeScreen(
                                 media = media,
                                 profile = profile,
                                 rank = if (rail.ranked && index < 10) index + 1 else null,
-                                onFocused = { heroFocusFlow.value = media },
+                                onFocused = { if (heroVisible) heroFocusFlow.value = media },
                                 onClick = { onOpenDetail(media) },
                             )
                         }
@@ -338,6 +374,8 @@ private fun TvHeroBackdropLayer(
         widthDp = if (profile.isConstrainedTv) 780.dp else 1280.dp,
         heightDp = if (profile.isConstrainedTv) 440.dp else 720.dp,
         crossfade = !profile.isConstrainedTv,
+        maxWidthPx = if (profile.isConstrainedTv) 780 else 1280,
+        maxHeightPx = if (profile.isConstrainedTv) 440 else 720,
     )
 
     Box(modifier) {
@@ -469,6 +507,8 @@ fun TvPosterCard(
         url = media.posterUrl(profile.posterTmdbSize),
         widthDp = cardW,
         heightDp = cardH,
+        maxWidthPx = if (profile.isConstrainedTv) 185 else 342,
+        maxHeightPx = if (profile.isConstrainedTv) 278 else 513,
     )
     TvCardSurface(
         onClick = onClick,
@@ -565,6 +605,8 @@ fun TvRecentCard(
         url = media.landscapeUrl(profile.landscapeTmdbSize),
         widthDp = cardW,
         heightDp = cardH,
+        maxWidthPx = if (profile.isConstrainedTv) 300 else 500,
+        maxHeightPx = if (profile.isConstrainedTv) 169 else 281,
     )
     TvCardSurface(
         onClick = onClick,

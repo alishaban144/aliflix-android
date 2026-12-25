@@ -82,12 +82,16 @@ internal fun TvSettingsScreen(
             TvSettingsSectionHeader("Update")
         }
         item(key = "update_primary") {
-            val statusText = buildString {
-                append("v${BuildConfig.VERSION_NAME}")
-                if (updateUi.detail.isNotBlank() && !updateUi.detail.contains(BuildConfig.VERSION_NAME)) {
-                    append("  ·  ${updateUi.detail}")
-                }
-                append("  ·  ${updateUi.action}")
+            val cleanedDetail = updateUi.detail
+                .replace(" · ${BuildConfig.VERSION_NAME}", "")
+                .replace("${BuildConfig.VERSION_NAME} · ", "")
+                .replace(BuildConfig.VERSION_NAME, "")
+                .trim()
+            val statusText = when {
+                updateUi.busy && cleanedDetail.isNotBlank() -> "${updateUi.action}  ·  $cleanedDetail"
+                updateUi.busy -> updateUi.action
+                cleanedDetail.isNotBlank() -> "v${BuildConfig.VERSION_NAME}  ·  $cleanedDetail"
+                else -> "v${BuildConfig.VERSION_NAME}  ·  ${updateUi.action}"
             }
             val updateAvailable = updateUi.action.startsWith("Update") || updateUi.action.startsWith("Install")
             TvSettingRow(
@@ -95,8 +99,8 @@ internal fun TvSettingsScreen(
                 value = statusText,
                 icon = Icons.Rounded.SystemUpdate,
                 accentValue = updateAvailable || updateUi.busy,
-                enabled = !updateUi.busy,
-                onClick = onActivateUpdate,
+                enabled = true,
+                onClick = { if (!updateUi.busy) onActivateUpdate() },
                 modifier = Modifier
                     .widthIn(max = 780.dp)
                     .focusRequester(contentFocusRequester)

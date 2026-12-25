@@ -27,6 +27,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -139,6 +140,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private var durationMs by mutableLongStateOf(0L)
     private var syncStatus by mutableStateOf<String?>(null)
     private var syncBusy by mutableStateOf(false)
+    private var playbackError by mutableStateOf<String?>(null)
+    private var lastPlayRequest: (() -> Unit)? = null
     private var subtitleOptions by mutableStateOf<List<TvSubtitleOption>>(emptyList())
     private var loadingSubtitles by mutableStateOf(false)
     private var hideControlsRunnable: Runnable? = null
@@ -258,10 +261,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 val homeListState = rememberLazyListState()
                 val hasUpdate = updateUi.action.startsWith("Update") || updateUi.action.startsWith("Install")
 
-                // Return to top smoothly when pressing Back from deep in Home.
+                // Return to top immediately when pressing Back from deep in Home so contentFocus stays attached.
                 LaunchedEffect(navBarFocused, activeTab, overlayStack.isEmpty()) {
                     if (navBarFocused && activeTab == TvNavTab.HOME && overlayStack.isEmpty() && homeListState.firstVisibleItemIndex > 0) {
-                        homeListState.animateScrollToItem(0)
+                        homeListState.scrollToItem(0)
                     }
                 }
 
@@ -340,6 +343,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                                 onPlay = { m -> startStandaloneMedia(m) },
                                                 onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
                                                 onToggleMyList = { m -> libraryStore.toggleMyList(m) },
+                                                onRetryHome = { loadHome() },
                                             )
                                             TvNavTab.SEARCH -> TvSearchScreen(
                                                 catalog = catalog,
@@ -429,6 +433,14 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                 currentEpisodeNumber = activeEpisodeNumber,
                                 subtitleOptions = subtitleOptions,
                                 loadingSubtitles = loadingSubtitles,
+                                playbackError = playbackError,
+                                onRetryPlayback = {
+                                    playbackError = null
+                                    val retry = lastPlayRequest
+                                    val pb = currentPlayback
+                                    if (retry != null) retry()
+                                    else if (pb != null) startExoPlayer(pb, playWhenReady = true)
+                                },
                                 onNextOverlayVisibleChanged = { nextOverlayVisible = it },
                                 onBack = { exitPlayer() },
                                 onPlayPause = {
@@ -505,6 +517,13 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_BACKGROUND) {
+            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        }
+    }
+
     override fun onDestroy() {
         stopPlayerTicker()
         resolveJob?.cancel()
@@ -522,7 +541,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU -> {
-                    if (!controlsVisible && playerDrawer == null && !nextOverlayVisible) {
+                    if (!controlsVisible && playerDrawer == null && !nextOverlayVisible && playbackError == null) {
                         showControls()
                         return true
                     }
@@ -736,6 +755,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         restart: Boolean = false,
     ) {
         resolveJob?.cancel()
+        playbackError = null
+        lastPlayRequest = { startStandaloneMedia(media, season, episode, episodeTitle, episodeList, restart) }
         val saved = if (media.type == TvMediaType.TV && season > 0 && episode > 0) {
             libraryStore.progressForEpisode(media, season, episode)
         } else libraryStore.progressFor(media)
@@ -785,7 +806,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             )
             if (resolved == null) {
                 buffering = false
-                syncStatus = "Stream unavailable"
+                syncStatus = null
+                playbackError = "Stream unavailable"
                 return@launch
             }
             val (_, basePlayback) = resolved
@@ -826,28 +848,48 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     private fun startExoPlayer(payload: TvPlayback, playWhenReady: Boolean) {
         releasePlayer()
+        if (deviceProfile.isConstrainedTv) {
+            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+        }
+        playbackError = null
         lastSavedProgressSec = -1L
         speechBuffer.reset()
-        val player = ExoPlayer.Builder(this, LightweightSpeechRenderersFactory(this, speechBuffer)).build().apply {
-            setMediaSource(payload.mediaSource(this@TvActivity))
-            setPlaybackSpeed(payload.speed)
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_READY && activeHandoffId != null && !handoffStarted) {
-                        handoffState = "ready"
-                    } else if (playbackState == Player.STATE_ENDED && activeHandoffId != null) {
-                        handoffState = "ended"
-                    }
-                }
-                override fun onPlayerError(error: PlaybackException) {
-                    if (activeHandoffId != null) handoffState = "error"
-                    syncStatus = "Playback error"
-                }
-            })
-            if (payload.positionMs > 0L) seekTo(payload.positionMs)
-            this.playWhenReady = playWhenReady
-            prepare()
+        val trackSelector = DefaultTrackSelector(this).apply {
+            val dm = resources.displayMetrics
+            val paramsBuilder = buildUponParameters()
+            if (payload.lowQuality) {
+                paramsBuilder.setMaxVideoSize(854, 480)
+            } else if (deviceProfile.isConstrainedTv) {
+                val maxW = maxOf(dm.widthPixels, dm.heightPixels).coerceAtMost(1280)
+                val maxH = minOf(dm.widthPixels, dm.heightPixels).coerceAtMost(720)
+                paramsBuilder.setMaxVideoSize(maxW, maxH)
+            }
+            setParameters(paramsBuilder)
         }
+        val player = ExoPlayer.Builder(this, LightweightSpeechRenderersFactory(this, speechBuffer))
+            .setTrackSelector(trackSelector)
+            .build().apply {
+                setMediaSource(payload.mediaSource(this@TvActivity))
+                setPlaybackSpeed(payload.speed)
+                addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY && activeHandoffId != null && !handoffStarted) {
+                            handoffState = "ready"
+                        } else if (playbackState == Player.STATE_ENDED && activeHandoffId != null) {
+                            handoffState = "ended"
+                        }
+                    }
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (activeHandoffId != null) handoffState = "error"
+                        buffering = false
+                        syncStatus = null
+                        playbackError = "Playback error"
+                    }
+                })
+                if (payload.positionMs > 0L) seekTo(payload.positionMs)
+                this.playWhenReady = playWhenReady
+                prepare()
+            }
         if (payload.boostAudio) {
             runCatching {
                 loudnessEnhancer = LoudnessEnhancer(player.audioSessionId).apply {
@@ -888,6 +930,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         handoffStarted = false
         syncStatus = null
         syncBusy = false
+        playbackError = null
+        lastPlayRequest = null
         controlsVisible = false
         playerDrawer = null
         nextOverlayVisible = false

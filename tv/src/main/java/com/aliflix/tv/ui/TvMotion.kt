@@ -51,11 +51,13 @@ fun rememberTvImageRequest(
     widthDp: Dp,
     heightDp: Dp,
     crossfade: Boolean = false,
+    maxWidthPx: Int = Int.MAX_VALUE,
+    maxHeightPx: Int = Int.MAX_VALUE,
 ): ImageRequest {
     val context = LocalContext.current
     val density = LocalDensity.current
-    val wPx = with(density) { widthDp.roundToPx().coerceAtLeast(1) }
-    val hPx = with(density) { heightDp.roundToPx().coerceAtLeast(1) }
+    val wPx = with(density) { widthDp.roundToPx().coerceIn(1, maxWidthPx.coerceAtLeast(1)) }
+    val hPx = with(density) { heightDp.roundToPx().coerceIn(1, maxHeightPx.coerceAtLeast(1)) }
     return remember(url, wPx, hPx, crossfade) {
         ImageRequest.Builder(context)
             .data(url.ifBlank { null })

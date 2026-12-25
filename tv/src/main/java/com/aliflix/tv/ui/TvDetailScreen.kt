@@ -93,6 +93,8 @@ fun TvDetailScreen(
         url = active.heroUrl(profile.heroTmdbSize),
         widthDp = if (profile.isConstrainedTv) 780.dp else 1280.dp,
         heightDp = if (profile.isConstrainedTv) 440.dp else 720.dp,
+        maxWidthPx = if (profile.isConstrainedTv) 780 else 1280,
+        maxHeightPx = if (profile.isConstrainedTv) 440 else 720,
     )
     val resumable = savedProgress != null &&
         savedProgress.durationMs > 0L &&
@@ -328,6 +330,8 @@ private fun TvEpisodeCard(
         url = episode.stillUrl(profile.landscapeTmdbSize).ifBlank { fallbackUrl },
         widthDp = w,
         heightDp = h,
+        maxWidthPx = if (profile.isConstrainedTv) 300 else 500,
+        maxHeightPx = if (profile.isConstrainedTv) 169 else 281,
     )
     TvCardSurface(
         onClick = onClick,

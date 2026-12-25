@@ -14,7 +14,9 @@ import com.aliflix.app.data.PlaybackProgress
 import com.aliflix.app.model.Media
 import com.aliflix.app.model.MediaType
 import com.aliflix.app.player.PreferredVideoQuality
+import android.content.SharedPreferences
 import com.aliflix.tvlink.TvClient
+import com.aliflix.tvlink.TvDiscoveryClient
 import com.aliflix.tvlink.TvEndpoint
 import com.aliflix.tvlink.TvLibraryEntry
 import com.aliflix.tvlink.TvProgressEntry
@@ -179,11 +181,17 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
     @Volatile private var lastPushedHash: String? = null
     @Volatile private var backoffMs: Long = 0L
     @Volatile private var nextAllowedAttemptAt: Long = 0L
+    private val subtitleChoiceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        backoffMs = 0L
+        nextAllowedAttemptAt = 0L
+        triggers.tryEmit(false)
+    }
 
     init {
         registerForegroundHook()
         observeStores()
         observeSyncTriggers()
+        startPeriodicForegroundSync()
         triggers.tryEmit(false)
     }
 
@@ -227,6 +235,12 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
             }
         }
         scope.launch {
+            runCatching {
+                app.getSharedPreferences("native-subtitle-choice", Context.MODE_PRIVATE)
+                    .registerOnSharedPreferenceChangeListener(subtitleChoiceListener)
+            }
+        }
+        scope.launch {
             val accountServices = runCatching { app.accountServices }.getOrNull() ?: return@launch
             merge(
                 accountServices.accountRepository.state.drop(1),
@@ -236,6 +250,17 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     backoffMs = 0L
                     nextAllowedAttemptAt = 0L
                     triggers.tryEmit(true)
+                }
+            }
+        }
+    }
+
+    private fun startPeriodicForegroundSync() {
+        scope.launch {
+            while (true) {
+                delay(30_000L)
+                if (startedActivities.get() > 0) {
+                    triggers.tryEmit(false)
                 }
             }
         }
@@ -323,6 +348,30 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     nextAllowedAttemptAt = 0L
                 }
             } catch (_: IOException) {
+                // Self-heal DHCP IP changes by discovering the matching pinned TV fingerprint on LAN.
+                val rediscovered = runCatching {
+                    TvDiscoveryClient.discover(timeoutMs = 1_200)
+                        .firstOrNull { it.fingerprint == endpoint.fingerprint }
+                }.getOrNull()
+                if (rediscovered != null && (rediscovered.address != endpoint.address || rediscovered.port != endpoint.port)) {
+                    val updated = endpoint.copy(address = rediscovered.address, port = rediscovered.port)
+                    runCatching { store.save(updated) }
+                    lastPushedEndpoint = "${updated.address}:${updated.port}:${updated.fingerprint}"
+                    lastPushedHash = null
+                    backoffMs = 0L
+                    nextAllowedAttemptAt = 0L
+                    runCatching {
+                        val outgoing = buildPayload(app)
+                        val reply = TvClient.exchange(
+                            updated,
+                            tvCommand("sync-state", updated.secret).put("state", outgoing.json()),
+                        )
+                        if (reply.optString("state") == "accepted") {
+                            lastPushedHash = TvBackgroundSyncMerge.payloadFingerprint(outgoing)
+                        }
+                    }
+                    return@withLock
+                }
                 backoffMs = when {
                     backoffMs <= 0L -> 15_000L
                     backoffMs < 30_000L -> 30_000L
