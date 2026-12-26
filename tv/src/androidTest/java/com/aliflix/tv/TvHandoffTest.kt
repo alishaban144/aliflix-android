@@ -297,8 +297,8 @@ class TvHandoffTest {
                 remote(KeyEvent.KEYCODE_DPAD_CENTER)
                 var decoded = false
                 await(42_000) {
-                    for (label in listOf("CineJoy", "Flixer", "Atlantic", "Movy", "ArrowTV", "Moviepire")) {
-                        assertNull(findNodeByText(label))
+                    for (label in listOf("CineJoy", "Flixer", "Atlantic", "Movy", "ArrowTV", "Moviepire", "Filmo", "AniWorld", "Miruro", "HiMovies", "CineGo")) {
+                        assertNull("Provider name leaked during loading: $label", findNodeByText(label))
                     }
                     scenario.onActivity {
                         val player = findPlayer(it.window.decorView)?.player
@@ -312,6 +312,290 @@ class TvHandoffTest {
             }
         }
         assertTrue("No decoded frame for $failed", failed.isEmpty())
+    }
+
+    @Test fun realLifeUxAndPlayerAudit() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("realLifeAudit") == "true")
+        val ctx = instrumentation.targetContext
+        val shotDir = java.io.File(ctx.filesDir, "tv_audit").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        fun saveShot(name: String) {
+            val bitmap = instrumentation.uiAutomation.takeScreenshot() ?: return
+            try {
+                java.io.File(shotDir, "$name.png").outputStream().use { out ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                }
+                android.util.Log.i("TvAuditShot", "saved $name.png")
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        fun findNodeContaining(text: String): AccessibilityNodeInfo? {
+            val automation = instrumentation.uiAutomation
+            if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache()
+            fun walk(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                if (node == null) return null
+                val t = node.text?.toString()
+                val d = node.contentDescription?.toString()
+                if ((t != null && t.contains(text, ignoreCase = true)) || (d != null && d.contains(text, ignoreCase = true))) {
+                    return node
+                }
+                for (i in 0 until node.childCount) walk(node.getChild(i))?.let { return it }
+                return null
+            }
+            return walk(automation.rootInActiveWindow)
+        }
+        fun clickNode(text: String, exact: Boolean = true): Boolean {
+            val target = (if (exact) findNodeByText(text) else findNodeContaining(text)) ?: return false
+            var cur: AccessibilityNodeInfo? = target
+            while (cur != null) {
+                if (cur.isClickable) return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                cur = cur.parent
+            }
+            return false
+        }
+        fun assertNoProviderLeak() {
+            for (label in listOf("CineJoy", "Flixer", "Atlantic", "Movy", "ArrowTV", "Moviepire", "Filmo", "AniWorld", "Miruro", "HiMovies", "CineGo")) {
+                assertNull("Provider name leaked during loading: $label", findNodeByText(label))
+            }
+        }
+
+        // 1. Visual verification of updated Home top frame & 4-col Language Picker
+        ctx.getSharedPreferences("tv-link", 0).edit().clear().putBoolean("guestMode", true).commit()
+        ctx.filesDir.resolve("tv-library.json").delete()
+        ActivityScenario.launch(TvActivity::class.java).use {
+            await(25_000) { findNodeByText("Trending this week") != null }
+            SystemClock.sleep(800)
+            saveShot("02_home_top")
+            assertTrue("Click Settings tab", clickNode("Settings"))
+            await(8_000) { findNodeByText("App Update") != null }
+            for (i in 0 until 7) {
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                SystemClock.sleep(120)
+            }
+            assertTrue("Open Language picker", clickNode("Language"))
+            await(8_000) { findNodeByText("Arabic") != null && findNodeByText("Korean") != null }
+            SystemClock.sleep(300)
+            saveShot("11_settings_language_picker")
+            remote(KeyEvent.KEYCODE_BACK)
+        }
+
+        // 2. Diverse non-generic live title matrix: Foreign movie, Anime TV, Indian movie
+        val matrix = listOf(
+            TvLibraryEntry(670, "movie", "Oldboy", year = "2003", originalLanguage = "ko"),
+            TvLibraryEntry(88803, "tv", "Vinland Saga", year = "2019", originalLanguage = "ja", genres = listOf("Animation", "Action & Adventure")),
+            TvLibraryEntry(579974, "movie", "RRR", year = "2022", originalLanguage = "te"),
+        )
+        for (entry in matrix) {
+            seedHome(entry)
+            ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+                await(15_000) { findNodeByText("Play") != null && findNodeByText(entry.title) != null }
+                SystemClock.sleep(400)
+                val start = SystemClock.elapsedRealtime()
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                var decoded = false
+                await(42_000) {
+                    assertNoProviderLeak()
+                    scenario.onActivity {
+                        val p = findPlayer(it.window.decorView)?.player
+                        decoded = p?.isPlaying == true && p.videoSize.width > 0 && p.currentPosition > 250
+                    }
+                    decoded || findNodeByText("Retry") != null
+                }
+                android.util.Log.i("TvAuditTitle", "${entry.title} decoded=$decoded elapsedMs=${SystemClock.elapsedRealtime() - start}")
+                remote(KeyEvent.KEYCODE_BACK)
+            }
+        }
+
+        // 3. Full real-life Dark (German audio, multi-season) UX & every Player button tree
+        ctx.getSharedPreferences("tv-link", 0).edit().clear().putBoolean("guestMode", true).commit()
+        ctx.filesDir.resolve("tv-library.json").delete()
+        ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+            await(25_000) { findNodeByText("Search") != null }
+            assertTrue("Open Search", clickNode("Search"))
+            await(8_000) { findNodeByText("Space") != null }
+            listOf(KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_K).forEach {
+                instrumentation.sendKeyDownUpSync(it)
+                SystemClock.sleep(80)
+            }
+            await(12_000) { findNodeByText("Dark") != null }
+            assertTrue("Open Dark detail", clickNode("Dark"))
+            await(12_000) { findNodeContaining("Season 1") != null && findNodeContaining("Play S1") != null }
+            SystemClock.sleep(900)
+            saveShot("05_detail_dark")
+
+            // Cast -> Person credits -> Back
+            if (findNodeByText("Louis Hofmann") != null) {
+                if (clickNode("Louis Hofmann")) {
+                    await(10_000) { findNodeByText("Back") != null }
+                    SystemClock.sleep(800)
+                    saveShot("06_person_credits")
+                    remote(KeyEvent.KEYCODE_BACK)
+                    await(8_000) { findNodeContaining("Play S1") != null }
+                }
+            }
+
+            // Play Dark S1 E1 -> loading slate (zero provider names!) -> playing frame
+            val playStart = SystemClock.elapsedRealtime()
+            assertTrue("Click Play S1 E1", clickNode("Play S1", exact = false))
+            SystemClock.sleep(700)
+            assertNoProviderLeak()
+            saveShot("12_loading_slate")
+
+            var darkDecoded = false
+            await(45_000) {
+                assertNoProviderLeak()
+                scenario.onActivity {
+                    val p = findPlayer(it.window.decorView)?.player
+                    darkDecoded = p?.isPlaying == true && p.videoSize.width > 0 && p.currentPosition > 250
+                }
+                darkDecoded || findNodeByText("Retry") != null
+            }
+            android.util.Log.i("TvAuditTitle", "Dark S1E1 decoded=$darkDecoded elapsedMs=${SystemClock.elapsedRealtime() - playStart}")
+            assertTrue("Dark S1E1 must decode live video", darkDecoded)
+            SystemClock.sleep(600)
+            saveShot("13_playing_dark")
+
+            // Hidden trickplay mini seekbar
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+            SystemClock.sleep(350)
+            saveShot("14_trickplay")
+            SystemClock.sleep(1_400)
+
+            // Controls HUD
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            await(8_000) { findNodeByText("Subtitles") != null && findNodeByText("Playback") != null }
+            SystemClock.sleep(250)
+            saveShot("13b_player_hud")
+
+            // Subtitles drawer + Language Picker -> Arabic
+            assertTrue("Open Subtitles drawer", clickNode("Subtitles"))
+            await(8_000) { findNodeByText("Language") != null }
+            SystemClock.sleep(400)
+            saveShot("15_subtitles_drawer")
+            assertTrue("Open Language picker in player", clickNode("Language"))
+            await(8_000) { findNodeByText("Arabic") != null }
+            SystemClock.sleep(250)
+            saveShot("15b_player_lang_picker")
+            assertTrue("Select Arabic", clickNode("Arabic"))
+            SystemClock.sleep(2_800)
+            saveShot("15c_arabic_subs_list")
+            // Pick first online Arabic subtitle (match release name containing "Dark.")
+            val arNode = findNodeContaining("Dark.S01E01") ?: findNodeContaining("Dark.2026")
+            if (arNode != null) {
+                var c: AccessibilityNodeInfo? = arNode
+                while (c != null && !c.isClickable) c = c.parent
+                c?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                SystemClock.sleep(3_000)
+                saveShot("15d_arabic_rtl_caption")
+                // Trigger Sync subtitles if captions active
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                SystemClock.sleep(350)
+                if (clickNode("Sync subtitles")) {
+                    val syncStart = SystemClock.elapsedRealtime()
+                    var seenResult = ""
+                    val deadline = syncStart + 10_000L
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        if (findNodeByText("Synced") != null) { seenResult = "Synced"; break }
+                        if (findNodeByText("Retry") != null) { seenResult = "Retry"; break }
+                        Thread.sleep(200)
+                    }
+                    android.util.Log.i("TvAuditSync", "result=$seenResult elapsedMs=${SystemClock.elapsedRealtime() - syncStart}")
+                    saveShot("15e_after_sync")
+                    SystemClock.sleep(400)
+                }
+            } else {
+                remote(KeyEvent.KEYCODE_BACK)
+            }
+
+            // Playback drawer + Picture/Boost/Switch Source
+            fun ensureHudOpen() {
+                if (findNodeByText("Playback") != null) return
+                var tries = 0
+                val deadline = SystemClock.elapsedRealtime() + 10_000L
+                while (findNodeByText("Playback") == null && SystemClock.elapsedRealtime() < deadline) {
+                    if (findNodeByText("Close") != null) {
+                        remote(KeyEvent.KEYCODE_BACK)
+                    } else if (tries % 2 == 0) {
+                        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_MENU)
+                    } else {
+                        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                    }
+                    tries++
+                    SystemClock.sleep(500)
+                }
+                if (findNodeByText("Playback") == null) {
+                    val labels = mutableListOf<String>()
+                    fun dump(n: AccessibilityNodeInfo?) {
+                        if (n == null || labels.size >= 25) return
+                        n.text?.toString()?.takeIf { it.isNotBlank() }?.let { labels += it }
+                        n.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { labels += "cd:$it" }
+                        for (i in 0 until n.childCount) dump(n.getChild(i))
+                    }
+                    dump(instrumentation.uiAutomation.rootInActiveWindow)
+                    android.util.Log.w("TvAuditHud", "Playback node missing after $tries tries; labels=$labels")
+                }
+            }
+            ensureHudOpen()
+            assertTrue("Open Playback drawer", clickNode("Playback"))
+            await(8_000) { findNodeByText("Switch Source") != null && findNodeContaining("Quality") != null }
+            SystemClock.sleep(300)
+            saveShot("16_playback_drawer")
+            clickNode("Picture")
+            clickNode("Audio Boost")
+            remote(KeyEvent.KEYCODE_BACK)
+            SystemClock.sleep(300)
+
+            // Episodes drawer S1 -> S2
+            ensureHudOpen()
+            if (clickNode("Episodes")) {
+                await(8_000) { findNodeByText("S1") != null }
+                SystemClock.sleep(300)
+                saveShot("17_episodes_drawer_s1")
+                if (clickNode("S2")) {
+                    SystemClock.sleep(1_500)
+                    saveShot("17_episodes_drawer_s2")
+                }
+                remote(KeyEvent.KEYCODE_BACK)
+            }
+
+            // Switch Source verification (non-crashing recovery)
+            ensureHudOpen()
+            if (clickNode("Playback")) {
+                await(6_000) { findNodeByText("Switch Source") != null }
+                clickNode("Switch Source")
+                SystemClock.sleep(1_500)
+                await(25_000) {
+                    var ready = false
+                    scenario.onActivity {
+                        val p = findPlayer(it.window.decorView)?.player
+                        ready = p?.isPlaying == true && p.videoSize.width > 0
+                    }
+                    ready || findNodeByText("Retry") != null
+                }
+            }
+
+            // Exit player -> My Space -> Item Actions overlay
+            repeat(3) {
+                if (findNodeByText("My Space") == null) remote(KeyEvent.KEYCODE_BACK)
+            }
+            if (findNodeByText("My Space") != null) {
+                clickNode("My Space")
+                await(8_000) { findNodeByText("Recently Played") != null }
+                SystemClock.sleep(600)
+                if (findNodeByText("Dark") != null) {
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                    SystemClock.sleep(200)
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_MENU)
+                    SystemClock.sleep(400)
+                    saveShot("09_myspace_actions")
+                } else {
+                    saveShot("09_myspace_actions")
+                }
+            }
+        }
     }
 
     private fun decodeQrRaw(): String {

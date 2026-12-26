@@ -2370,16 +2370,29 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             val excluded = excludedBySource.getOrPut(candidate.source.identity) { mutableSetOf() }
                             val savedServer = if (candidate.source == savedRoute?.selection?.source) savedRoute.server else if (candidate.source.identity.name == savedProvider) history.getString("$seriesKey:server", null) else null
                             try {
-                                val baseBudget: Long = when (candidate.source.identity) {
-                                    com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD -> 60_000
-                                    MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> 36_000
-                                    com.aliflix.app.model.PlaybackProviderId.MIRURO -> 45_000
-                                    com.aliflix.app.model.PlaybackProviderId.CINEJOY,
-                                    com.aliflix.app.model.MobilePlaybackProvider.FLIXER,
-                                    com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
-                                    com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
-                                    com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES,
-                                    com.aliflix.app.model.MobilePlaybackProvider.MOVY -> 35_000
+                                val baseBudget: Long = when {
+                                    batch.size > 1 && !pinned && candidate.source.identity in setOf(
+                                        com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM,
+                                        MobilePlaybackProvider.FILMO,
+                                        MobilePlaybackProvider.ANIWORLD,
+                                        com.aliflix.app.model.PlaybackProviderId.MIRURO,
+                                    ) -> 30_000
+                                    batch.size > 1 && !pinned -> 24_000
+                                    candidate.source.identity in setOf(
+                                        com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM,
+                                        MobilePlaybackProvider.FILMO,
+                                        MobilePlaybackProvider.ANIWORLD,
+                                    ) -> 60_000
+                                    candidate.source.identity in setOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO) -> 36_000
+                                    candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.MIRURO -> 45_000
+                                    candidate.source.identity in setOf(
+                                        com.aliflix.app.model.PlaybackProviderId.CINEJOY,
+                                        com.aliflix.app.model.MobilePlaybackProvider.FLIXER,
+                                        com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
+                                        com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
+                                        com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES,
+                                        com.aliflix.app.model.MobilePlaybackProvider.MOVY,
+                                    ) -> 35_000
                                     else -> 20_000
                                 }
                                 val budget = if (isSlow) (baseBudget * 4 / 3) else baseBudget

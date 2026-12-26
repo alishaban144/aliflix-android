@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package com.aliflix.tv.ui
 
 import android.graphics.Bitmap
@@ -8,25 +10,40 @@ import com.aliflix.tv.TvDeviceProfile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +54,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.request.ImageRequest
 import coil.size.Precision
+
+/** Provided once at root in TvActivity so cards never query ActivityManager repeatedly. */
+val LocalTvDeviceProfile = staticCompositionLocalOf<TvDeviceProfile?> { null }
+
+@Composable
+fun rememberReducedTvMotion(): Boolean =
+    (LocalTvDeviceProfile.current ?: TvDeviceProfile.get(LocalContext.current)).isConstrainedTv
 
 /**
  * Explicitly sized RGB_565 Coil request so weak Mali/low-RAM TV GPUs decode
@@ -83,32 +107,56 @@ fun TvCardSurface(
     focusedRingColor: Color = TvPalette.ContentPrimary,
     containerColor: Color = TvPalette.SurfacePrimary,
     onFocused: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
-    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
+    val reduced = rememberReducedTvMotion()
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.97f
-            focused -> focusedScale
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = if (reduced) 0 else 120),
-        label = "tv-card-scale",
-    )
+    val targetScale = when {
+        pressed -> 0.97f
+        focused -> if (reduced) minOf(focusedScale, 1.03f) else focusedScale
+        else -> 1f
+    }
+    val layerModifier = if (reduced) {
+        if (focused || pressed) Modifier.graphicsLayer {
+            scaleX = targetScale
+            scaleY = targetScale
+        } else Modifier
+    } else {
+        val scale by animateFloatAsState(
+            targetValue = targetScale,
+            animationSpec = tween(durationMillis = 115),
+            label = "tv-card-scale",
+        )
+        Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    }
     LaunchedEffect(focused) {
         if (focused) onFocused?.invoke()
+    }
+    val clickModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            interactionSource = interaction,
+            indication = null,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+    } else {
+        Modifier.clickable(
+            interactionSource = interaction,
+            indication = null,
+            onClick = onClick,
+        )
     }
 
     Box(
         modifier = modifier
             .zIndex(if (focused) 2f else 0f)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .then(layerModifier)
             .clip(shape)
             .background(containerColor, shape)
             .border(
@@ -116,11 +164,7 @@ fun TvCardSurface(
                 color = if (focused) focusedRingColor else Color.Transparent,
                 shape = shape,
             )
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick,
-            ),
+            .then(clickModifier),
         content = { content(focused) },
     )
 }
@@ -140,43 +184,64 @@ fun TvActionButton(
     fillProgress: Float? = null,
     onFocused: (() -> Unit)? = null,
 ) {
-    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
+    val reduced = rememberReducedTvMotion()
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.96f
-            focused -> 1.04f
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = if (reduced) 0 else 110),
-        label = "tv-btn-scale",
-    )
-    val bg by animateColorAsState(
-        targetValue = when {
-            destructive && focused -> TvPalette.Error
-            destructive -> TvPalette.Error.copy(alpha = 0.22f)
-            primary && focused -> TvPalette.ContentPrimary
-            primary -> TvPalette.AccentPrimary
-            focused -> TvPalette.ContentPrimary
-            selected -> TvPalette.AccentContainer
-            else -> Color.White.copy(alpha = 0.13f)
-        },
-        animationSpec = tween(if (reduced) 0 else 110),
-        label = "tv-btn-bg",
-    )
-    val fg by animateColorAsState(
-        targetValue = when {
-            destructive && focused -> TvPalette.Background
-            destructive -> TvPalette.Error
-            focused -> TvPalette.Background
-            selected -> TvPalette.AccentFocus
-            else -> TvPalette.ContentPrimary
-        },
-        animationSpec = tween(if (reduced) 0 else 110),
-        label = "tv-btn-fg",
-    )
+    val targetScale = when {
+        pressed -> 0.96f
+        focused -> if (reduced) 1.03f else 1.04f
+        else -> 1f
+    }
+    val targetBg = when {
+        destructive && focused -> TvPalette.Error
+        destructive -> TvPalette.Error.copy(alpha = 0.22f)
+        primary && focused -> TvPalette.ContentPrimary
+        primary -> TvPalette.AccentPrimary
+        focused -> TvPalette.ContentPrimary
+        selected -> TvPalette.AccentContainer
+        else -> Color.White.copy(alpha = 0.13f)
+    }
+    val targetFg = when {
+        destructive && focused -> TvPalette.Background
+        destructive -> TvPalette.Error
+        focused -> TvPalette.Background
+        selected -> TvPalette.AccentFocus
+        else -> TvPalette.ContentPrimary
+    }
+    val layerModifier: Modifier
+    val bg: Color
+    val fg: Color
+    if (reduced) {
+        layerModifier = if (focused || pressed) Modifier.graphicsLayer {
+            scaleX = targetScale
+            scaleY = targetScale
+        } else Modifier
+        bg = targetBg
+        fg = targetFg
+    } else {
+        val animatedScale by animateFloatAsState(
+            targetValue = targetScale,
+            animationSpec = tween(durationMillis = 110),
+            label = "tv-btn-scale",
+        )
+        val animatedBg by animateColorAsState(
+            targetValue = targetBg,
+            animationSpec = tween(110),
+            label = "tv-btn-bg",
+        )
+        val animatedFg by animateColorAsState(
+            targetValue = targetFg,
+            animationSpec = tween(110),
+            label = "tv-btn-fg",
+        )
+        layerModifier = Modifier.graphicsLayer {
+            scaleX = animatedScale
+            scaleY = animatedScale
+        }
+        bg = animatedBg
+        fg = animatedFg
+    }
     val shape = RoundedCornerShape(8.dp)
     LaunchedEffect(focused) {
         if (focused) onFocused?.invoke()
@@ -185,10 +250,7 @@ fun TvActionButton(
     Box(
         modifier = modifier
             .zIndex(if (focused) 2f else 0f)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .then(layerModifier)
             .clip(shape)
             .background(bg, shape)
             .clickable(
@@ -243,25 +305,35 @@ fun TvUnderlineTab(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     badgeDot: Boolean = false,
+    countBadge: Int? = null,
     onFocused: (() -> Unit)? = null,
 ) {
-    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
+    val reduced = rememberReducedTvMotion()
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.96f
-            focused -> 1.04f
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = if (reduced) 0 else 100),
-        label = "tv-tab-scale",
-    )
-    val bg = when {
-        focused -> Color.White.copy(alpha = 0.16f)
-        else -> Color.Transparent
+    val targetScale = when {
+        pressed -> 0.96f
+        focused -> if (reduced) 1.03f else 1.04f
+        else -> 1f
     }
+    val layerModifier = if (reduced) {
+        if (focused || pressed) Modifier.graphicsLayer {
+            scaleX = targetScale
+            scaleY = targetScale
+        } else Modifier
+    } else {
+        val scale by animateFloatAsState(
+            targetValue = targetScale,
+            animationSpec = tween(durationMillis = 100),
+            label = "tv-tab-scale",
+        )
+        Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    }
+    val bg = if (focused) Color.White.copy(alpha = 0.16f) else Color.Transparent
     val fg = when {
         focused -> TvPalette.ContentPrimary
         selected -> TvPalette.ContentPrimary
@@ -274,10 +346,7 @@ fun TvUnderlineTab(
     Column(
         modifier = modifier
             .zIndex(if (focused) 2f else 0f)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .then(layerModifier)
             .clip(RoundedCornerShape(8.dp))
             .background(bg)
             .clickable(
@@ -304,6 +373,21 @@ fun TvUnderlineTab(
                 maxLines = 1,
                 softWrap = false,
             )
+            if (countBadge != null && countBadge > 0) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (focused) Color.White.copy(alpha = 0.22f) else TvPalette.SurfaceSecondary)
+                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = countBadge.toString(),
+                        color = if (selected || focused) TvPalette.ContentPrimary else TvPalette.ContentSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
             if (badgeDot) {
                 Box(
                     Modifier
@@ -324,7 +408,7 @@ fun TvUnderlineTab(
 }
 
 /**
- * Clean full-width focusable TV settings row with zero descriptive prose.
+ * Clean full-width focusable TV settings row with optional Left/Right stepping and zero descriptive prose.
  */
 @Composable
 fun TvSettingRow(
@@ -336,6 +420,7 @@ fun TvSettingRow(
     accentValue: Boolean = false,
     destructive: Boolean = false,
     enabled: Boolean = true,
+    onStep: ((Int) -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -361,10 +446,21 @@ fun TvSettingRow(
         else -> TvPalette.ContentSecondary
     }
     val shape = RoundedCornerShape(10.dp)
+    val stepModifier = if (onStep != null && enabled) {
+        Modifier.onPreviewKeyEvent { ev ->
+            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            when (ev.key) {
+                Key.DirectionLeft -> { onStep(-1); true }
+                Key.DirectionRight -> { onStep(1); true }
+                else -> false
+            }
+        }
+    } else Modifier
 
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .then(stepModifier)
             .clip(shape)
             .background(bg, shape)
             .border(width = if (focused) 2.dp else 0.dp, color = ring, shape = shape)
@@ -392,7 +488,7 @@ fun TvSettingRow(
         )
         if (value.isNotBlank()) {
             Text(
-                text = value,
+                text = if (focused && onStep != null) "◀  $value  ▶" else value,
                 color = valueColor,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -492,6 +588,200 @@ fun TvConfirmOverlay(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+    }
+}
+
+/**
+ * Focus-trapped 3-column 10-foot subtitle language picker (31 languages, zero descriptive text).
+ */
+@Composable
+fun TvLanguagePickerOverlay(
+    selectedCode: String,
+    languages: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val selectedIndex = remember(selectedCode, languages) {
+        languages.indexOfFirst { it.first.equals(selectedCode, true) }.coerceAtLeast(0)
+    }
+    val gridState = rememberLazyGridState()
+    val targetFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+
+    LaunchedEffect(selectedIndex) {
+        runCatching { gridState.scrollToItem(selectedIndex) }
+        kotlinx.coroutines.delay(24)
+        if (!runCatching { targetFocus.requestFocus() }.getOrDefault(false)) {
+            runCatching { closeFocus.requestFocus() }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.80f))
+            .onPreviewKeyEvent {
+                if (it.key == Key.Back && it.type == KeyEventType.KeyDown) {
+                    onDismiss()
+                    true
+                } else false
+            }
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .focusGroup(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(880.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TvPalette.SurfaceElevated)
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 24.dp, vertical = 20.dp)
+                .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Language",
+                    color = TvPalette.ContentPrimary,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                TvActionButton(
+                    label = "Close",
+                    icon = Icons.Rounded.Close,
+                    onClick = onDismiss,
+                    modifier = Modifier.focusRequester(closeFocus),
+                )
+            }
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(4),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                itemsIndexed(languages, key = { _, pair -> pair.first }, contentType = { _, _ -> "lang_cell" }) { idx, (code, name) ->
+                    val isSelected = code.equals(selectedCode, true)
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val shape = RoundedCornerShape(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .clip(shape)
+                            .background(if (focused) TvPalette.SurfacePrimary.copy(alpha = 0.95f) else TvPalette.SurfacePrimary, shape)
+                            .border(
+                                width = if (focused) 2.dp else 0.dp,
+                                color = if (focused) TvPalette.ContentPrimary else Color.Transparent,
+                                shape = shape,
+                            )
+                            .clickable(interactionSource = interaction, indication = null, onClick = { onSelect(code) })
+                            .padding(horizontal = 14.dp)
+                            .then(if (idx == selectedIndex) Modifier.focusRequester(targetFocus) else Modifier),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = name,
+                            color = if (focused || isSelected) TvPalette.ContentPrimary else TvPalette.ContentPrimary.copy(alpha = 0.88f),
+                            fontSize = 14.sp,
+                            fontWeight = if (focused || isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isSelected) {
+                            Text("✓", color = TvPalette.AccentFocus, fontSize = 13.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact focus-trapped quick action menu for My Space items (zero descriptive text).
+ */
+@Composable
+fun TvItemActionsOverlay(
+    title: String,
+    removeLabel: String = "Remove",
+    onPlay: () -> Unit,
+    onOpenDetail: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val playFocus = remember { FocusRequester() }
+    LaunchedEffect(title) {
+        runCatching { playFocus.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.78f))
+            .onPreviewKeyEvent {
+                if (it.key == Key.Back && it.type == KeyEventType.KeyDown) {
+                    onDismiss()
+                    true
+                } else false
+            }
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .focusGroup(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(420.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TvPalette.SurfaceElevated)
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                .padding(24.dp)
+                .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = title,
+                color = TvPalette.ContentPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            TvSettingRow(
+                label = "Play",
+                value = "",
+                icon = Icons.Rounded.PlayArrow,
+                onClick = onPlay,
+                modifier = Modifier.focusRequester(playFocus),
+            )
+            TvSettingRow(
+                label = "More Info",
+                value = "",
+                icon = Icons.Rounded.Info,
+                onClick = onOpenDetail,
+            )
+            TvSettingRow(
+                label = removeLabel,
+                value = "",
+                icon = Icons.Rounded.DeleteOutline,
+                destructive = true,
+                onClick = onRemove,
+            )
+            TvSettingRow(
+                label = "Cancel",
+                value = "",
+                icon = Icons.Rounded.Close,
+                onClick = onDismiss,
+            )
         }
     }
 }

@@ -2,41 +2,57 @@
 
 package com.aliflix.tv.ui
 
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aliflix.tv.TvDeviceProfile
 import com.aliflix.tv.data.TvLibraryState
 import com.aliflix.tv.data.TvMedia
 
-private enum class TvSpaceTab(val label: String) {
+enum class TvSpaceTab(val label: String) {
     RECENT("Recently Played"),
     MY_LIST("My List"),
     FAVORITES("Favorites"),
 }
 
+class TvMySpaceState {
+    var tab by mutableStateOf(TvSpaceTab.RECENT)
+    val gridState = LazyGridState()
+}
+
 @Composable
 fun TvMySpaceScreen(
+    state: TvMySpaceState,
     library: TvLibraryState,
     profile: TvDeviceProfile,
     navFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
     onOpenDetail: (TvMedia) -> Unit,
+    onPlay: (TvMedia) -> Unit = onOpenDetail,
+    onRemoveItem: (TvSpaceTab, TvMedia) -> Unit = { _, _ -> },
+    onRequestClearHistory: () -> Unit = {},
 ) {
-    var tab by rememberSaveable { mutableStateOf(TvSpaceTab.RECENT) }
+    val tab = state.tab
+    var actionTarget by remember { mutableStateOf<TvMedia?>(null) }
     val itemsForTab = remember(library, tab) {
         when (tab) {
             TvSpaceTab.RECENT -> library.recent
@@ -62,54 +78,93 @@ fun TvMySpaceScreen(
     }
 
     LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(60)
-        runCatching { contentFocusRequester.requestFocus() }
+        if (!runCatching { contentFocusRequester.requestFocus() }.getOrDefault(false)) {
+            kotlinx.coroutines.delay(30)
+            runCatching { contentFocusRequester.requestFocus() }
+        }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TvPalette.Background)
-            .padding(horizontal = TvPalette.SafeMargin, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
+        Column(
             modifier = Modifier
-                .focusGroup()
-                .focusProperties { up = navFocusRequester },
+                .fillMaxSize()
+                .padding(horizontal = TvPalette.SafeMargin, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            TvSpaceTab.entries.forEachIndexed { idx, t ->
-                TvUnderlineTab(
-                    label = t.label,
-                    selected = tab == t,
-                    onClick = { tab = t },
-                    modifier = if (idx == 0) Modifier.focusRequester(contentFocusRequester) else Modifier,
-                )
-            }
-        }
-
-        if (itemsForTab.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("Empty", color = TvPalette.ContentTertiary, fontSize = 18.sp)
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(144.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
-                modifier = Modifier.weight(1f).focusGroup(),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusGroup()
+                    .focusProperties { up = navFocusRequester },
             ) {
-                items(itemsForTab, key = TvMedia::key) { media ->
-                    TvPosterCard(
-                        media = media,
-                        profile = profile,
-                        progress = if (tab == TvSpaceTab.RECENT) progressByMedia[media.key] ?: 0f else 0f,
-                        onClick = { onOpenDetail(media) },
+                TvSpaceTab.entries.forEach { t ->
+                    val count = when (t) {
+                        TvSpaceTab.RECENT -> library.recent.size
+                        TvSpaceTab.MY_LIST -> library.myList.size
+                        TvSpaceTab.FAVORITES -> library.favorites.size
+                    }
+                    TvUnderlineTab(
+                        label = t.label,
+                        selected = tab == t,
+                        countBadge = count.takeIf { it > 0 },
+                        onClick = { state.tab = t },
+                        modifier = if (tab == t) Modifier.focusRequester(contentFocusRequester) else Modifier,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (tab == TvSpaceTab.RECENT && itemsForTab.isNotEmpty()) {
+                    TvActionButton(
+                        label = "Clear",
+                        icon = Icons.Rounded.DeleteOutline,
+                        destructive = true,
+                        onClick = onRequestClearHistory,
                     )
                 }
             }
+
+            if (itemsForTab.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text("Empty", color = TvPalette.ContentTertiary, fontSize = 18.sp)
+                }
+            } else {
+                LazyVerticalGrid(
+                    state = state.gridState,
+                    columns = GridCells.Adaptive(144.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
+                    modifier = Modifier.weight(1f).focusGroup(),
+                ) {
+                    items(itemsForTab, key = TvMedia::key, contentType = { "poster_card" }) { media ->
+                        TvPosterCard(
+                            media = media,
+                            profile = profile,
+                            progress = if (tab == TvSpaceTab.RECENT) progressByMedia[media.key] ?: 0f else 0f,
+                            onClick = { onOpenDetail(media) },
+                            onLongClick = { actionTarget = media },
+                            modifier = Modifier.onPreviewKeyEvent { ev ->
+                                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MENU) {
+                                    actionTarget = media
+                                    true
+                                } else false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        actionTarget?.let { target ->
+            TvItemActionsOverlay(
+                title = target.title,
+                removeLabel = "Remove",
+                onPlay = { actionTarget = null; onPlay(target) },
+                onOpenDetail = { actionTarget = null; onOpenDetail(target) },
+                onRemove = { actionTarget = null; onRemoveItem(tab, target) },
+                onDismiss = { actionTarget = null },
+            )
         }
     }
 }

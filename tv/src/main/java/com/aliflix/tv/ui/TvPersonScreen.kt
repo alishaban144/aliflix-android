@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -40,21 +41,26 @@ fun TvPersonScreen(
     var resolvedPerson by remember(person.id) { mutableStateOf(person) }
     var credits by remember(person.id) { mutableStateOf<List<TvMedia>>(emptyList()) }
     var loading by remember(person.id) { mutableStateOf(true) }
+    var failed by remember(person.id) { mutableStateOf(false) }
+    var retry by remember(person.id) { mutableIntStateOf(0) }
     val firstCardFocus = remember(person.id) { FocusRequester() }
     val backFocus = remember(person.id) { FocusRequester() }
 
-    LaunchedEffect(person.id) {
+    LaunchedEffect(person.id, retry) {
         loading = true
-        runCatching { catalog.personCredits(person.id) }.onSuccess { data ->
+        failed = false
+        val data = runCatching { catalog.personCredits(person.id) }.getOrNull()
+        if (data == null) {
+            failed = true
+        } else {
             if (data.person.name.isNotBlank()) resolvedPerson = data.person
             credits = data.results
         }
         loading = false
-        kotlinx.coroutines.delay(60)
-        if (credits.isNotEmpty()) {
-            runCatching { firstCardFocus.requestFocus() }
-        } else {
-            runCatching { backFocus.requestFocus() }
+        val target = if (credits.isNotEmpty()) firstCardFocus else backFocus
+        if (!runCatching { target.requestFocus() }.getOrDefault(false)) {
+            kotlinx.coroutines.delay(30)
+            runCatching { target.requestFocus() }
         }
     }
 
@@ -106,6 +112,15 @@ fun TvPersonScreen(
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = TvPalette.AccentFocus)
             }
+        } else if (failed && credits.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TvActionButton(
+                    label = "Retry",
+                    icon = Icons.Rounded.Refresh,
+                    primary = true,
+                    onClick = { retry++ },
+                )
+            }
         } else if (credits.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text("No titles", color = TvPalette.ContentTertiary, fontSize = 18.sp)
@@ -118,7 +133,7 @@ fun TvPersonScreen(
                 contentPadding = PaddingValues(top = 6.dp, bottom = 48.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                itemsIndexed(credits, key = { _, m -> m.key }) { index, media ->
+                itemsIndexed(credits, key = { _, m -> m.key }, contentType = { _, _ -> "poster_card" }) { index, media ->
                     TvPosterCard(
                         media = media,
                         profile = profile,

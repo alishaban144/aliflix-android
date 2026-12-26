@@ -452,6 +452,7 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     subtitleLanguage = preferredLang,
                     subtitleSize = settings.subtitleFontSizeSp,
                     subtitleOpacity = settings.subtitleBackgroundOpacity,
+                    subtitleOffset = settings.subtitleVerticalOffsetDp,
                     lowQuality = settings.preferredVideoQuality == PreferredVideoQuality.LOW,
                     playNextEpisode = settings.playNextEpisode,
                     autoSubtitles = autoSub,

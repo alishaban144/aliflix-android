@@ -6,8 +6,10 @@ import com.aliflix.app.player.SubtitleCue
 import com.aliflix.tv.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -74,11 +76,38 @@ class TvCatalogClient(private val context: Context) {
                 }.distinct().sorted()
             }.getOrDefault(listOf(1))
         } else emptyList()
+        val imdbId = json.optString("imdbId").ifBlank { resolved.imdbId }
+        var imdbRating = json.optDouble("imdbRating", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        var rtRating = json.optInt("rottenTomatoesRating", -1)
+        if ((imdbRating <= 0.0 || rtRating !in 0..100) && imdbId.matches(Regex("tt\\d{5,12}"))) {
+            runCatching {
+                val body = JSONObject()
+                    .put("imdbId", imdbId)
+                    .put("mediaType", if (resolved.type == TvMediaType.TV) "series" else "movie")
+                    .toString()
+                    .toRequestBody("application/json".toMediaType())
+                val req = Request.Builder()
+                    .url("$baseUrl/v1/metadata/omdb")
+                    .post(body)
+                    .header("Accept", "application/json")
+                    .build()
+                val omdb = JSONObject(http.fetch(req, 256 * 1024).toString(Charsets.UTF_8))
+                if (omdb.optBoolean("found")) {
+                    if (imdbRating <= 0.0) {
+                        imdbRating = omdb.optDouble("imdbRating", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+                    }
+                    if (rtRating !in 0..100) {
+                        val omdbRt = omdb.optInt("rottenTomatoesRating", -1)
+                        if (omdbRt in 0..100) rtRating = omdbRt
+                    }
+                }
+            }
+        }
         TvTitleDetail(
-            media = resolved,
-            imdbId = json.optString("imdbId"),
-            imdbRating = json.optDouble("imdbRating", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
-            rottenTomatoesRating = json.optInt("rottenTomatoesRating", -1),
+            media = resolved.copy(imdbId = imdbId),
+            imdbId = imdbId,
+            imdbRating = imdbRating,
+            rottenTomatoesRating = rtRating,
             runtimeMinutes = json.optInt("runtimeMinutes"),
             seasons = seasons.ifEmpty { if (resolved.type == TvMediaType.TV) listOf(1) else emptyList() },
             cast = json.optJSONArray("cast").mapObjects { o ->

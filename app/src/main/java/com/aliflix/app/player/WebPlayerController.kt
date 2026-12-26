@@ -70,6 +70,7 @@ class WebPlayerController(
     private var nativeStream: JSONObject? = null
     private var nativeStreamReceivedAt = 0L
     private var flixerVideoReady = false
+    @Volatile internal var nativeLoadFailed: Boolean = false
 
     private fun rememberNativeStream(candidate: JSONObject?) {
         if (candidate != null && shouldReplaceNativeStream(nativeStream, candidate)) {
@@ -238,6 +239,7 @@ class WebPlayerController(
         if (loadedKey != defaultKey) {
             nativeStream = null
             flixerVideoReady = false
+            nativeLoadFailed = false
             loadedKey = defaultKey
             pendingSeekSeconds = playbackProgressStore.progressFor(selection)?.takeIf { it.resumeEligible }?.positionSeconds
             latestPositionSeconds = 0.0
@@ -720,6 +722,7 @@ class WebPlayerController(
         view: WebView,
         selection: PlaybackSelection,
     ) {
+        nativeLoadFailed = false
         if (nativePreparation && nativeEmbedUrl != null) {
             if(selection.source.identity in setOf(MobilePlaybackProvider.FILMO,MobilePlaybackProvider.ANIWORLD,MobilePlaybackProvider.SERIENSTREAM)) {
                 // The site's external-player action may forbid framing. Load
@@ -1258,6 +1261,7 @@ class WebPlayerController(
                     error: WebResourceError?,
                 ) {
                     if (request?.isForMainFrame == true) {
+                        if (nativePreparation) nativeLoadFailed = true
                         _loading.value = false
                         _switchingMoviepireServer.value = false
                         view?.alpha = 1f
@@ -1266,10 +1270,21 @@ class WebPlayerController(
                     }
                 }
 
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?,
+                ) {
+                    if (nativePreparation && request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400) {
+                        nativeLoadFailed = true
+                    }
+                }
+
                 override fun onRenderProcessGone(
                     view: WebView?,
                     detail: RenderProcessGoneDetail?,
                 ): Boolean {
+                    if (nativePreparation) nativeLoadFailed = true
                     _loading.value = false
                     _switchingMoviepireServer.value = false
                     pendingServerKey = null

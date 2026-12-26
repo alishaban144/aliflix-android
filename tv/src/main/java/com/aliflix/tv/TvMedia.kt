@@ -9,16 +9,17 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
-import com.aliflix.app.player.CineJoyAudioPlaylistDataSource
-import com.aliflix.app.player.CineJoyFragmentDataSource
-import com.aliflix.app.player.CineJoyManifestDataSource
-import com.aliflix.app.player.HlsPlaylistCompatDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import com.aliflix.app.player.CineJoyAudioPlaylistDataSource
+import com.aliflix.app.player.CineJoyFragmentDataSource
+import com.aliflix.app.player.CineJoyLoadErrorPolicy
+import com.aliflix.app.player.CineJoyManifestDataSource
+import com.aliflix.app.player.HlsPlaylistCompatDataSource
 import com.aliflix.tvlink.TvPlayback
 import com.aliflix.tvlink.TvStream
 import org.json.JSONObject
@@ -27,13 +28,19 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
     val headers = buildMap {
         if (referer.isNotBlank()) {
             put("Referer", referer)
-            val ref = Uri.parse(referer)
-            put("Origin", "${ref.scheme}://${ref.encodedAuthority}")
+            val ref = runCatching { Uri.parse(referer) }.getOrNull()
+            if (ref?.scheme != null && ref.encodedAuthority != null) {
+                put("Origin", "${ref.scheme}://${ref.encodedAuthority}")
+            }
         }
     }
-    val factory = DefaultHttpDataSource.Factory().setUserAgent(userAgent)
-        .setConnectTimeoutMs(5_000).setReadTimeoutMs(9_000).setDefaultRequestProperties(headers)
-    val rules = if (urlRules.isBlank()) JSONObject() else JSONObject(urlRules)
+    val factory = DefaultHttpDataSource.Factory()
+        .setUserAgent(userAgent.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36" })
+        .setConnectTimeoutMs(5_000)
+        .setReadTimeoutMs(9_000)
+        .setAllowCrossProtocolRedirects(true)
+        .setDefaultRequestProperties(headers)
+    val rules = if (urlRules.isBlank()) JSONObject() else runCatching { JSONObject(urlRules) }.getOrDefault(JSONObject())
     val scoped = ResolvingDataSource.Factory(factory) { spec ->
         val raw = spec.uri
         if (rules.length() == 0 && cookie.isBlank()) return@Factory spec
@@ -75,13 +82,17 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
 internal fun TvPlayback.mediaSource(context: Context): MediaSource {
     val item = MediaItem.Builder().setUri(stream.url).setMimeType(stream.mime.ifBlank { null })
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
-    val primary = DefaultMediaSourceFactory(stream.dataSource(context, adaptive = !lowQuality)).createMediaSource(item.build())
+    val primary = DefaultMediaSourceFactory(stream.dataSource(context, adaptive = !lowQuality))
+        .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { stream.referer == "https://cinejoy.pk/" })
+        .createMediaSource(item.build())
     val donor = companion ?: return primary
     val audio = MediaItem.Builder().setUri(donor.url).setMimeType(donor.mime.ifBlank { null })
     if (companionOffsetMs > 0) audio.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
         .setStartPositionMs(companionOffsetMs).build())
-    val companionSource = DefaultMediaSourceFactory(donor.dataSource(context)).createMediaSource(audio.build())
+    val companionSource = DefaultMediaSourceFactory(donor.dataSource(context))
+        .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { donor.referer == "https://cinejoy.pk/" })
+        .createMediaSource(audio.build())
     return MergingMediaSource(true, false,
         FilteringMediaSource(primary, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
-        FilteringMediaSource(companionSource, C.TRACK_TYPE_AUDIO))
+        FilteringMediaSource(companionSource, setOf(C.TRACK_TYPE_AUDIO)))
 }

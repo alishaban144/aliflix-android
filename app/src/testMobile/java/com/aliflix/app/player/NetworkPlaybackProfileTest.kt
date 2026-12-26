@@ -96,7 +96,7 @@ class NetworkPlaybackProfileTest {
         assertTrue(slow.httpReadTimeoutMs > fast.httpReadTimeoutMs)
         assertTrue(slow.validationTimeoutMs > fast.validationTimeoutMs)
         assertTrue(slow.staggerDelayMs > moderate.staggerDelayMs)
-        assertEquals(4, fast.maxRaceParallelism)
+        assertEquals(5, fast.maxRaceParallelism)
         assertEquals(3, fast.maxWebViewResolvers)
         assertTrue(fast.detailPreloadAllowWebView)
         assertFalse(fast.deferBackgroundWarmups)

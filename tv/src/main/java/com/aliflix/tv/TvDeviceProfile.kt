@@ -31,6 +31,7 @@ data class TvDeviceProfile(
             val memoryClass = am?.memoryClass ?: 128
             val cores = Runtime.getRuntime().availableProcessors()
             val constrained = lowRam || memoryClass <= 192 || cores <= 4 || Build.VERSION.SDK_INT <= 30
+            val singleWebView = lowRam || memoryClass <= 128
             return if (constrained) {
                 TvDeviceProfile(
                     isConstrainedTv = true,
@@ -40,7 +41,7 @@ data class TvDeviceProfile(
                     landscapeTmdbSize = "w300",
                     heroTmdbSize = "w780",
                     heroDebounceMs = 300L,
-                    webViewConcurrency = 1,
+                    webViewConcurrency = if (singleWebView) 1 else 2,
                 )
             } else {
                 TvDeviceProfile(

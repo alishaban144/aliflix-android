@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.Brush
@@ -38,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.aliflix.tv.R
 import com.aliflix.tv.TvDeviceProfile
+import com.aliflix.tv.TvUpdateUi
 import com.aliflix.tv.data.TvHomeFeed
 import com.aliflix.tv.data.TvLibraryState
 import com.aliflix.tv.data.TvMedia
@@ -59,7 +61,7 @@ enum class TvNavTab(val label: String) {
  * Wrapped in focusGroup + focusRestorer with explicit downward exit to active screen content.
  */
 @Composable
-fun TvTopNavBar(
+internal fun TvTopNavBar(
     activeTab: TvNavTab,
     isLinked: Boolean,
     hasUpdate: Boolean,
@@ -68,6 +70,8 @@ fun TvTopNavBar(
     onSelectTab: (TvNavTab) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    updateUi: TvUpdateUi = TvUpdateUi(),
+    onActivateUpdate: () -> Unit = {},
 ) {
     Row(
         modifier = modifier
@@ -129,6 +133,23 @@ fun TvTopNavBar(
                     modifier = if (activeTab == tab) Modifier.focusRequester(navFocusRequester) else Modifier,
                 )
             }
+        }
+        val showUpdatePill = updateUi.hasAvailableUpdate ||
+            (updateUi.busy && updateUi.action.startsWith("Downloading"))
+        if (showUpdatePill) {
+            val pillLabel = when {
+                updateUi.busy -> "Downloading ${updateUi.detail}".trim()
+                updateUi.action.startsWith("Install") -> "Install"
+                updateUi.action.startsWith("Retry") -> "Retry"
+                else -> "Update"
+            }
+            TvActionButton(
+                label = pillLabel,
+                icon = Icons.Rounded.SystemUpdate,
+                primary = true,
+                onClick = { if (!updateUi.busy) onActivateUpdate() },
+                modifier = Modifier.padding(end = 16.dp),
+            )
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -196,7 +217,7 @@ fun TvHomeScreen(
     val defaultHero = remember(feed, recentlyPlayed, visibleRails, filter) {
         recentlyPlayed.firstOrNull() ?: feed?.hero?.firstOrNull {
             filter == "All" || (filter == "Movies") == (it.type == TvMediaType.MOVIE)
-        } ?: visibleRails.firstOrNull()?.items?.firstOrNull() ?: library.recent.firstOrNull() ?: feed?.hero?.firstOrNull()
+        } ?: visibleRails.firstOrNull()?.items?.firstOrNull()
     }
     LaunchedEffect(defaultHero, filter) { heroFocusFlow.value = defaultHero }
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -219,12 +240,20 @@ fun TvHomeScreen(
     val heroFocusReady = defaultHero != null
     LaunchedEffect(heroFocusReady) {
         if (heroFocusReady) {
-            kotlinx.coroutines.delay(60)
-            if (selectedKey != null && runCatching { cardFocus.requestFocus() }.getOrDefault(false)) {
+            val focused = if (selectedKey != null && runCatching { cardFocus.requestFocus() }.getOrDefault(false)) {
                 selectedKey = null
+                true
             } else {
                 if (listState.firstVisibleItemIndex > 0) listState.scrollToItem(0)
-                runCatching { contentFocusRequester.requestFocus() }
+                runCatching { contentFocusRequester.requestFocus() }.getOrDefault(false)
+            }
+            if (!focused) {
+                kotlinx.coroutines.delay(30)
+                if (selectedKey != null && runCatching { cardFocus.requestFocus() }.getOrDefault(false)) {
+                    selectedKey = null
+                } else {
+                    runCatching { contentFocusRequester.requestFocus() }
+                }
             }
         }
     }
@@ -282,11 +311,11 @@ fun TvHomeScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 56.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 56.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             if (defaultHero != null) {
-                item(key = "hero") {
+                item(key = "hero", contentType = "hero") {
                     TvHeroHeader(
                         heroFlow = heroFocusFlow,
                         fallback = defaultHero,
@@ -305,7 +334,7 @@ fun TvHomeScreen(
 
             // ROW 1 — ALWAYS Recently Played directly under Hero.
             if (recentlyPlayed.isNotEmpty()) {
-                item(key = "recently_played") {
+                item(key = "recently_played", contentType = "recent_rail") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             "Recently Played",
@@ -317,9 +346,9 @@ fun TvHomeScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.focusGroup(),
+                            modifier = Modifier.focusRestorer().focusGroup(),
                         ) {
-                            items(recentlyPlayed, key = { "rp:${it.key}" }) { media ->
+                            items(recentlyPlayed, key = { "rp:${it.key}" }, contentType = { "recent_card" }) { media ->
                                 val prog = progressByMedia[media.key]
                                 val fraction = prog?.let {
                                     if (it.durationMs > 0L) (it.positionMs.toFloat() / it.durationMs).coerceIn(0f, 1f) else 0f
@@ -340,7 +369,7 @@ fun TvHomeScreen(
                 }
             }
 
-            items(visibleRails, key = { "rail:${it.id}" }) { rail ->
+            items(visibleRails, key = { "rail:${it.id}" }, contentType = { "poster_rail" }) { rail ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         rail.title,
@@ -352,9 +381,13 @@ fun TvHomeScreen(
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.focusGroup(),
+                        modifier = Modifier.focusRestorer().focusGroup(),
                     ) {
-                        itemsIndexed(rail.items, key = { idx, item -> "${rail.id}:${item.key}:$idx" }) { index, media ->
+                        itemsIndexed(
+                            rail.items,
+                            key = { idx, item -> "${rail.id}:${item.key}:$idx" },
+                            contentType = { _, _ -> "poster_card" },
+                        ) { index, media ->
                             TvPosterCard(
                                 media = media,
                                 profile = profile,
@@ -443,8 +476,8 @@ private fun TvHeroHeader(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = TvPalette.SafeMargin)
-            .padding(top = 18.dp, bottom = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(top = 10.dp, bottom = 0.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
             text = hero.title,
@@ -512,7 +545,9 @@ fun TvPosterCard(
     modifier: Modifier = Modifier,
     rank: Int? = null,
     progress: Float = 0f,
+    showTitle: Boolean = true,
     onFocused: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val cardW = 144.dp
     val cardH = 216.dp
@@ -526,6 +561,7 @@ fun TvPosterCard(
     TvCardSurface(
         onClick = onClick,
         onFocused = onFocused,
+        onLongClick = onLongClick,
         containerColor = TvPalette.SurfacePrimary,
         shape = RoundedCornerShape(10.dp),
         modifier = modifier.width(cardW).height(cardH),
@@ -565,28 +601,41 @@ fun TvPosterCard(
                 )
             }
         }
-        if (focused || media.posterPath.isBlank()) {
-            Box(
+        if (showTitle || focused || media.posterPath.isBlank()) {
+            Column(
                 Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            0.45f to Color.Black.copy(alpha = 0.72f),
-                            1.0f to Color.Black.copy(alpha = 0.94f),
+                            1.0f to Color.Black.copy(alpha = if (focused) 0.94f else 0.84f),
                         ),
                     )
                     .padding(horizontal = 9.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     media.title,
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 2,
+                    maxLines = if (focused) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (focused) {
+                    val typeTag = if (media.type == TvMediaType.TV) "Series" else "Movie"
+                    val micro = listOf(media.year, typeTag).filter { it.isNotBlank() }.joinToString(" · ")
+                    if (micro.isNotBlank()) {
+                        Text(
+                            micro,
+                            color = TvPalette.ContentSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
         if (progress > 0f) {

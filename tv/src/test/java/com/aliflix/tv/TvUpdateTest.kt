@@ -34,4 +34,13 @@ class TvUpdateTest {
             }.isFailure)
         }
     }
+
+    @Test fun updateUiActionabilityFlagsMatchState() {
+        assertFalse(TvUpdateUi("Check updates").hasAvailableUpdate)
+        assertFalse(TvUpdateUi("Checking…", busy = true).hasAvailableUpdate)
+        assertFalse(TvUpdateUi("Downloading…", "40%", busy = true).hasAvailableUpdate)
+        assertTrue(TvUpdateUi("Update · 2.2.0", "2.2.0").hasAvailableUpdate)
+        assertTrue(TvUpdateUi("Install update", "Ready").hasAvailableUpdate)
+        assertTrue(TvUpdateUi("Retry download", "Failed").hasAvailableUpdate)
+    }
 }

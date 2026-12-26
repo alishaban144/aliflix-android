@@ -1,14 +1,20 @@
 package com.aliflix.tv
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.app.PendingIntent
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -45,7 +51,10 @@ internal data class TvUpdate(
     }
 }
 
-internal data class TvUpdateUi(val action: String = "Check updates", val detail: String = "", val busy: Boolean = false)
+internal data class TvUpdateUi(val action: String = "Check updates", val detail: String = "", val busy: Boolean = false) {
+    val hasAvailableUpdate: Boolean
+        get() = action.startsWith("Update") || action.startsWith("Install") || action.startsWith("Retry")
+}
 
 /** Downloads only release assets; both the digest and Android signing identity must agree. */
 internal class TvUpdater(
@@ -63,6 +72,9 @@ internal class TvUpdater(
     private var closed = false
     private var permissionPending = false
     private var running = false
+    private var activeSessionId = -1
+    private var installReceiver: BroadcastReceiver? = null
+    private val installAction = "${context.packageName}.TV_UPDATE_INSTALL_RESULT"
     var state = TvUpdateUi(detail = installed.versionName.orEmpty())
         private set
 
@@ -137,14 +149,14 @@ internal class TvUpdater(
         val info = update
         when {
             file != null && info != null -> install(file, launch)
-            info != null -> download(info)
+            info != null -> download(info, autoInstallLaunch = launch)
             else -> check()
         }
     }
 
     private fun destination(info: TvUpdate) = File(folder, "companion-${info.code}.apk")
 
-    private fun download(info: TvUpdate) {
+    private fun download(info: TvUpdate, autoInstallLaunch: ((Intent) -> Unit)? = null) {
         perform("Downloading…", "0%") {
             check(folder.isDirectory || folder.mkdirs())
             val target = destination(info)
@@ -179,7 +191,10 @@ internal class TvUpdater(
                 if (target.exists()) check(target.delete())
                 check(temporary.renameTo(target))
                 folder.listFiles()?.filter { it != target && it.name.endsWith(".apk") }?.forEach { it.delete() }
-                finish(TvUpdateUi("Install update", "Ready")) { ready = target }
+                finish(TvUpdateUi("Install update", "Ready")) {
+                    ready = target
+                    if (autoInstallLaunch != null) install(target, autoInstallLaunch)
+                }
             } finally { temporary.delete() }
         }
     }
@@ -209,19 +224,137 @@ internal class TvUpdater(
         if (!file.isFile) { ready = null; show(TvUpdateUi("Retry download", "Missing")); return }
         if (!manager.canRequestPackageInstalls()) {
             permissionPending = true
-            runCatching {
-                launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
-            }.onFailure {
+            val candidates = listOf(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+                Intent(Settings.ACTION_SECURITY_SETTINGS),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+            )
+            val opened = candidates.any { intent ->
+                runCatching { launch(intent) }.isSuccess
+            }
+            if (!opened) {
                 permissionPending = false
                 show(TvUpdateUi("Install update", "Permission needed"))
             }
             return
         }
+        installViaPackageInstaller(file, launch)
+    }
+
+    private fun installViaPackageInstaller(file: File, launch: (Intent) -> Unit) {
+        if (closed || running) return
+        running = true
+        show(TvUpdateUi("Installing…", "Preparing", true))
+        unregisterInstallReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent == null || closed) return
+                val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    val confirmIntent = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                    if (confirmIntent != null) {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        val launched = runCatching { launch(confirmIntent) }.isSuccess
+                        if (launched) {
+                            running = false
+                            show(TvUpdateUi("Install update", "Confirm"))
+                            return
+                        }
+                    }
+                    unregisterInstallReceiver()
+                    abandonActiveSession()
+                    running = false
+                    installViaFileProvider(file, launch)
+                    return
+                }
+                unregisterInstallReceiver()
+                activeSessionId = -1
+                running = false
+                when (status) {
+                    PackageInstaller.STATUS_SUCCESS -> show(TvUpdateUi(detail = "Installed"))
+                    PackageInstaller.STATUS_FAILURE_ABORTED -> show(TvUpdateUi("Install update", "Ready"))
+                    else -> installViaFileProvider(file, launch)
+                }
+            }
+        }
+        installReceiver = receiver
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                IntentFilter(installAction),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure {
+            installReceiver = null
+            running = false
+            installViaFileProvider(file, launch)
+            return
+        }
+        executor.execute {
+            val installer = manager.packageInstaller
+            var session: PackageInstaller.Session? = null
+            var sessionId = -1
+            try {
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                    setAppPackageName(context.packageName)
+                    setSize(file.length())
+                }
+                sessionId = installer.createSession(params)
+                activeSessionId = sessionId
+                session = installer.openSession(sessionId)
+                session.openWrite("base.apk", 0, file.length()).use { out ->
+                    file.inputStream().buffered().use { input ->
+                        input.copyTo(out, 64 * 1024)
+                    }
+                    session.fsync(out)
+                }
+                val callbackIntent = Intent(installAction).setPackage(context.packageName)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val sender = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags).intentSender
+                session.commit(sender)
+                session.close()
+                session = null
+            } catch (_: Exception) {
+                runCatching { session?.abandon() }
+                runCatching { session?.close() }
+                if (sessionId >= 0) runCatching { installer.abandonSession(sessionId) }
+                activeSessionId = -1
+                main.post {
+                    unregisterInstallReceiver()
+                    running = false
+                    if (!closed) installViaFileProvider(file, launch)
+                }
+            }
+        }
+    }
+
+    private fun installViaFileProvider(file: File, launch: (Intent) -> Unit) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.update-files", file)
         runCatching {
-            launch(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-        }.onFailure { show(TvUpdateUi("Install update", "Failed")) }
+            launch(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onSuccess {
+            show(TvUpdateUi("Install update", "Confirm"))
+        }.onFailure {
+            show(TvUpdateUi("Install update", "Failed"))
+        }
+    }
+
+    private fun unregisterInstallReceiver() {
+        val existing = installReceiver ?: return
+        installReceiver = null
+        runCatching { context.unregisterReceiver(existing) }
+    }
+
+    private fun abandonActiveSession() {
+        val id = activeSessionId
+        activeSessionId = -1
+        if (id >= 0) runCatching { manager.packageInstaller.abandonSession(id) }
     }
 
     fun onResume(launch: (Intent) -> Unit) {
@@ -255,6 +388,8 @@ internal class TvUpdater(
 
     override fun close() {
         closed = true
+        unregisterInstallReceiver()
+        abandonActiveSession()
         executor.shutdownNow()
     }
 }

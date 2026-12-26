@@ -109,10 +109,25 @@ private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = wi
                 TvClient.exchange(target, prepare)
             }.optString("state")
             var pollMs = 200L
+            var pollFailures = 0
             while (state == "preparing") {
                 delay(pollMs)
                 pollMs = (pollMs + 100L).coerceAtMost(500L)
-                state = exchange("status")
+                state = try {
+                    val reply = exchange("status")
+                    pollFailures = 0
+                    reply
+                } catch (error: java.io.IOException) {
+                    pollFailures++
+                    if (pollFailures > 2) throw error
+                    val found = TvDiscoveryClient.discover(timeoutMs = 900)
+                        .firstOrNull { it.fingerprint == endpoint.fingerprint }
+                    if (found != null) {
+                        target = endpoint.copy(address = found.address, port = found.port)
+                    }
+                    delay(300L)
+                    "preparing"
+                }
             }
             when (state) {
                 "unlinked" -> error("TV unlinked")

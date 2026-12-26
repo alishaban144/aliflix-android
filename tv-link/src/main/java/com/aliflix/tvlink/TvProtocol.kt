@@ -380,6 +380,7 @@ data class TvSyncedPreferences(
     val subtitleLanguage: String = "en",
     val subtitleSize: Float = 24f,
     val subtitleOpacity: Float = 0.2f,
+    val subtitleOffset: Int = 0,
     val lowQuality: Boolean = false,
     val playNextEpisode: Boolean = true,
     val autoSubtitles: Boolean = true,
@@ -392,6 +393,7 @@ data class TvSyncedPreferences(
         .put("subtitleLanguage", subtitleLanguage)
         .put("subtitleSize", subtitleSize.toDouble())
         .put("subtitleOpacity", subtitleOpacity.toDouble())
+        .put("subtitleOffset", subtitleOffset.coerceIn(-200, 200))
         .put("lowQuality", lowQuality)
         .put("playNextEpisode", playNextEpisode)
         .put("autoSubtitles", autoSubtitles)
@@ -408,6 +410,7 @@ data class TvSyncedPreferences(
                 subtitleLanguage = j?.optString("subtitleLanguage")?.ifBlank { "en" } ?: "en",
                 subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(12f, 48f) ?: 24f,
                 subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.2f,
+                subtitleOffset = j?.optInt("subtitleOffset", 0)?.coerceIn(-200, 200) ?: 0,
                 lowQuality = j?.optBoolean("lowQuality", false) ?: false,
                 playNextEpisode = j?.optBoolean("playNextEpisode", true) ?: true,
                 autoSubtitles = j?.optBoolean("autoSubtitles", true) ?: true,

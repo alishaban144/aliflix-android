@@ -13,6 +13,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -26,13 +27,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
@@ -58,6 +59,18 @@ private val TV_KEY_CHARS = listOf(
     "4", "5", "6", "7", "8", "9",
 )
 
+/** Hoisted across Detail/Person overlays so Back restores exact query, results, and scroll position. */
+class TvSearchState {
+    var query by mutableStateOf("")
+    var typeFilter by mutableStateOf("all")
+    var lastExecutedQuery by mutableStateOf("")
+    var lastExecutedType by mutableStateOf("all")
+    var items by mutableStateOf<List<TvMedia>>(emptyList())
+    var people by mutableStateOf<List<TvPerson>>(emptyList())
+    var corrected by mutableStateOf<String?>(null)
+    val gridState = LazyGridState()
+}
+
 /**
  * Instant two-pane 10-foot TV Search:
  * Left pane: instant D-pad on-screen keyboard (zero IME trap!) + hardware key passthrough.
@@ -65,6 +78,7 @@ private val TV_KEY_CHARS = listOf(
  */
 @Composable
 fun TvSearchScreen(
+    state: TvSearchState,
     catalog: TvCatalogClient,
     homeFeed: TvHomeFeed?,
     profile: TvDeviceProfile,
@@ -73,37 +87,59 @@ fun TvSearchScreen(
     onOpenDetail: (TvMedia) -> Unit,
     onOpenPerson: (TvPerson) -> Unit,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    var items by remember { mutableStateOf<List<TvMedia>>(emptyList()) }
-    var people by remember { mutableStateOf<List<TvPerson>>(emptyList()) }
-    var corrected by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
 
-    val trendingFallback = remember(homeFeed) {
-        homeFeed?.rails?.flatMap { it.items }?.distinctBy(TvMedia::key)?.take(24).orEmpty()
+    val trendingFallback = remember(homeFeed, state.typeFilter) {
+        homeFeed?.rails?.flatMap { it.items }?.distinctBy(TvMedia::key)
+            ?.filter { m ->
+                when (state.typeFilter) {
+                    "movie" -> m.type == com.aliflix.tv.data.TvMediaType.MOVIE
+                    "tv" -> m.type == com.aliflix.tv.data.TvMediaType.TV
+                    else -> true
+                }
+            }
+            ?.take(24).orEmpty()
     }
 
     LaunchedEffect(Unit) {
-        delay(60)
-        runCatching { contentFocusRequester.requestFocus() }
+        if (!runCatching { contentFocusRequester.requestFocus() }.getOrDefault(false)) {
+            delay(30)
+            runCatching { contentFocusRequester.requestFocus() }
+        }
     }
 
-    LaunchedEffect(query, retry) {
-        val trimmed = query.trim()
+    LaunchedEffect(state.query, state.typeFilter, retry) {
+        val trimmed = state.query.trim()
         failed = false
-        items = emptyList()
-        people = emptyList()
-        corrected = null
-        loading = trimmed.length >= 2
-        if (!loading) return@LaunchedEffect
+        if (trimmed.length < 2) {
+            state.items = emptyList()
+            state.people = emptyList()
+            state.corrected = null
+            state.lastExecutedQuery = ""
+            state.lastExecutedType = state.typeFilter
+            loading = false
+            return@LaunchedEffect
+        }
+        // Skip redundant network refetch when returning from Detail/Person overlay.
+        if (retry == 0 && trimmed == state.lastExecutedQuery && state.typeFilter == state.lastExecutedType &&
+            (state.items.isNotEmpty() || state.people.isNotEmpty())
+        ) {
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
         delay(180)
-        val results = com.aliflix.tv.playback.attemptOrNull { catalog.search(trimmed) }
-        if (results == null) failed = true else {
-            items = results.first
-            people = results.second
-            corrected = results.third
+        val results = com.aliflix.tv.playback.attemptOrNull { catalog.search(trimmed, state.typeFilter) }
+        if (results == null) {
+            failed = true
+        } else {
+            state.items = results.first
+            state.people = results.second
+            state.corrected = results.third
+            state.lastExecutedQuery = trimmed
+            state.lastExecutedType = state.typeFilter
         }
         loading = false
     }
@@ -118,19 +154,19 @@ fun TvSearchScreen(
                 val native = keyEvent.nativeKeyEvent
                 when {
                     native.keyCode == AndroidKeyEvent.KEYCODE_DEL -> {
-                        if (query.isNotEmpty()) {
-                            query = query.dropLast(1)
+                        if (state.query.isNotEmpty()) {
+                            state.query = state.query.dropLast(1)
                             true
                         } else false
                     }
                     native.keyCode == AndroidKeyEvent.KEYCODE_SPACE -> {
-                        if (query.length < 48) query += " "
+                        if (state.query.length < 48) state.query += " "
                         true
                     }
                     native.unicodeChar in 32..126 -> {
                         val ch = native.unicodeChar.toChar()
                         if (ch.isLetterOrDigit() || ch == ' ') {
-                            if (query.length < 48) query += ch
+                            if (state.query.length < 48) state.query += ch
                             true
                         } else false
                     }
@@ -139,7 +175,6 @@ fun TvSearchScreen(
             },
         horizontalArrangement = Arrangement.spacedBy(28.dp),
     ) {
-        // Left pane: query display + TV on-screen keyboard
         Column(
             modifier = Modifier
                 .width(336.dp)
@@ -147,7 +182,6 @@ fun TvSearchScreen(
                 .focusGroup(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Query display box (not an EditText so no system IME steals D-pad focus!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -161,10 +195,10 @@ fun TvSearchScreen(
             ) {
                 Icon(Icons.Rounded.Search, contentDescription = null, tint = TvPalette.AccentFocus, modifier = Modifier.size(20.dp))
                 Text(
-                    text = query.ifEmpty { "Search" },
-                    color = if (query.isEmpty()) TvPalette.ContentTertiary else TvPalette.ContentPrimary,
+                    text = state.query.ifEmpty { "Search" },
+                    color = if (state.query.isEmpty()) TvPalette.ContentTertiary else TvPalette.ContentPrimary,
                     fontSize = 18.sp,
-                    fontWeight = if (query.isEmpty()) FontWeight.Medium else FontWeight.Bold,
+                    fontWeight = if (state.query.isEmpty()) FontWeight.Medium else FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -174,7 +208,6 @@ fun TvSearchScreen(
                 }
             }
 
-            // Utility keys row
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
@@ -184,24 +217,23 @@ fun TvSearchScreen(
                 TvKeyUtilityButton(
                     icon = Icons.Rounded.SpaceBar,
                     label = "Space",
-                    onClick = { if (query.length < 48) query += " " },
+                    onClick = { if (state.query.length < 48) state.query += " " },
                     modifier = Modifier.weight(1.3f),
                 )
                 TvKeyUtilityButton(
                     icon = Icons.AutoMirrored.Rounded.Backspace,
                     label = "Del",
-                    onClick = { if (query.isNotEmpty()) query = query.dropLast(1) },
+                    onClick = { if (state.query.isNotEmpty()) state.query = state.query.dropLast(1) },
                     modifier = Modifier.weight(1f),
                 )
                 TvKeyUtilityButton(
                     icon = Icons.Rounded.Clear,
                     label = "Clear",
-                    onClick = { query = "" },
+                    onClick = { state.query = "" },
                     modifier = Modifier.weight(1f),
                 )
             }
 
-            // 6x6 A-Z / 0-9 keyboard grid (initial focus lands directly on 'A')
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 TV_KEY_CHARS.chunked(6).forEachIndexed { rowIdx, row ->
                     Row(
@@ -212,7 +244,7 @@ fun TvSearchScreen(
                             val isFirstKey = rowIdx == 0 && colIdx == 0
                             TvKeyTile(
                                 label = ch,
-                                onClick = { if (query.length < 48) query += ch.lowercase() },
+                                onClick = { if (state.query.length < 48) state.query += ch.lowercase() },
                                 modifier = Modifier
                                     .weight(1f)
                                     .then(if (isFirstKey) Modifier.focusRequester(contentFocusRequester) else Modifier),
@@ -222,22 +254,17 @@ fun TvSearchScreen(
                 }
             }
 
-            if (!corrected.isNullOrBlank()) {
-                Text(
-                    "→ $corrected",
-                    color = TvPalette.AccentFocus,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp),
+            state.corrected?.takeIf { it.isNotBlank() && !it.equals(state.query.trim(), ignoreCase = true) }?.let { suggestion ->
+                TvActionButton(
+                    label = "→ $suggestion",
+                    onClick = { state.query = suggestion },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
-        // Right pane: instant results or Trending fallback
-        val showingSearch = query.trim().length >= 2
-        val gridItems = if (showingSearch) items else trendingFallback
+        val showingSearch = state.query.trim().length >= 2
+        val gridItems = if (showingSearch) state.items else trendingFallback
 
         Column(
             modifier = Modifier
@@ -246,19 +273,33 @@ fun TvSearchScreen(
                 .focusGroup(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = if (showingSearch) "Results" else "Trending",
-                color = TvPalette.ContentPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxWidth().focusGroup(),
+            ) {
+                Text(
+                    text = if (showingSearch) "Results" else "Trending",
+                    color = TvPalette.ContentPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.weight(1f))
+                listOf("all" to "All", "movie" to "Movies", "tv" to "Series").forEach { (code, label) ->
+                    TvUnderlineTab(
+                        label = label,
+                        selected = state.typeFilter == code,
+                        onClick = { state.typeFilter = code },
+                    )
+                }
+            }
 
-            if (showingSearch && people.isNotEmpty()) {
+            if (showingSearch && state.people.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.focusGroup(),
+                    modifier = Modifier.focusRestorer().focusGroup(),
                 ) {
-                    items(people.take(10), key = { "p:${it.id}" }) { person ->
+                    items(state.people.take(10), key = { "p:${it.id}" }, contentType = { "cast_card" }) { person ->
                         TvCastCard(person = person, onClick = { onOpenPerson(person) })
                     }
                 }
@@ -266,13 +307,14 @@ fun TvSearchScreen(
 
             if (gridItems.isNotEmpty()) {
                 LazyVerticalGrid(
+                    state = state.gridState,
                     columns = GridCells.Adaptive(144.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    items(gridItems, key = { it.key }) { media ->
+                    items(gridItems, key = { it.key }, contentType = { "poster_card" }) { media ->
                         TvPosterCard(
                             media = media,
                             profile = profile,
@@ -282,7 +324,8 @@ fun TvSearchScreen(
                 }
             } else if (showingSearch && !loading) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (failed) TvActionButton("Retry", { retry++ }) else Text("No results", color = TvPalette.ContentTertiary, fontSize = 18.sp)
+                    if (failed) TvActionButton("Retry", { retry++ })
+                    else Text("No results", color = TvPalette.ContentTertiary, fontSize = 18.sp)
                 }
             }
         }

@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -54,6 +55,8 @@ fun TvDetailScreen(
     var selectedSeason by remember(media.key) { mutableIntStateOf(1) }
     var episodes by remember(media.key) { mutableStateOf<List<TvEpisode>>(emptyList()) }
     var loadingEpisodes by remember(media.key) { mutableStateOf(false) }
+    var episodesError by remember(media.key) { mutableStateOf(false) }
+    var episodesRetry by remember(media.key) { mutableIntStateOf(0) }
     val playFocus = remember(media.key) { FocusRequester() }
 
     val savedProgress = remember(library.progress, media.key) {
@@ -73,17 +76,25 @@ fun TvDetailScreen(
         }
     }
 
-    LaunchedEffect(media.key, selectedSeason) {
+    LaunchedEffect(media.key, selectedSeason, episodesRetry) {
         if (media.type != TvMediaType.TV) return@LaunchedEffect
         episodes = emptyList()
+        episodesError = false
         loadingEpisodes = true
-        runCatching { catalog.episodes(media.id, selectedSeason) }.onSuccess { episodes = it }
+        val fetched = runCatching { catalog.episodes(media.id, selectedSeason) }.getOrNull()
+        if (fetched == null) {
+            episodesError = true
+        } else {
+            episodes = fetched
+        }
         loadingEpisodes = false
     }
 
     LaunchedEffect(media.key) {
-        kotlinx.coroutines.delay(60)
-        runCatching { playFocus.requestFocus() }
+        if (!runCatching { playFocus.requestFocus() }.getOrDefault(false)) {
+            kotlinx.coroutines.delay(30)
+            runCatching { playFocus.requestFocus() }
+        }
     }
 
     val active = detail?.media ?: media
@@ -121,7 +132,7 @@ fun TvDetailScreen(
             contentPadding = PaddingValues(vertical = 32.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
-            item(key = "header") {
+            item(key = "header", contentType = "detail_header") {
                 Column(
                     modifier = Modifier.padding(horizontal = TvPalette.SafeMargin),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -209,7 +220,7 @@ fun TvDetailScreen(
             }
 
             if (media.type == TvMediaType.TV) {
-                item(key = "seasons") {
+                item(key = "seasons", contentType = "seasons") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -218,10 +229,10 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.weight(1f).focusGroup(),
+                            modifier = Modifier.weight(1f).focusRestorer().focusGroup(),
                         ) {
                             val seasons = detail?.seasons.orEmpty().ifEmpty { listOf(selectedSeason.coerceAtLeast(1)) }
-                            items(seasons, key = { "s:$it" }) { s ->
+                            items(seasons, key = { "s:$it" }, contentType = { "season_tab" }) { s ->
                                 TvUnderlineTab(
                                     label = "Season $s",
                                     selected = selectedSeason == s,
@@ -239,13 +250,13 @@ fun TvDetailScreen(
                     }
                 }
                 if (episodes.isNotEmpty()) {
-                    item(key = "episodes") {
+                    item(key = "episodes", contentType = "episodes") {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.focusGroup(),
+                            modifier = Modifier.focusRestorer().focusGroup(),
                         ) {
-                            items(episodes, key = { "s${it.season}e${it.number}" }) { ep ->
+                            items(episodes, key = { "s${it.season}e${it.number}" }, contentType = { "episode_card" }) { ep ->
                                 val epProg = library.progress["${media.key}:s${ep.season}:e${ep.number}"]
                                 val frac = epProg?.let {
                                     if (it.durationMs > 0) (it.positionMs.toFloat() / it.durationMs).coerceIn(0f, 1f) else 0f
@@ -260,12 +271,22 @@ fun TvDetailScreen(
                             }
                         }
                     }
+                } else if (episodesError && !loadingEpisodes) {
+                    item(key = "episodes_retry", contentType = "retry") {
+                        Box(Modifier.padding(horizontal = TvPalette.SafeMargin)) {
+                            TvActionButton(
+                                label = "Retry",
+                                icon = Icons.Rounded.Refresh,
+                                onClick = { episodesRetry++ },
+                            )
+                        }
+                    }
                 }
             }
 
             val cast = detail?.cast.orEmpty().take(16)
             if (cast.isNotEmpty()) {
-                item(key = "cast") {
+                item(key = "cast", contentType = "cast") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             "Cast",
@@ -277,9 +298,9 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.focusGroup(),
+                            modifier = Modifier.focusRestorer().focusGroup(),
                         ) {
-                            items(cast, key = { "c:${it.id}" }) { person ->
+                            items(cast, key = { "c:${it.id}" }, contentType = { "cast_card" }) { person ->
                                 TvCastCard(person = person, onClick = { onOpenPerson(person) })
                             }
                         }
@@ -289,7 +310,7 @@ fun TvDetailScreen(
 
             val recs = detail?.recommendations.orEmpty().take(16)
             if (recs.isNotEmpty()) {
-                item(key = "more") {
+                item(key = "more", contentType = "recommendations") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             "More Like This",
@@ -301,9 +322,9 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.focusGroup(),
+                            modifier = Modifier.focusRestorer().focusGroup(),
                         ) {
-                            items(recs, key = TvMedia::key) { rec ->
+                            items(recs, key = TvMedia::key, contentType = { "poster_card" }) { rec ->
                                 TvPosterCard(media = rec, profile = profile, onClick = { onOpenDetail(rec) })
                             }
                         }

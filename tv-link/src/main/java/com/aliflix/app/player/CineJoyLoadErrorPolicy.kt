@@ -8,7 +8,7 @@ import java.io.IOException
 
 /** Retry a transient fragment failure where it occurred, retaining the audio and seek target. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class CineJoyLoadErrorPolicy(private val enabled: () -> Boolean = { true }) : DefaultLoadErrorHandlingPolicy() {
+class CineJoyLoadErrorPolicy(private val enabled: () -> Boolean = { true }) : DefaultLoadErrorHandlingPolicy() {
     // HLS video qualities share a track selection; alternate languages use separate
     // selections. This permits another quality of the same stream, never another audio.
     override fun isEligibleForFallback(exception: IOException): Boolean =

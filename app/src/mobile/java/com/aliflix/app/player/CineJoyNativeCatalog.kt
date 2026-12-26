@@ -244,10 +244,11 @@ internal object CineJoyNativeCatalog {
                         ?: throw IllegalStateException("Server '$preferredServer' is unavailable for this episode. Retry this episode.")
                 } else if (preferred != null) {
                     remaining.sortedBy { if (it == preferred) 0 else 1 }
-                } else remaining
+                } else remaining.take(6)
             }
         if (candidates.isEmpty()) throw NoNativeServersException()
         val winner = try {
+            val probeParallelism = if (NetworkPlaybackProfile.current().tier == NetworkTier.SLOW) 2 else 3
             firstSuccessful(candidates.map { server -> suspend {
                 currentCoroutineContext().ensureActive()
                 val playlists = playlistsForServer(selection, server, userAgent)
@@ -281,7 +282,7 @@ internal object CineJoyNativeCatalog {
                 // Pinned recovery can still use the catalogue without a speculative gate.
                 validate(request)
                 server to request
-            } }, parallelism = 2)
+            } }, parallelism = probeParallelism)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             throw (error as? NoNativeServersException ?: NoNativeServersException().apply { initCause(error) })

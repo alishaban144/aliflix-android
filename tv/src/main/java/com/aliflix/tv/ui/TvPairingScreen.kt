@@ -123,17 +123,19 @@ fun TvPairingScreen(
                             textSize = 42f
                             setTextColor(Color.WHITE)
                             letterSpacing = 0.28f
+                            gravity = android.view.Gravity.CENTER
                             typeface = android.graphics.Typeface.MONOSPACE
                             setTypeface(typeface, android.graphics.Typeface.BOLD)
                             isFocusable = false
                         }
                     },
                     update = { tv ->
-                        val spaced = if (qrBitmap == null) "—" else if (pin.length == 6) "${pin.take(3)} ${pin.drop(3)}" else pin
+                        val spaced = if (qrBitmap == null) "··· ···" else if (pin.length == 6) "${pin.take(3)} ${pin.drop(3)}" else pin
                         tv.text = spaced
                         tv.contentDescription = if (qrBitmap != null) "Pairing code $pin" else null
                     },
                     modifier = Modifier
+                        .widthIn(min = 270.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(TvPalette.SurfaceElevated)
                         .padding(horizontal = 28.dp, vertical = 18.dp)

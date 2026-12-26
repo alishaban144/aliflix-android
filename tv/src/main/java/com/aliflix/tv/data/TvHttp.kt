@@ -25,6 +25,12 @@ internal fun InputStream.readLimited(limit: Int): ByteArray {
 
 // Cancellation also stops a pending DNS/connect/read from holding up another candidate.
 internal suspend fun OkHttpClient.fetch(request: Request, limit: Int = 2 * 1024 * 1024): ByteArray =
+    fetchWithFinalUrl(request, limit).second
+
+internal suspend fun OkHttpClient.fetchWithFinalUrl(
+    request: Request,
+    limit: Int = 2 * 1024 * 1024,
+): Pair<String, ByteArray> =
     suspendCancellableCoroutine { continuation ->
         val call = newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -32,18 +38,18 @@ internal suspend fun OkHttpClient.fetch(request: Request, limit: Int = 2 * 1024 
             override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
 
             override fun onResponse(call: Call, response: Response) {
-                val bytes = try {
+                val result = try {
                     response.use {
                         if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
                         val body = it.body ?: throw IOException("No body")
                         if (body.contentLength() > limit) throw IOException("Response too large")
-                        body.byteStream().readLimited(limit)
+                        it.request.url.toString() to body.byteStream().readLimited(limit)
                     }
                 } catch (error: Exception) {
                     continuation.resumeWithException(error)
                     return
                 }
-                continuation.resume(bytes)
+                continuation.resume(result)
             }
         })
     }

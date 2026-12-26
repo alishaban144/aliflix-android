@@ -71,7 +71,7 @@ object NetworkPlaybackProfile {
 
     private val FAST_CONFIG = NetworkPlaybackConfig(
         tier = NetworkTier.FAST,
-        maxRaceParallelism = 4,
+        maxRaceParallelism = 5,
         maxWebViewResolvers = 3,
         staggerDelayMs = 150L,
         httpConnectTimeoutMs = 4_000,

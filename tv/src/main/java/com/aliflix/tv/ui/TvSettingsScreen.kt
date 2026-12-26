@@ -18,14 +18,40 @@ import androidx.compose.ui.unit.sp
 import com.aliflix.tv.BuildConfig
 import com.aliflix.tv.TvUpdateUi
 import com.aliflix.tvlink.TvSyncedPreferences
+import kotlin.math.abs
 
 internal val SUBTITLE_LANGUAGES = listOf(
     "en" to "English",
     "ar" to "Arabic",
     "de" to "German",
-    "fr" to "French",
     "es" to "Spanish",
+    "fr" to "French",
+    "it" to "Italian",
+    "pt" to "Portuguese",
     "tr" to "Turkish",
+    "nl" to "Dutch",
+    "pl" to "Polish",
+    "ru" to "Russian",
+    "uk" to "Ukrainian",
+    "fa" to "Persian",
+    "hi" to "Hindi",
+    "id" to "Indonesian",
+    "zh" to "Chinese",
+    "ja" to "Japanese",
+    "ko" to "Korean",
+    "el" to "Greek",
+    "sv" to "Swedish",
+    "da" to "Danish",
+    "no" to "Norwegian",
+    "fi" to "Finnish",
+    "ro" to "Romanian",
+    "cs" to "Czech",
+    "hu" to "Hungarian",
+    "he" to "Hebrew",
+    "vi" to "Vietnamese",
+    "th" to "Thai",
+    "bn" to "Bengali",
+    "ur" to "Urdu",
 )
 
 internal val PLAYBACK_SPEEDS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -38,6 +64,41 @@ internal val SUBTITLE_SIZES = listOf(
 )
 
 internal val SUBTITLE_OPACITIES = listOf(0f, 0.25f, 0.5f, 0.75f)
+
+internal val SUBTITLE_POSITIONS = listOf(
+    -30 to "Lower",
+    0 to "Normal",
+    30 to "High",
+    60 to "Higher",
+    90 to "Top",
+)
+
+internal fun stepFloatOption(options: List<Float>, current: Float, delta: Int): Float {
+    val idx = options.indices.minByOrNull { abs(options[it] - current) } ?: 0
+    return options[(idx + delta + options.size) % options.size]
+}
+
+internal fun stepIntOption(options: List<Int>, current: Int, delta: Int): Int {
+    val idx = options.indices.minByOrNull { abs(options[it] - current) } ?: 0
+    return options[(idx + delta + options.size) % options.size]
+}
+
+internal fun nextFloatAfterNearest(options: List<Float>, current: Float): Float =
+    stepFloatOption(options, current, 1)
+
+internal fun nextIntAfterNearest(options: List<Int>, current: Int): Int =
+    stepIntOption(options, current, 1)
+
+internal fun subtitleSizeLabel(sizeSp: Float): String =
+    SUBTITLE_SIZES.minByOrNull { abs(it.first - sizeSp) }?.second ?: "Medium"
+
+internal fun subtitlePositionLabel(offset: Int): String =
+    SUBTITLE_POSITIONS.minByOrNull { abs(it.first - offset) }?.second ?: "Normal"
+
+internal fun subtitleOpacityLabel(opacity: Float): String {
+    val nearest = SUBTITLE_OPACITIES.minByOrNull { abs(it - opacity) } ?: 0f
+    return "${(nearest * 100).toInt()}%"
+}
 
 /**
  * Dedicated 10-foot TV Settings screen with Update permanently placed as Section 1.
@@ -60,23 +121,26 @@ internal fun TvSettingsScreen(
     onClearImageCache: () -> Unit,
     onRequestClearHistory: () -> Unit,
 ) {
+    var showLanguagePicker by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(60)
-        runCatching { contentFocusRequester.requestFocus() }
+        if (!runCatching { contentFocusRequester.requestFocus() }.getOrDefault(false)) {
+            kotlinx.coroutines.delay(30)
+            runCatching { contentFocusRequester.requestFocus() }
+        }
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TvPalette.Background),
-        contentPadding = PaddingValues(
-            start = TvPalette.SafeMargin,
-            end = TvPalette.SafeMargin,
-            top = 14.dp,
-            bottom = 56.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = TvPalette.SafeMargin,
+                end = TvPalette.SafeMargin,
+                top = 14.dp,
+                bottom = 56.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
         // Section 1: UPDATE (always first & immediately actionable!)
         item(key = "sec_update") {
             TvSettingsSectionHeader("Update")
@@ -139,6 +203,7 @@ internal fun TvSettingsScreen(
                 value = if (preferences.lowQuality) "Data Saver" else "Auto",
                 icon = Icons.Rounded.HighQuality,
                 onClick = { onUpdatePrefs { it.copy(lowQuality = !it.lowQuality) } },
+                onStep = { onUpdatePrefs { it.copy(lowQuality = !it.lowQuality) } },
                 modifier = Modifier.widthIn(max = 780.dp),
             )
         }
@@ -148,8 +213,11 @@ internal fun TvSettingsScreen(
                 value = "${preferences.playbackSpeed}×",
                 icon = Icons.Rounded.Speed,
                 onClick = {
-                    val idx = PLAYBACK_SPEEDS.indexOfFirst { it == preferences.playbackSpeed }
-                    val next = PLAYBACK_SPEEDS[(idx + 1) % PLAYBACK_SPEEDS.size]
+                    val next = nextFloatAfterNearest(PLAYBACK_SPEEDS, preferences.playbackSpeed)
+                    onUpdatePrefs { it.copy(playbackSpeed = next) }
+                },
+                onStep = { dir ->
+                    val next = stepFloatOption(PLAYBACK_SPEEDS, preferences.playbackSpeed, dir)
                     onUpdatePrefs { it.copy(playbackSpeed = next) }
                 },
                 modifier = Modifier.widthIn(max = 780.dp),
@@ -188,38 +256,60 @@ internal fun TvSettingsScreen(
                 label = "Language",
                 value = currentName,
                 icon = Icons.Rounded.Language,
-                onClick = {
+                onClick = { showLanguagePicker = true },
+                onStep = { dir ->
                     val idx = SUBTITLE_LANGUAGES.indexOfFirst { it.first.equals(preferences.subtitleLanguage, true) }
-                    val next = SUBTITLE_LANGUAGES[(idx + 1) % SUBTITLE_LANGUAGES.size].first
+                        .coerceAtLeast(0)
+                    val next = SUBTITLE_LANGUAGES[(idx + dir + SUBTITLE_LANGUAGES.size) % SUBTITLE_LANGUAGES.size].first
                     onUpdatePrefs { it.copy(subtitleLanguage = next) }
                 },
                 modifier = Modifier.widthIn(max = 780.dp),
             )
         }
         item(key = "pref_sub_size") {
-            val currentSize = SUBTITLE_SIZES.minByOrNull { kotlin.math.abs(it.first - preferences.subtitleSize) } ?: SUBTITLE_SIZES[1]
             TvSettingRow(
                 label = "Text Size",
-                value = currentSize.second,
+                value = subtitleSizeLabel(preferences.subtitleSize),
                 icon = Icons.Rounded.FormatSize,
                 onClick = {
-                    val idx = SUBTITLE_SIZES.indexOf(currentSize)
-                    val next = SUBTITLE_SIZES[(idx + 1) % SUBTITLE_SIZES.size].first
+                    val next = nextFloatAfterNearest(SUBTITLE_SIZES.map { it.first }, preferences.subtitleSize)
+                    onUpdatePrefs { it.copy(subtitleSize = next) }
+                },
+                onStep = { dir ->
+                    val next = stepFloatOption(SUBTITLE_SIZES.map { it.first }, preferences.subtitleSize, dir)
                     onUpdatePrefs { it.copy(subtitleSize = next) }
                 },
                 modifier = Modifier.widthIn(max = 780.dp),
             )
         }
         item(key = "pref_sub_bg") {
-            val currentOp = SUBTITLE_OPACITIES.minByOrNull { kotlin.math.abs(it - preferences.subtitleOpacity) } ?: 0f
             TvSettingRow(
                 label = "Background",
-                value = "${(currentOp * 100).toInt()}%",
+                value = subtitleOpacityLabel(preferences.subtitleOpacity),
                 icon = Icons.Rounded.Opacity,
                 onClick = {
-                    val idx = SUBTITLE_OPACITIES.indexOf(currentOp)
-                    val next = SUBTITLE_OPACITIES[(idx + 1) % SUBTITLE_OPACITIES.size]
+                    val next = nextFloatAfterNearest(SUBTITLE_OPACITIES, preferences.subtitleOpacity)
                     onUpdatePrefs { it.copy(subtitleOpacity = next) }
+                },
+                onStep = { dir ->
+                    val next = stepFloatOption(SUBTITLE_OPACITIES, preferences.subtitleOpacity, dir)
+                    onUpdatePrefs { it.copy(subtitleOpacity = next) }
+                },
+                modifier = Modifier.widthIn(max = 780.dp),
+            )
+        }
+        item(key = "pref_sub_pos") {
+            TvSettingRow(
+                label = "Position",
+                value = subtitlePositionLabel(preferences.subtitleOffset),
+                icon = Icons.Rounded.VerticalAlignBottom,
+                onClick = {
+                    val next = nextIntAfterNearest(SUBTITLE_POSITIONS.map { it.first }, preferences.subtitleOffset)
+                    onUpdatePrefs { it.copy(subtitleOffset = next) }
+                },
+                onStep = { dir ->
+                    val next = stepIntOption(SUBTITLE_POSITIONS.map { it.first }, preferences.subtitleOffset, dir)
+                    onUpdatePrefs { it.copy(subtitleOffset = next) }
                 },
                 modifier = Modifier.widthIn(max = 780.dp),
             )
@@ -277,6 +367,19 @@ internal fun TvSettingsScreen(
                 modifier = Modifier.widthIn(max = 780.dp),
             )
         }
+    }
+
+    if (showLanguagePicker) {
+        TvLanguagePickerOverlay(
+            selectedCode = preferences.subtitleLanguage,
+            languages = SUBTITLE_LANGUAGES,
+            onSelect = { code ->
+                showLanguagePicker = false
+                onUpdatePrefs { it.copy(subtitleLanguage = code) }
+            },
+            onDismiss = { showLanguagePicker = false },
+        )
+    }
     }
 }
 

@@ -247,7 +247,15 @@ internal class NativeStreamResolver(
         }
         if (embeds.isNotEmpty() && candidates.isEmpty()) throw NoNativeServersException()
         if (strictPreferredServer || candidates.size < 2) {
-            return resolveSingle(selection, positionMs, excluded, preferredServer, embeds, strictPreferredServer, onServer = onServer)
+            val singleRaceCap = if (!strictPreferredServer &&
+                selection.source.identity in SINGLE_ROUTE_PROVIDERS && parallelism == 1) {
+                when (networkConfig.tier) {
+                    NetworkTier.SLOW -> 22_000L
+                    NetworkTier.MODERATE -> 15_000L
+                    NetworkTier.FAST -> 12_000L
+                }
+            } else null
+            return resolveSingle(selection, positionMs, excluded, preferredServer, embeds, strictPreferredServer, budgetOverrideMs = singleRaceCap, onServer = onServer)
                 .also { close(); if (validateSingle) validateStream(selection, it) }
         }
         val hedgeMultiRoute = !strictPreferredServer && candidates.size > 1 && networkConfig.maxWebViewResolvers >= 2
@@ -259,7 +267,7 @@ internal class NativeStreamResolver(
         val winner = try {
             firstSuccessful(candidates.mapIndexed { index, (name, embedUrl) ->
                 suspend {
-                    if (index > 0 && hedgeMultiRoute) delay(1_200L * index.coerceAtMost(2))
+                    if (index > 0 && hedgeMultiRoute) delay(600L * index.coerceAtMost(2))
                     val child = NativeStreamResolver(activity, progress, host)
                     children.add(child)
                     val started = SystemClock.elapsedRealtime()
@@ -307,6 +315,7 @@ internal class NativeStreamResolver(
     private suspend fun resolveFlixer(selection: PlaybackSelection, positionMs: Long): NativePlaybackRequest {
         val config = NetworkPlaybackProfile.current(activity)
         val budget = if (config.tier == NetworkTier.SLOW) 40_000L else 30_000L
+        val staleTimeoutMs = if (config.tier == NetworkTier.SLOW) 15_000L else 9_000L
         return WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
             withTimeout(budget) {
                 val controller = WebPlayerController(activity, progress, nativePreparation = true)
@@ -316,10 +325,13 @@ internal class NativeStreamResolver(
                 controller.setVisible(true)
                 try {
                     val rejected = mutableSetOf<String>()
+                    var lastProgressAt = SystemClock.elapsedRealtime()
                     while (true) {
+                        if (controller.nativeLoadFailed) throw NoNativeServersException()
                         controller.probeNativeStreamUrl()
                         val request = controller.preparedNativeRequest(0, positionMs, allowUnready = true)
                         if (request != null && request.url !in rejected) {
+                            lastProgressAt = SystemClock.elapsedRealtime()
                             try {
                                 android.util.Log.i("AliflixFlixer", "Validating selected Flixer stream")
                                 validateStream(selection, request)
@@ -327,8 +339,12 @@ internal class NativeStreamResolver(
                             } catch (error: Exception) {
                                 currentCoroutineContext().ensureActive()
                                 rejected.add(request.url)
+                                lastProgressAt = SystemClock.elapsedRealtime()
                                 android.util.Log.w("AliflixFlixer", "Flixer stream failed; awaiting its next selected server", error)
+                                if (rejected.size >= 4) throw NoNativeServersException()
                             }
+                        } else if (SystemClock.elapsedRealtime() - lastProgressAt >= staleTimeoutMs) {
+                            throw NoNativeServersException()
                         }
                         delay(150)
                     }
@@ -375,6 +391,7 @@ internal class NativeStreamResolver(
                     if (direct != null) {
                         onServer(direct.first)
                         while (true) {
+                            if (web.nativeLoadFailed) throw NoNativeServersException()
                             web.preparedNativeRequest(0, positionMs)?.let { return@withTimeout it }
                             web.probeNativeStreamUrl()
                             delay(75)
@@ -382,6 +399,7 @@ internal class NativeStreamResolver(
                     }
                     val discoveryDeadline = SystemClock.elapsedRealtime() + 4_000
                     while (web.moviepireServers.value.isEmpty() && SystemClock.elapsedRealtime() < discoveryDeadline) {
+                        if (web.nativeLoadFailed) throw NoNativeServersException()
                         web.refreshNativeServers()
                         if (!selection.source.identity.usesMoviepire && web.preparedNativeRequest(0, positionMs) != null) break
                         delay(400)
@@ -397,10 +415,12 @@ internal class NativeStreamResolver(
                     if (server != null && !server.selected) {
                         web.selectMoviepireServer(server)
                         while (web.moviepireServers.value.none { it.key == server.key && it.selected }) {
+                            if (web.nativeLoadFailed) throw NoNativeServersException()
                             delay(300); web.refreshNativeServers()
                         }
                     }
                     while (true) {
+                        if (web.nativeLoadFailed) throw NoNativeServersException()
                         web.preparedNativeRequest(after, positionMs)?.let { return@withTimeout it }
                         delay(200)
                     }
