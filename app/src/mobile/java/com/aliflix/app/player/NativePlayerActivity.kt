@@ -1211,7 +1211,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         recordCurrentProgress(urgent = true)
         super.onNewIntent(intent); setIntent(intent)
         if(talkCreated)intent.getStringExtra("talkTaskId")?.let { id -> com.aliflix.app.talk.TalkTaskWork.get(this).conversation(id)?.let(talkVoice::restoreHandoff) }
-        if (intent.hasExtra("selection") || intent.hasExtra("request") || intent.hasExtra("requestFile")) {
+        if (intent.hasExtra("selection") || intent.hasExtra("request") || intent.hasExtra("requestFile") || intent.hasExtra("requestId")) {
             cancelProviderTrial()
             requestAccepted = false; exhaustedSources.clear(); triedServers.clear(); recoveryCount = 0; acceptRequest(intent)
         }
@@ -1393,7 +1393,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
         val explicitProvider = intent.getBooleanExtra("explicitProvider", false)
         val raw = runCatching { nativeRequestPayload(this, intent, consume = true) }.getOrNull()
-        intent.removeExtra("request"); intent.removeExtra("requestFile")
+        intent.removeExtra("request"); intent.removeExtra("requestFile"); intent.removeExtra("requestId")
         val canReuse = raw == null && incoming != null &&
             NativePlaybackService.canReuseSession(incoming, incomingScene, explicitProvider)
         sceneRange = if (incoming != null) incomingScene else NativePlaybackService.activeScene
