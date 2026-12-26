@@ -21,7 +21,7 @@ private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 fun tvSecret(): String = ByteArray(32).also(SecureRandom()::nextBytes).toHex()
 fun tvPairingSecret(): String = ByteArray(16).also(SecureRandom()::nextBytes).toHex()
-fun tvPairingPin(): String = "%06d".format(SecureRandom().nextInt(1_000_000))
+fun tvPairingPin(): String = "%06d".format(java.util.Locale.ROOT, SecureRandom().nextInt(1_000_000))
 fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 255) }
 fun secretsEqual(a: String, b: String): Boolean =
     MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
@@ -406,8 +406,8 @@ data class TvSyncedPreferences(
             val speed = if (rawSpeed in VALID_PLAYBACK_SPEEDS) rawSpeed else 1.0f
             return TvSyncedPreferences(
                 subtitleLanguage = j?.optString("subtitleLanguage")?.ifBlank { "en" } ?: "en",
-                subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.coerceIn(12f, 48f) ?: 24f,
-                subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f,
+                subtitleSize = j?.optDouble("subtitleSize", 24.0)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(12f, 48f) ?: 24f,
+                subtitleOpacity = j?.optDouble("subtitleOpacity", 0.2)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.2f,
                 lowQuality = j?.optBoolean("lowQuality", false) ?: false,
                 playNextEpisode = j?.optBoolean("playNextEpisode", true) ?: true,
                 autoSubtitles = j?.optBoolean("autoSubtitles", true) ?: true,
@@ -433,7 +433,7 @@ data class TvSyncPayload(
         .put("myList", org.json.JSONArray().apply { myList.take(200).forEach { put(it.json()) } })
         .put("favorites", org.json.JSONArray().apply { favorites.take(200).forEach { put(it.json()) } })
         .put("recent", org.json.JSONArray().apply { recent.take(100).forEach { put(it.json()) } })
-        .put("progress", org.json.JSONArray().apply { progress.take(300).forEach { put(it.json()) } })
+        .put("progress", org.json.JSONArray().apply { progress.sortedByDescending { it.updatedAt }.take(300).forEach { put(it.json()) } })
         .put("preferences", preferences.json())
         .put("syncedAt", syncedAt.coerceAtLeast(0L))
 

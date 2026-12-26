@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -220,7 +221,7 @@ internal object CineJoyNativeCatalog {
         // Recovery already knows the exact working server. Skip discovery so a
         // seek reconnect cannot drift onto a server with different audio.
         val live = if (strictPreferredServer) listOfNotNull(preferred)
-            else runCatching { fetchServers(userAgent) }.getOrDefault(FALLBACK_SERVERS)
+            else withTimeoutOrNull(1_800L) { fetchServers(userAgent) } ?: FALLBACK_SERVERS
         val baseOrdered = (listOfNotNull(preferred) + live.sortedBy {
             when (it) {
                 "Lisbon", "Light" -> 0

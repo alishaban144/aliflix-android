@@ -17,6 +17,9 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import org.junit.Assert.*
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.awaitCancellation
+import androidx.media3.ui.AspectRatioFrameLayout
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.BufferedReader
@@ -88,7 +91,7 @@ class TvHandoffTest {
                         "http://127.0.0.1:${fixture.port}/", "AliflixFixture", "test=tv"),
                     "Handoff fixture", 4_000,
                     subtitlesVtt = "WEBVTT\n\n00:00:03.900 --> 00:01:00.000\nCorrected cue\n\n",
-                    subtitleLanguage = "en", speed = 1.25f, subtitleSize = 30f, subtitleOpacity = .5f,
+                    subtitleLanguage = "en", zoom = true, speed = 1.25f, subtitleSize = 30f, subtitleOpacity = .5f,
                     tmdbId = 1100, mediaType = "tv", season = 2, episode = 11,
                     nextEpisode = TvEpisodeRef(2, 12, "First Time in New York"),
                 )
@@ -107,6 +110,7 @@ class TvHandoffTest {
                         val player = findPlayer(activity.window.decorView)?.player
                         playing = player?.isPlaying == true && player.currentPosition >= 4_000 &&
                             player.playbackParameters.speed == 1.25f &&
+                            findPlayer(activity.window.decorView)?.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM &&
                             activity.externalCaptionText().any { it.contains("Corrected cue") }
                     }
                     playing
@@ -122,7 +126,12 @@ class TvHandoffTest {
                 assertTrue("Sync subtitles node should be clickable", clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
 
                 val status = TvClient.exchange(linked, tvCommand("caption-status", linked.secret).put("id", id))
+                assertEquals("playing", status.getString("state"))
+                assertEquals("idle", TvClient.exchange(linked, tvCommand("status", linked.secret)
+                    .put("id", "old")).getString("state"))
                 val syncRequest = status.getString("syncRequest")
+                assertEquals("accepted", TvClient.exchange(linked, tvCommand("captions", linked.secret)
+                    .put("id", id).put("syncRequest", syncRequest).put("result", "syncing")).getString("state"))
                 assertTrue(syncRequest.isNotBlank())
                 val updated = payload.captions().copy(vtt = "WEBVTT\n\n00:00:00.500 --> 00:01:30.000\nUpdated by phone\n\n")
                 assertEquals("accepted", TvClient.exchange(linked, tvCommand("captions", linked.secret).put("id", id)
@@ -173,6 +182,7 @@ class TvHandoffTest {
                 }
                 pin.matches(Regex("[0-9]{6}"))
             }
+            await { runCatching { TvEndpoint.parse(decodeQrRaw()) }.isSuccess }
             val endpoint = TvEndpoint.parse(decodeQrRaw())
             val firstPin = pin
             repeat(5) {
@@ -199,6 +209,109 @@ class TvHandoffTest {
             assertEquals("linked", TvClient.exchange(linked, tvCommand("ping", linked.secret)).getString("state"))
             assertEquals("unlinked", TvClient.exchange(linked, tvCommand("unlink", linked.secret)).getString("state"))
         }
+    }
+
+    private fun seedHome(entry: TvLibraryEntry) {
+        val ctx = instrumentation.targetContext
+        ctx.getSharedPreferences("tv-link", 0).edit().putString("secret", tvSecret()).commit()
+        val state = TvSyncPayload(recent = listOf(entry), preferences = TvSyncedPreferences(autoSubtitles = false))
+        ctx.filesDir.resolve("tv-library.json").writeText(state.json().toString())
+    }
+
+    private fun remote(key: Int) {
+        instrumentation.sendKeyDownUpSync(key)
+        SystemClock.sleep(350)
+    }
+
+    private fun awaitPlaying(scenario: ActivityScenario<TvActivity>, timeout: Long = 20_000) {
+        await(timeout) {
+            var playing = false
+            scenario.onActivity { activity ->
+                val player = findPlayer(activity.window.decorView)?.player
+                playing = player?.isPlaying == true && player.currentPosition > 250 &&
+                    player.videoSize.width > 0 && player.videoSize.height > 0
+            }
+            playing
+        }
+    }
+
+    @Test fun standaloneFallbackSeekResumeAndCancel() {
+        seedHome(TvLibraryEntry(550, "movie", "Fight Club"))
+        val media = instrumentation.context.assets.open("cast-test.mp4").use { it.readBytes() }
+        Fixture(media).use { fixture ->
+            ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+                val opened = AtomicInteger()
+                val cancelled = AtomicInteger()
+                scenario.onActivity { activity ->
+                    activity.sources = { m, _, _, _, _, _ ->
+                        flow {
+                            assertEquals(550, m.id)
+                            val pass = opened.incrementAndGet()
+                            if (pass == 1) emit("Broken" to TvStream("http://127.0.0.1:1/missing.mp4", "video/mp4"))
+                            if (pass <= 2) emit("Backup" to TvStream("http://127.0.0.1:${fixture.port}/video.mp4", "video/mp4"))
+                            else try { awaitCancellation() } finally { cancelled.incrementAndGet() }
+                        }
+                    }
+                }
+                await { findNodeByText("Play") != null }
+                SystemClock.sleep(450)
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                awaitPlaying(scenario)
+                remote(KeyEvent.KEYCODE_DPAD_RIGHT)
+                await {
+                    var advanced = false
+                    scenario.onActivity { advanced = (findPlayer(it.window.decorView)?.player?.currentPosition ?: 0) >= 15_000 }
+                    advanced
+                }
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                await { findNodeByText("Play") != null && findNodeByText("Playback") != null }
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                awaitPlaying(scenario)
+                remote(KeyEvent.KEYCODE_BACK)
+                remote(KeyEvent.KEYCODE_BACK)
+                await { findNodeByText("Resume") != null }
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                awaitPlaying(scenario)
+                scenario.onActivity { assertTrue(requireNotNull(findPlayer(it.window.decorView)?.player).currentPosition >= 15_000) }
+                remote(KeyEvent.KEYCODE_BACK)
+                await { findNodeByText("Resume") != null }
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                await { opened.get() == 3 }
+                remote(KeyEvent.KEYCODE_BACK)
+                await { cancelled.get() == 1 && findNodeByText("Resume") != null }
+                assertEquals(3, opened.get())
+            }
+        }
+    }
+
+    @Test fun liveStandaloneMovieAndEpisode() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveTv") == "true")
+        val failed = mutableListOf<String>()
+        for (entry in listOf(TvLibraryEntry(550, "movie", "Fight Club", year = "1999", originalLanguage = "en"),
+                TvLibraryEntry(1396, "tv", "Breaking Bad", year = "2008", originalLanguage = "en"))) {
+            seedHome(entry)
+            ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+                await { findNodeByText("Play") != null && findNodeByText(entry.title) != null }
+                SystemClock.sleep(500)
+                val start = SystemClock.elapsedRealtime()
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                var decoded = false
+                await(42_000) {
+                    for (label in listOf("CineJoy", "Flixer", "Atlantic", "Movy", "ArrowTV", "Moviepire")) {
+                        assertNull(findNodeByText(label))
+                    }
+                    scenario.onActivity {
+                        val player = findPlayer(it.window.decorView)?.player
+                        decoded = player?.isPlaying == true && player.videoSize.width > 0 && player.currentPosition > 250
+                    }
+                    decoded || findNodeByText("Retry") != null
+                }
+                android.util.Log.i("TvLiveCheck", "${entry.type} decoded=$decoded elapsedMs=${SystemClock.elapsedRealtime() - start}")
+                if (!decoded) failed += entry.type
+                remote(KeyEvent.KEYCODE_BACK)
+            }
+        }
+        assertTrue("No decoded frame for $failed", failed.isEmpty())
     }
 
     private fun decodeQrRaw(): String {

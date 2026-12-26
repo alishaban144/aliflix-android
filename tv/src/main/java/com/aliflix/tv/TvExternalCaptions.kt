@@ -22,14 +22,17 @@ internal class TvExternalCaptions(private val view: SubtitleView) {
     var settings: TvCaptions? = null
         private set
 
-    fun replace(next: TvCaptions) {
-        if (next == settings) return
+    fun parse(next: TvCaptions): List<CuesWithTiming> {
         val parsed = mutableListOf<CuesWithTiming>()
         if (next.vtt.isNotBlank()) {
             val bytes = next.vtt.toByteArray(Charsets.UTF_8)
             WebvttParser().parse(bytes, 0, bytes.size, SubtitleParser.OutputOptions.allCues()) { parsed.add(it) }
         }
-        timeline = parsed.sortedBy { it.startTimeUs }
+        return parsed.sortedBy { it.startTimeUs }
+    }
+
+    fun replace(next: TvCaptions, parsed: List<CuesWithTiming> = emptyList()) {
+        timeline = parsed
         var latestEnd = Long.MIN_VALUE
         prefixEnd = LongArray(timeline.size) { i ->
             latestEnd = maxOf(latestEnd, timeline[i].endTimeUs)

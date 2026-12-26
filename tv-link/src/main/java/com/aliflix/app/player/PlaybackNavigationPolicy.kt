@@ -3,7 +3,7 @@ package com.aliflix.app.player
 import java.net.URI
 
 object PlaybackNavigationPolicy {
-    internal val defaultApprovedPlaybackHosts = setOf(
+    val defaultApprovedPlaybackHosts = setOf(
         "ramoflix.org",
         "ramoflix.net",
         "moviepire.ru",
@@ -40,7 +40,7 @@ object PlaybackNavigationPolicy {
      * WebView client uses it before a response body is executed and the document-start shield
      * mirrors it for dynamically-created script/iframe elements.
      */
-    internal val blockedAdvertisingHosts = setOf(
+    val blockedAdvertisingHosts = setOf(
         "doubleclick.net",
         "googlesyndication.com",
         "googleadservices.com",
@@ -120,7 +120,7 @@ object PlaybackNavigationPolicy {
      * list, not a network allowlist: video manifests and segments can still come from provider
      * CDNs, while the document-start shield is limited to Moviepire/player documents.
      */
-    internal val moviepirePlayerDocumentHosts = setOf(
+    val moviepirePlayerDocumentHosts = setOf(
         "moviepire.com",
         "moviepire.net",
         "moviepire.ru",

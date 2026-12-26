@@ -284,14 +284,6 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
         triggers.tryEmit(force)
     }
 
-    suspend fun syncEndpointNow(endpoint: TvEndpoint) {
-        withContext(Dispatchers.IO) {
-            backoffMs = 0L
-            nextAllowedAttemptAt = 0L
-            syncEndpointInternal(endpoint, forcePush = true)
-        }
-    }
-
     private fun hasNetworkAccess(): Boolean =
         Build.VERSION.SDK_INT < 37 || app.checkSelfPermission(LOCAL_NETWORK_PERMISSION) == PackageManager.PERMISSION_GRANTED
 

@@ -74,6 +74,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     implementation("androidx.core:core-ktx:1.19.0")
+    implementation("androidx.webkit:webkit:1.17.0")
     implementation("androidx.activity:activity:1.13.0")
     listOf("exoplayer", "exoplayer-hls", "session", "ui").forEach {
         implementation("androidx.media3:media3-$it:1.11.0")

@@ -91,20 +91,27 @@ private suspend fun pairWithPin(device: TvDiscoveredDevice, pin: String): TvEndp
     target.copy(secret = reply.getString("secret"))
 }
 
-private suspend fun syncStateToTv(context: Context, endpoint: TvEndpoint) {
-    runCatching { TvBackgroundSync.get(context).syncEndpointNow(endpoint) }
-}
-
 private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = withContext(Dispatchers.IO) {
     val id = tvSecret()
-    fun exchange(command: String) = TvClient.exchange(endpoint, tvCommand(command, endpoint.secret).put("id", id)).optString("state")
+    var target = endpoint
+    fun exchange(command: String) = TvClient.exchange(target, tvCommand(command, target.secret).put("id", id)).optString("state")
     var startRequested = false
     try {
         withTimeout(48_000) {
-            var state = TvClient.exchange(endpoint, tvCommand("prepare", endpoint.secret)
-                .put("id", id).put("playback", payload.json())).optString("state")
+            val prepare = tvCommand("prepare", endpoint.secret).put("id", id).put("playback", payload.json())
+            var state = try {
+                TvClient.exchange(target, prepare)
+            } catch (error: java.io.IOException) {
+                // A paired TV may move to another IP. Keep the original certificate pin and request ID.
+                val found = TvDiscoveryClient.discover(timeoutMs = 1_200)
+                    .firstOrNull { it.fingerprint == endpoint.fingerprint } ?: throw error
+                target = endpoint.copy(address = found.address, port = found.port)
+                TvClient.exchange(target, prepare)
+            }.optString("state")
+            var pollMs = 200L
             while (state == "preparing") {
-                delay(500)
+                delay(pollMs)
+                pollMs = (pollMs + 100L).coerceAtMost(500L)
                 state = exchange("status")
             }
             when (state) {
@@ -114,13 +121,16 @@ private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = wi
                 else -> error("TV unavailable")
             }
             startRequested = true
-            val result = try { exchange("start") } catch (_: java.io.IOException) { exchange("status") }
+            val result = try { exchange("start") } catch (_: java.io.IOException) {
+                val status = exchange("status")
+                if (status == "ready") exchange("start") else status
+            }
             check(result == "playing") { "Playback unconfirmed" }
         }
     } finally {
         if (!startRequested) runCatching { exchange("cancel") }
     }
-    TvPlaybackConnection(endpoint, id, payload.tvMediaKey())
+    TvPlaybackConnection(target, id, payload.tvMediaKey())
 }
 
 @Composable
@@ -181,10 +191,16 @@ internal fun TvLinkDialog(
         latestPreparing()
         scope.launch {
             try {
-                syncStateToTv(context, endpoint)
                 val connection = sendPlayback(endpoint, payload)
-                withContext(Dispatchers.IO) { runCatching { store.saveSession(connection) } }
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (connection.endpoint != endpoint && store.load() == endpoint) store.save(connection.endpoint)
+                        store.saveSession(connection)
+                    }
+                }
                 latestStarted()
+                // History and library synchronization must never delay the first TV frame.
+                TvBackgroundSync.get(context).triggerNow(force = true)
                 busy = false
                 onDismiss()
             } catch (_: TimeoutCancellationException) {
@@ -210,8 +226,7 @@ internal fun TvLinkDialog(
         pinInput = ""
         busy = false
         status = "Linked"
-        TvBackgroundSync.get(context).triggerNow(force = true)
-        if (playing) transfer(paired)
+        if (playing) transfer(paired) else TvBackgroundSync.get(context).triggerNow(force = true)
     }
 
     fun submitPin(device: TvDiscoveredDevice, pin: String) {

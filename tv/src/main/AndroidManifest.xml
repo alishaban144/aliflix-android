@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:allowBackup="false" android:label="Aliflix Companion"
+    <application android:allowBackup="false" android:name=".TvApplication" android:label="Aliflix TV"
         android:icon="@drawable/tv_icon" android:banner="@drawable/tv_banner"
         android:theme="@style/AliflixTvTheme" android:usesCleartextTraffic="true">
         <provider android:name="androidx.core.content.FileProvider"

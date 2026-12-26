@@ -24,6 +24,8 @@ data class TvMedia(
     val genres: List<String> = emptyList(),
     val originalLanguage: String = "",
     val lastPlayedAt: Long = 0L,
+    val runtimeMinutes: Int = 0,
+    val imdbId: String = "",
 ) {
     val key: String get() = "${type.route}:$id"
     val posterUrl: String get() = posterUrl("w342")
@@ -53,6 +55,8 @@ data class TvMedia(
             rating = if (rating > 0.0) rating else other.rating,
             genres = genres.ifEmpty { other.genres },
             originalLanguage = originalLanguage.ifBlank { other.originalLanguage },
+            imdbId = imdbId.ifBlank { other.imdbId },
+            runtimeMinutes = runtimeMinutes.takeIf { it > 0 } ?: other.runtimeMinutes,
             lastPlayedAt = maxOf(lastPlayedAt, other.lastPlayedAt),
         )
     }
@@ -157,3 +161,6 @@ data class TvSkipSegment(
     val startMs: Long,
     val endMs: Long,
 )
+
+internal fun com.aliflix.tvlink.TvProgressEntry.canResume(): Boolean =
+    positionMs >= 10_000L && durationMs > 0L && positionMs < durationMs * 0.9

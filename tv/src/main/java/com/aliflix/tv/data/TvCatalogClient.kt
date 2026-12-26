@@ -2,15 +2,12 @@ package com.aliflix.tv.data
 
 import android.content.Context
 import android.util.AtomicFile
-import com.aliflix.app.player.HeardWord
 import com.aliflix.app.player.SubtitleCue
 import com.aliflix.tv.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -19,13 +16,14 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-/** Direct HTTPS client for Aliflix's Cloudflare Worker catalogue, instant search, subtitles, and Whisper ASR. */
+/** Direct HTTPS client for Aliflix's Cloudflare Worker catalogue, instant search and subtitles. */
 class TvCatalogClient(private val context: Context) {
     private val baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/')
     private val snapshotFile = AtomicFile(context.filesDir.resolve("tv-home-snapshot.json"))
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(16, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -36,6 +34,8 @@ class TvCatalogClient(private val context: Context) {
     suspend fun fetchHome(): TvHomeFeed = withContext(Dispatchers.IO) {
         val body = get("$baseUrl/v3/home")
         val json = JSONObject(body)
+        val parsed = parseHome(json)
+        check(parsed.hero.isNotEmpty())
         runCatching {
             val out = snapshotFile.startWrite()
             try {
@@ -45,33 +45,33 @@ class TvCatalogClient(private val context: Context) {
                 snapshotFile.failWrite(out)
             }
         }
-        parseHome(json)
+        parsed
     }
 
     suspend fun search(query: String, type: String = "all"): Triple<List<TvMedia>, List<TvPerson>, String?> =
         withContext(Dispatchers.IO) {
             val encoded = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.name())
             val json = JSONObject(get("$baseUrl/v3/search/catalogue?query=$encoded&type=$type&page=1"))
-            val items = json.optJSONArray("results").mapObjects(::parseMedia)
+            val items = json.optJSONArray("results").mapObjects(::parseMedia).distinctBy(TvMedia::key)
             val people = json.optJSONArray("people").mapObjects { o ->
                 val id = o.optInt("tmdbId")
                 val name = o.optString("name").trim()
                 if (id > 0 && name.isNotEmpty()) TvPerson(id, name, o.optString("profilePath")) else null
             }
             val corrected = json.optString("correctedQuery").takeIf { it.isNotBlank() }
-            Triple(items, people, corrected)
+            Triple(items, people.distinctBy(TvPerson::id), corrected)
         }
 
-    suspend fun details(media: TvMedia): TvTitleDetail = withContext(Dispatchers.IO) {
+    suspend fun details(media: TvMedia, includeSeasons: Boolean = true): TvTitleDetail = withContext(Dispatchers.IO) {
         val json = JSONObject(get("$baseUrl/v3/titles/${media.type.route}/${media.id}"))
-        val resolved = parseMedia(json) ?: media
-        val seasons = if (resolved.type == TvMediaType.TV) {
+        val resolved = parseMedia(json)?.enrichWith(media) ?: media
+        val seasons = if (includeSeasons && resolved.type == TvMediaType.TV) {
             runCatching {
                 val arr = JSONObject(get("$baseUrl/v3/tv/${resolved.id}/seasons")).optJSONArray("seasons")
                 (0 until (arr?.length() ?: 0)).mapNotNull { i ->
                     val o = arr!!.optJSONObject(i) ?: return@mapNotNull null
                     o.optInt("number", o.optInt("season_number", -1)).takeIf { it >= 1 }
-                }.sorted()
+                }.distinct().sorted()
             }.getOrDefault(listOf(1))
         } else emptyList()
         TvTitleDetail(
@@ -85,8 +85,8 @@ class TvCatalogClient(private val context: Context) {
                 val id = o.optInt("tmdbId")
                 val name = o.optString("name").trim()
                 if (id > 0 && name.isNotEmpty()) TvPerson(id, name, o.optString("profilePath")) else null
-            },
-            recommendations = json.optJSONArray("recommendations").mapObjects(::parseMedia),
+            }.distinctBy(TvPerson::id),
+            recommendations = json.optJSONArray("recommendations").mapObjects(::parseMedia).distinctBy(TvMedia::key),
         )
     }
 
@@ -98,7 +98,7 @@ class TvCatalogClient(private val context: Context) {
             name = p?.optString("name").orEmpty(),
             profilePath = p?.optString("profilePath").orEmpty(),
         )
-        val results = json.optJSONArray("results").mapObjects(::parseMedia)
+        val results = json.optJSONArray("results").mapObjects(::parseMedia).distinctBy(TvMedia::key)
         TvPersonCredits(person, results)
     }
 
@@ -107,7 +107,7 @@ class TvCatalogClient(private val context: Context) {
         val arr = json.optJSONArray("episodes") ?: return@withContext emptyList()
         arr.mapObjects { o ->
             val num = o.optInt("number", o.optInt("episode_number", 0))
-            if (num <= 0) return@mapObjects null
+            if (num <= 0 || o.optInt("seasonNumber", season) != season) return@mapObjects null
             TvEpisode(
                 season = o.optInt("seasonNumber", o.optInt("season_number", season)),
                 number = num,
@@ -115,7 +115,7 @@ class TvCatalogClient(private val context: Context) {
                 stillPath = o.optString("stillPath").ifBlank { o.optString("still_path") },
                 runtimeMinutes = o.optInt("runtime"),
             )
-        }
+        }.distinctBy { it.number }.sortedBy { it.number }
     }
 
     suspend fun searchSubtitles(
@@ -145,7 +145,7 @@ class TvCatalogClient(private val context: Context) {
                 hearingImpaired = o.optBoolean("hearingImpaired"),
                 downloadToken = token,
             )
-        }.sortedBy { opt ->
+        }.distinctBy { it.downloadToken }.distinctBy { it.id }.sortedBy { opt ->
             val name = "${opt.releaseName} ${opt.fileName}".lowercase()
             val editionPenalty = when {
                 listOf("web-dl", "webdl", "webrip", "amzn", "nf", "dsnp").any { it in name } -> 0
@@ -167,33 +167,6 @@ class TvCatalogClient(private val context: Context) {
         toWebVtt(text)
     }
 
-    suspend fun transcribeAudioTimingWav(wavBytes: ByteArray, language: String = ""): List<HeardWord>? =
-        withContext(Dispatchers.IO) {
-            val langParam = language.trim().lowercase().take(2).takeIf { it.matches(Regex("[a-z]{2}")) }
-            val url = if (langParam != null) "$baseUrl/v3/subtitles/audio-timing?language=$langParam"
-            else "$baseUrl/v3/subtitles/audio-timing"
-            val req = Request.Builder()
-                .url(url)
-                .post(wavBytes.toRequestBody("audio/wav".toMediaType()))
-                .build()
-            runCatching {
-                http.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) return@runCatching null
-                    val raw = res.body?.string() ?: return@runCatching null
-                    val json = JSONObject(raw)
-                    val words = json.optJSONArray("words") ?: return@runCatching emptyList()
-                    (0 until words.length()).mapNotNull { i ->
-                        val o = words.optJSONObject(i) ?: return@mapNotNull null
-                        val text = o.optString("word").trim()
-                        val start = o.optDouble("start", Double.NaN)
-                        val end = o.optDouble("end", Double.NaN)
-                        if (text.isEmpty() || !start.isFinite() || !end.isFinite() || end <= start) null
-                        else HeardWord(text, start, end, endReliable = true, measuredEnd = true)
-                    }
-                }
-            }.getOrNull()
-        }
-
     suspend fun fetchSkipMarkers(imdbId: String, season: Int, episode: Int): List<TvSkipSegment> =
         withContext(Dispatchers.IO) {
             if (!imdbId.startsWith("tt") || season < 1 || episode < 1) return@withContext emptyList()
@@ -214,30 +187,25 @@ class TvCatalogClient(private val context: Context) {
             }.getOrDefault(emptyList())
         }
 
-    private fun get(url: String): String =
-        http.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { res ->
-            if (!res.isSuccessful) error("HTTP ${res.code}")
-            res.body?.string().orEmpty()
-        }
+    private suspend fun get(url: String): String =
+        http.fetch(Request.Builder().url(url).header("Accept", "application/json").build(), 4 * 1024 * 1024)
+            .toString(Charsets.UTF_8)
 
-    private fun getBytes(url: String): ByteArray =
-        http.newCall(Request.Builder().url(url).build()).execute().use { res ->
-            if (!res.isSuccessful) error("HTTP ${res.code}")
-            res.body?.bytes() ?: ByteArray(0)
-        }
+    private suspend fun getBytes(url: String): ByteArray =
+        http.fetch(Request.Builder().url(url).build(), 4 * 1024 * 1024)
 
     private fun parseHome(json: JSONObject): TvHomeFeed {
         val heroList = buildList {
             json.optJSONObject("hero")?.let { parseMedia(it)?.let(::add) }
-            json.optJSONArray("heroItems").mapObjects(::parseMedia).forEach(::add)
+            json.optJSONArray("heroItems").mapObjects(::parseMedia).distinctBy(TvMedia::key).forEach(::add)
         }.distinctBy(TvMedia::key)
         val rails = json.optJSONArray("rails").mapObjects { o ->
             val id = o.optString("id", o.optString("title"))
             val title = o.optString("title").ifBlank { return@mapObjects null }
-            val items = o.optJSONArray("items").mapObjects(::parseMedia)
+            val items = o.optJSONArray("items").mapObjects(::parseMedia).distinctBy(TvMedia::key)
             if (items.isEmpty()) return@mapObjects null
             TvRail(id, title, items, ranked = id.contains("trending", true))
-        }
+        }.distinctBy { it.id }
         val effectiveHero = heroList.ifEmpty { rails.firstOrNull()?.items?.take(6).orEmpty() }
         return TvHomeFeed(effectiveHero, rails)
     }
@@ -250,7 +218,7 @@ class TvCatalogClient(private val context: Context) {
         val releaseDate = o.optString("releaseDate").ifBlank { o.optString("first_air_date") }
         val genresArr = o.optJSONArray("genres")
         val genres = (0 until (genresArr?.length() ?: 0)).mapNotNull { i ->
-            genresArr!!.optString(i).takeIf { it.isNotBlank() }
+            (genresArr!!.optJSONObject(i)?.optString("name") ?: genresArr.optString(i)).takeIf { it.isNotBlank() }
         }
         return TvMedia(
             id = id,
@@ -262,6 +230,8 @@ class TvCatalogClient(private val context: Context) {
             rating = o.optDouble("tmdbRating", o.optDouble("rating", 0.0)).takeIf { it.isFinite() } ?: 0.0,
             genres = genres,
             originalLanguage = o.optString("originalLanguage"),
+            runtimeMinutes = o.optInt("runtimeMinutes"),
+            imdbId = o.optString("imdbId"),
         )
     }
 
@@ -272,11 +242,12 @@ class TvCatalogClient(private val context: Context) {
 
     private fun extractSubtitleTextFromZip(bytes: ByteArray): String {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-            while (true) {
+            var remaining = 20
+            while (remaining-- > 0) {
                 val entry = zip.nextEntry ?: break
                 val name = entry.name.lowercase()
                 if (!entry.isDirectory && (name.endsWith(".srt") || name.endsWith(".vtt"))) {
-                    return zip.readBytes().toString(Charsets.UTF_8)
+                    return zip.readLimited(2 * 1024 * 1024).toString(Charsets.UTF_8)
                 }
             }
         }
@@ -286,7 +257,7 @@ class TvCatalogClient(private val context: Context) {
     companion object {
         fun toWebVtt(raw: String): String {
             val cleaned = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n").trim()
-            if (cleaned.isBlank()) return ""
+            if ("-->" !in cleaned) return ""
             if (cleaned.startsWith("WEBVTT")) return cleaned
             val body = cleaned.replace(Regex("(\\d{2}:\\d{2}:\\d{2}),(\\d{3})"), "$1.$2")
             return "WEBVTT\n\n$body\n"

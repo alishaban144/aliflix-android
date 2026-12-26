@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import com.aliflix.tv.TvDeviceProfile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,17 +20,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +85,7 @@ fun TvCardSurface(
     onFocused: (() -> Unit)? = null,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
+    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
@@ -97,7 +95,7 @@ fun TvCardSurface(
             focused -> focusedScale
             else -> 1f
         },
-        animationSpec = tween(durationMillis = 120),
+        animationSpec = tween(durationMillis = if (reduced) 0 else 120),
         label = "tv-card-scale",
     )
     LaunchedEffect(focused) {
@@ -142,6 +140,7 @@ fun TvActionButton(
     fillProgress: Float? = null,
     onFocused: (() -> Unit)? = null,
 ) {
+    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
@@ -151,7 +150,7 @@ fun TvActionButton(
             focused -> 1.04f
             else -> 1f
         },
-        animationSpec = tween(durationMillis = 110),
+        animationSpec = tween(durationMillis = if (reduced) 0 else 110),
         label = "tv-btn-scale",
     )
     val bg by animateColorAsState(
@@ -164,7 +163,7 @@ fun TvActionButton(
             selected -> TvPalette.AccentContainer
             else -> Color.White.copy(alpha = 0.13f)
         },
-        animationSpec = tween(110),
+        animationSpec = tween(if (reduced) 0 else 110),
         label = "tv-btn-bg",
     )
     val fg by animateColorAsState(
@@ -175,7 +174,7 @@ fun TvActionButton(
             selected -> TvPalette.AccentFocus
             else -> TvPalette.ContentPrimary
         },
-        animationSpec = tween(110),
+        animationSpec = tween(if (reduced) 0 else 110),
         label = "tv-btn-fg",
     )
     val shape = RoundedCornerShape(8.dp)
@@ -191,7 +190,7 @@ fun TvActionButton(
                 scaleY = scale
             }
             .clip(shape)
-            .background(if (fillProgress != null) TvPalette.AccentPrimary.copy(alpha = 0.30f) else bg, shape)
+            .background(bg, shape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -203,13 +202,13 @@ fun TvActionButton(
         if (fillProgress != null) {
             Box(
                 modifier = Modifier.matchParentSize(),
-                contentAlignment = Alignment.CenterStart,
+                contentAlignment = Alignment.BottomStart,
             ) {
                 Box(
                     Modifier
-                        .fillMaxHeight()
+                        .height(4.dp)
                         .fillMaxWidth(fillProgress.coerceIn(0f, 1f))
-                        .background(if (focused) TvPalette.ContentPrimary else TvPalette.AccentPrimary),
+                        .background(if (focused) TvPalette.AccentPrimary else TvPalette.ContentPrimary),
                 )
             }
         }
@@ -246,6 +245,7 @@ fun TvUnderlineTab(
     badgeDot: Boolean = false,
     onFocused: (() -> Unit)? = null,
 ) {
+    val reduced = TvDeviceProfile.get(LocalContext.current).isConstrainedTv
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
@@ -255,7 +255,7 @@ fun TvUnderlineTab(
             focused -> 1.04f
             else -> 1f
         },
-        animationSpec = tween(durationMillis = 100),
+        animationSpec = tween(durationMillis = if (reduced) 0 else 100),
         label = "tv-tab-scale",
     )
     val bg = when {
@@ -453,12 +453,8 @@ fun TvConfirmOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.78f))
-            .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.Back) {
-                    onDismiss()
-                    true
-                } else false
-            },
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .focusGroup(),
         contentAlignment = Alignment.Center,
     ) {
         Column(

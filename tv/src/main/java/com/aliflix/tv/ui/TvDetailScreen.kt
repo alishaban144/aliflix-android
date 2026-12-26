@@ -21,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -68,14 +67,15 @@ fun TvDetailScreen(
         }
         runCatching { catalog.details(media) }.onSuccess { d ->
             detail = d
-            if (d.seasons.isNotEmpty() && selectedSeason !in d.seasons) {
+            if (d.seasons.isNotEmpty() && selectedSeason !in d.seasons && episodes.isEmpty()) {
                 selectedSeason = d.seasons.first()
             }
         }
     }
 
-    LaunchedEffect(media.key, selectedSeason, detail != null) {
+    LaunchedEffect(media.key, selectedSeason) {
         if (media.type != TvMediaType.TV) return@LaunchedEffect
+        episodes = emptyList()
         loadingEpisodes = true
         runCatching { catalog.episodes(media.id, selectedSeason) }.onSuccess { episodes = it }
         loadingEpisodes = false
@@ -96,10 +96,8 @@ fun TvDetailScreen(
         maxWidthPx = if (profile.isConstrainedTv) 780 else 1280,
         maxHeightPx = if (profile.isConstrainedTv) 440 else 720,
     )
-    val resumable = savedProgress != null &&
-        savedProgress.durationMs > 0L &&
-        savedProgress.positionMs > 15_000L &&
-        savedProgress.positionMs < savedProgress.durationMs * 0.9
+    val resumable = savedProgress != null && savedProgress.canResume() &&
+        (media.type == TvMediaType.MOVIE || savedProgress.season == selectedSeason)
 
     Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
         AsyncImage(
@@ -181,7 +179,7 @@ fun TvDetailScreen(
                             },
                             modifier = Modifier.focusRequester(playFocus),
                         )
-                        if (savedProgress != null && savedProgress.positionMs > 60_000L) {
+                        if (resumable) {
                             TvActionButton(
                                 label = "Start Over",
                                 icon = Icons.Rounded.Replay,
@@ -227,7 +225,7 @@ fun TvDetailScreen(
                                 TvUnderlineTab(
                                     label = "Season $s",
                                     selected = selectedSeason == s,
-                                    onClick = { selectedSeason = s },
+                                    onClick = { if (selectedSeason != s) { episodes = emptyList(); selectedSeason = s } },
                                 )
                             }
                         }
@@ -245,7 +243,7 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.focusGroup().focusRestorer(),
+                            modifier = Modifier.focusGroup(),
                         ) {
                             items(episodes, key = { "s${it.season}e${it.number}" }) { ep ->
                                 val epProg = library.progress["${media.key}:s${ep.season}:e${ep.number}"]
@@ -279,7 +277,7 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.focusGroup().focusRestorer(),
+                            modifier = Modifier.focusGroup(),
                         ) {
                             items(cast, key = { "c:${it.id}" }) { person ->
                                 TvCastCard(person = person, onClick = { onOpenPerson(person) })
@@ -303,7 +301,7 @@ fun TvDetailScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.focusGroup().focusRestorer(),
+                            modifier = Modifier.focusGroup(),
                         ) {
                             items(recs, key = TvMedia::key) { rec ->
                                 TvPosterCard(media = rec, profile = profile, onClick = { onOpenDetail(rec) })

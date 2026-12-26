@@ -162,6 +162,13 @@ internal suspend fun <T : Any> racePlaybackSources(
             it.source.identity == MobilePlaybackProvider.FILMO &&
                 !ProviderHealthTracker.store.isInCooldown(MobilePlaybackProvider.FILMO)
         }
+    // Give the first source one head start. Queued mirrors must not pay that delay
+    // again every time a slot opens, especially on a two-slot connection.
+    val startBackups = CompletableDeferred<Unit>()
+    val stagger = launch {
+        delay(if (indianCatalogue) 250L else config.staggerDelayMs)
+        startBackups.complete(Unit)
+    }
     val filmoPriority = filmoFirst?.let { CompletableDeferred<Unit>() }
     val priorityDeadline = filmoFirst?.let {
         launch {
@@ -176,19 +183,18 @@ internal suspend fun <T : Any> racePlaybackSources(
                     try {
                         attempt(candidate)
                     } catch (error: Exception) {
+                        startBackups.complete(Unit)
                         filmoPriority?.complete(Unit)
                         throw error
                     }
                 } else {
-                    if (indianCatalogue && (candidate.source.identity.isIndianCatalogue ||
-                            candidate.source.identity == MobilePlaybackProvider.FLIXER ||
-                            candidate.source.identity == PlaybackProviderId.MOVIEPIRE)) delay(250)
-                    else if (filmoPriority == null) delay(config.staggerDelayMs)
+                    if (filmoPriority == null) startBackups.await()
                     attempt(candidate).also { filmoPriority?.await() }
                 }
             }
         }, parallelism = config.maxRaceParallelism, awaitLoserCleanup = false)
     } finally {
+        stagger.cancel()
         priorityDeadline?.cancel()
     }
 }

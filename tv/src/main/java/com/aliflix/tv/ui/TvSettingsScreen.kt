@@ -19,7 +19,7 @@ import com.aliflix.tv.BuildConfig
 import com.aliflix.tv.TvUpdateUi
 import com.aliflix.tvlink.TvSyncedPreferences
 
-private val SUBTITLE_LANGUAGES = listOf(
+internal val SUBTITLE_LANGUAGES = listOf(
     "en" to "English",
     "ar" to "Arabic",
     "de" to "German",
@@ -28,16 +28,16 @@ private val SUBTITLE_LANGUAGES = listOf(
     "tr" to "Turkish",
 )
 
-private val PLAYBACK_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+internal val PLAYBACK_SPEEDS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
-private val SUBTITLE_SIZES = listOf(
+internal val SUBTITLE_SIZES = listOf(
     18f to "Small",
     24f to "Medium",
     30f to "Large",
     36f to "Extra Large",
 )
 
-private val SUBTITLE_OPACITIES = listOf(0f, 0.25f, 0.5f, 0.75f)
+internal val SUBTITLE_OPACITIES = listOf(0f, 0.25f, 0.5f, 0.75f)
 
 /**
  * Dedicated 10-foot TV Settings screen with Update permanently placed as Section 1.

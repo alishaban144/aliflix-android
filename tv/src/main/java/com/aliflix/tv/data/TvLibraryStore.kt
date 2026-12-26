@@ -116,7 +116,7 @@ class TvLibraryStore(private val storageFile: File) {
     private val writer = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tv-library-writer").apply { isDaemon = true }
     }
-    private val pendingWrite = AtomicReference<TvSyncPayload?>(null)
+    private val pendingWrite = AtomicReference<TvLibraryState?>(null)
     private val _state = MutableStateFlow(load())
     val state: StateFlow<TvLibraryState> = _state.asStateFlow()
 
@@ -135,30 +135,17 @@ class TvLibraryStore(private val storageFile: File) {
         )
     }.getOrDefault(TvLibraryState())
 
-    @Synchronized
-    private fun persist(next: TvLibraryState, synchronous: Boolean = false) {
+    private fun persist(next: TvLibraryState) {
         _state.value = next
-        val payload = TvSyncPayload(
-            myList = next.myList.map(TvMedia::toEntry),
-            favorites = next.favorites.map(TvMedia::toEntry),
-            recent = next.recent.map(TvMedia::toEntry),
-            progress = next.progress.values.toList(),
-            preferences = next.preferences,
-            syncedAt = next.lastSyncAt,
-        )
-        if (synchronous) {
-            pendingWrite.set(null)
-            writePayload(payload)
-            return
-        }
-        val wasEmpty = pendingWrite.getAndSet(payload) == null
-        if (wasEmpty) {
+        if (pendingWrite.getAndSet(next) == null) {
             writer.execute {
                 val snapshot = pendingWrite.getAndSet(null) ?: return@execute
-                writePayload(snapshot)
+                runCatching { writePayload(payload(snapshot)) }
             }
         }
     }
+
+    fun close() = writer.shutdown()
 
     private fun writePayload(payload: TvSyncPayload) {
         val out = file.startWrite()
@@ -196,8 +183,9 @@ class TvLibraryStore(private val storageFile: File) {
         }
     }
 
-    fun exportPayload(): TvSyncPayload {
-        val current = _state.value
+    fun exportPayload() = payload(_state.value)
+
+    private fun payload(current: TvLibraryState): TvSyncPayload {
         return TvSyncPayload(
             myList = current.myList.map(TvMedia::toEntry),
             favorites = current.favorites.map(TvMedia::toEntry),
@@ -225,7 +213,7 @@ class TvLibraryStore(private val storageFile: File) {
     fun markPlayed(media: TvMedia) {
         val now = System.currentTimeMillis()
         val cur = _state.value
-        val stamped = media.copy(lastPlayedAt = now)
+        val stamped = media.enrichWith(cur.recent.find { it.key == media.key }).copy(lastPlayedAt = now)
         val next = (listOf(stamped) + cur.recent.filterNot { it.key == media.key }).take(100)
         persist(cur.copy(recent = next))
     }
@@ -268,7 +256,8 @@ class TvLibraryStore(private val storageFile: File) {
         val cur = _state.value
         val nextProgress = LinkedHashMap<String, TvProgressEntry>(cur.progress)
         nextProgress[key] = entry
-        val stamped = media.copy(lastPlayedAt = now)
+        while (nextProgress.size > 300) nextProgress.remove(nextProgress.minBy { it.value.updatedAt }.key)
+        val stamped = media.enrichWith(cur.recent.find { it.key == media.key }).copy(lastPlayedAt = now)
         val nextRecent = (listOf(stamped) + cur.recent.filterNot { it.key == media.key }).take(100)
         persist(cur.copy(recent = nextRecent, progress = nextProgress))
     }
@@ -290,7 +279,7 @@ class TvLibraryStore(private val storageFile: File) {
 
     fun clear() {
         pendingWrite.set(null)
-        runCatching { file.delete() }
+        writer.execute { runCatching { file.delete() } }
         _state.value = TvLibraryState()
     }
 }

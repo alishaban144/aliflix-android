@@ -39,7 +39,8 @@ class LightweightSpeechBuffer(
     private var currentChannels = 2
     private var currentEncoding = C.ENCODING_PCM_16BIT
     private var cursorUs = 0L
-    private var frameAccumulator = DoubleArray(0)
+    private var phase8 = 0
+    private var phase16 = 0
     private var downSampleAccum = 0.0
     private var downSampleCount = 0
     private val block8k = ShortArray(160) // 20 ms @ 8 kHz
@@ -65,6 +66,8 @@ class LightweightSpeechBuffer(
             cursorUs = if (positionUs >= 0L) positionUs else 0L
             block8kFill = 0
             block16kFill = 0
+            phase8 = 0
+            phase16 = 0
             downSampleAccum = 0.0
             downSampleCount = 0
             asrAccum = 0.0
@@ -76,13 +79,8 @@ class LightweightSpeechBuffer(
 
     fun reset() {
         synchronized(lock) {
-            generation++
+            discontinuity(0)
             evidence.clear()
-            pcm16k.clear()
-            pcmStartFrame = 0L
-            cursorUs = 0L
-            block8kFill = 0
-            block16kFill = 0
             spectralVad.reset()
         }
     }
@@ -100,8 +98,6 @@ class LightweightSpeechBuffer(
             val sr = currentSampleRate.coerceAtLeast(8_000)
             val ch = currentChannels.coerceAtLeast(1)
             val bytesPerSample = if (currentEncoding == C.ENCODING_PCM_FLOAT) 4 else 2
-            val step8 = sr.toDouble() / 8_000.0
-            val step16 = sr.toDouble() / 16_000.0
             val frameSize = bytesPerSample * ch
             while (dup.remaining() >= frameSize) {
                 val mono = when (ch) {
@@ -122,7 +118,9 @@ class LightweightSpeechBuffer(
                 }
                 downSampleAccum += mono
                 downSampleCount++
-                if (downSampleCount >= step8) {
+                phase8 += 8_000
+                if (phase8 >= sr) {
+                    phase8 -= sr
                     val sample = (downSampleAccum / downSampleCount).coerceIn(-1.0, 1.0)
                     block8k[block8kFill++] = (sample * 32767.0).toInt().toShort()
                     downSampleAccum = 0.0
@@ -138,9 +136,12 @@ class LightweightSpeechBuffer(
                         block8kFill = 0
                     }
                 }
+                if (maxPcmFrames <= 0) continue
                 asrAccum += mono
                 asrCount++
-                if (asrCount >= step16) {
+                phase16 += minOf(16_000, sr)
+                if (phase16 >= sr) {
+                    phase16 -= sr
                     val sample = (asrAccum / asrCount).coerceIn(-1.0, 1.0)
                     block16k[block16kFill++] = (sample * 32767.0).toInt().toShort()
                     asrAccum = 0.0

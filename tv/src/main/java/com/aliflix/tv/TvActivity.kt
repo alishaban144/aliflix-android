@@ -4,7 +4,6 @@ package com.aliflix.tv
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.media.audiofx.LoudnessEnhancer
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -24,11 +23,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.session.MediaSession
+import androidx.media3.common.C
+import com.aliflix.tv.playback.attemptOrNull
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.Flow
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.Coil
@@ -37,8 +37,6 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.size.Precision
-import com.aliflix.app.player.LightweightSpeechBuffer
-import com.aliflix.app.player.LightweightSpeechRenderersFactory
 import com.aliflix.tv.data.*
 import com.aliflix.tv.playback.TvStandaloneSubtitleSync
 import com.aliflix.tv.playback.TvStreamResolver
@@ -68,7 +66,21 @@ private enum class TvConfirmAction {
     CLEAR_HISTORY,
 }
 
-class TvActivity : ComponentActivity(), ImageLoaderFactory {
+class TvApplication : android.app.Application(), ImageLoaderFactory {
+    override fun newImageLoader(): ImageLoader {
+        val profile = TvDeviceProfile.get(this)
+        return ImageLoader.Builder(this)
+            .memoryCache { MemoryCache.Builder(this).maxSizePercent(profile.coilMemoryPercent).build() }
+            .diskCache { DiskCache.Builder().directory(File(cacheDir, "tv_images")).maxSizeBytes(profile.coilDiskBytes).build() }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .allowRgb565(true)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
+}
+
+class TvActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -80,16 +92,32 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private lateinit var updater: TvUpdater
 
     private var receiver: TvReceiver? = null
+    private var localAddress by mutableStateOf<String?>(null)
     private var receiverFingerprint by mutableStateOf<String?>(null)
     private var discovery: TvDiscoveryResponder? = null
     private var nsdManager: NsdManager? = null
     private var nsdRegistration: NsdManager.RegistrationListener? = null
     private var lastSavedProgressSec = -1L
 
-    private val speechBuffer = LightweightSpeechBuffer()
-    private var exo: ExoPlayer? = null
-    private var loudnessEnhancer: LoudnessEnhancer? = null
-    private var session: MediaSession? = null
+    private lateinit var engine: TvPlayerEngine
+    private val exo get() = engine.player
+    private var foreground = false
+    private var resumeOnStart = false
+    private var playbackScope: CoroutineScope? = null
+    private var subtitleJob: Job? = null
+    private var parseJob: Job? = null
+    private var searchJob: Job? = null
+    private var statusJob: Job? = null
+    private var linkJob: Job? = null
+    private var libraryReady by mutableStateOf(false)
+    private var hasCaptions by mutableStateOf(false)
+    private var playerTitle by mutableStateOf("")
+    private var seekPending = 0L
+    private var lastSeekTime = 0L
+    private val commitSeek = Runnable {
+        exo?.seekTo(seekPending)
+        lastSeekTime = 0L
+    }
     private lateinit var playerView: PlayerView
     private lateinit var externalCaptions: TvExternalCaptions
 
@@ -108,8 +136,9 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private var activeHandoffId: String? = null
     private var handoffState = "idle"
     private var handoffStarted = false
+    private var lastPhoneCaptions: TvCaptions? = null
     private var syncRequestNonce = ""
-    private var syncRequestedAt = 0L
+    private var selectedSubtitleLanguage by mutableStateOf("en")
     private var currentPlayback by mutableStateOf<TvPlayback?>(null)
     private var currentVtt = ""
     private var activeMedia by mutableStateOf<TvMedia?>(null)
@@ -145,7 +174,12 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     private var subtitleOptions by mutableStateOf<List<TvSubtitleOption>>(emptyList())
     private var loadingSubtitles by mutableStateOf(false)
     private var hideControlsRunnable: Runnable? = null
-    private var resolveJob: Job? = null
+    internal lateinit var sources: (TvMedia, Int, Int, String?, Boolean, Set<String>) -> Flow<Pair<String, TvStream>>
+    private var recover: (() -> Unit)? = null
+    private var played = false
+    private var bufferSince = 0L
+    private var dismissNext by mutableIntStateOf(0)
+    private var introVisible = false
     private var syncJob: Job? = null
     private var tickerRunning = false
 
@@ -155,46 +189,49 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
             if (p != null && route == TvRoute.PLAYER) {
                 val pos = p.currentPosition.coerceAtLeast(0L)
                 val dur = p.duration.coerceAtLeast(0L)
-                positionMs = pos
+                if (lastSeekTime == 0L && (kotlin.math.abs(positionMs - pos) >= 450L || !p.isPlaying)) positionMs = pos
                 durationMs = dur
                 isPlaying = p.isPlaying
                 isEnded = p.playbackState == Player.STATE_ENDED
                 buffering = p.playbackState == Player.STATE_BUFFERING
-                externalCaptions.render(pos)
-                val sec = pos / 1000L
-                if (dur > 0L && sec > 0L && activeMedia != null && (lastSavedProgressSec < 0L || sec - lastSavedProgressSec >= 10L)) {
-                    lastSavedProgressSec = sec
-                    activeMedia?.let { m ->
-                        libraryStore.saveProgress(m, activeSeason, activeEpisodeNumber, currentPlayback?.title.orEmpty(), pos, dur)
-                    }
+                if (activeHandoffId != null && handoffStarted) handoffState = if (isEnded) "ended" else "playing"
+                if (p.isPlaying && !played) {
+                    played = true
+                    activeMedia?.let(libraryStore::markPlayed)
                 }
-                main.postDelayed(this, 100L)
+                externalCaptions.render(pos)
+                if (buffering && p.playWhenReady) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (bufferSince == 0L) bufferSince = now
+                    if (now - bufferSince >= 12_000) {
+                        recoverPlayback()
+                        return
+                    }
+                } else bufferSince = 0L
+                val sec = pos / 1000L
+                if (played && dur > 0 && sec > 0 && (lastSavedProgressSec < 0 || kotlin.math.abs(sec - lastSavedProgressSec) >= 10)) {
+                    savePosition()
+                }
+                main.postDelayed(this, if (hasCaptions && isPlaying) 100L else 300L)
             } else {
                 tickerRunning = false
             }
         }
     }
 
-    override fun newImageLoader(): ImageLoader {
-        val profile = if (::deviceProfile.isInitialized) deviceProfile else TvDeviceProfile.get(this)
-        return ImageLoader.Builder(this)
-            .memoryCache { MemoryCache.Builder(this).maxSizePercent(profile.coilMemoryPercent).build() }
-            .diskCache { DiskCache.Builder().directory(File(cacheDir, "tv_images")).maxSizeBytes(profile.coilDiskBytes).build() }
-            .bitmapConfig(Bitmap.Config.RGB_565)
-            .allowRgb565(true)
-            .precision(Precision.INEXACT)
-            .crossfade(false)
-            .build()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deviceProfile = TvDeviceProfile.get(this)
-        Coil.setImageLoader(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        libraryStore = TvLibraryStore(this)
+        scope.launch {
+            val store = withContext(Dispatchers.IO) { TvLibraryStore(applicationContext) }
+            libraryStore = store
+            libraryReady = true
+            if (foreground) startLinkServices()
+        }
         catalog = TvCatalogClient(this)
         streamResolver = TvStreamResolver(this)
+        sources = streamResolver::candidates
         standaloneSync = TvStandaloneSubtitleSync(catalog)
         updater = TvUpdater(this) { state -> updateUi = state }
         updateUi = updater.state
@@ -204,17 +241,15 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
         playerView = PlayerView(this).apply {
             useController = false
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         externalCaptions = TvExternalCaptions(playerView.subtitleView!!)
 
-        homeFeed = catalog.loadCachedHome()
-        homeFeed?.let { feed ->
-            libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
-        }
+        engine = TvPlayerEngine(this, playerView, deviceProfile.isConstrainedTv, ::recoverPlayback)
         route = if (linkedSecret != null) TvRoute.MAIN else TvRoute.PAIRING
-        if (linkedSecret != null) loadHome()
 
         val navFocus = FocusRequester()
         val contentFocus = FocusRequester()
@@ -226,7 +261,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                     when {
                         confirmAction != null -> confirmAction = null
                         route == TvRoute.PLAYER -> when {
-                            playerDrawer != null -> playerDrawer = null
+                            playerDrawer != null -> changeDrawer(null)
+                            nextOverlayVisible -> dismissNext++
                             controlsVisible -> hideControls()
                             else -> exitPlayer()
                         }
@@ -257,7 +293,18 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
         setContent {
             AliflixTvTheme {
+                if (!libraryReady) return@AliflixTvTheme
                 val library by libraryStore.state.collectAsState()
+                val savedTabs = rememberSaveableStateHolder()
+                LaunchedEffect(Unit) {
+                    if (route == TvRoute.MAIN) loadHome()
+                }
+                LaunchedEffect(route, pairingSecret) {
+                    if (route == TvRoute.PAIRING) {
+                        delay((pairingExpires - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+                        rotatePairingCredentials()
+                    }
+                }
                 val homeListState = rememberLazyListState()
                 val hasUpdate = updateUi.action.startsWith("Update") || updateUi.action.startsWith("Install")
 
@@ -331,64 +378,66 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                         onFocusChanged = { navBarFocused = it },
                                     )
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        when (activeTab) {
-                                            TvNavTab.HOME -> TvHomeScreen(
-                                                feed = homeFeed,
-                                                loading = homeLoading,
-                                                library = library,
-                                                profile = deviceProfile,
-                                                listState = homeListState,
-                                                navFocusRequester = navFocus,
-                                                contentFocusRequester = contentFocus,
-                                                onPlay = { m -> startStandaloneMedia(m) },
-                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
-                                                onToggleMyList = { m -> libraryStore.toggleMyList(m) },
-                                                onRetryHome = { loadHome() },
-                                            )
-                                            TvNavTab.SEARCH -> TvSearchScreen(
-                                                catalog = catalog,
-                                                homeFeed = homeFeed,
-                                                profile = deviceProfile,
-                                                navFocusRequester = navFocus,
-                                                contentFocusRequester = contentFocus,
-                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
-                                                onOpenPerson = { p -> overlayStack = overlayStack + TvOverlayRoute.Person(p) },
-                                            )
-                                            TvNavTab.MY_SPACE -> TvMySpaceScreen(
-                                                library = library,
-                                                profile = deviceProfile,
-                                                navFocusRequester = navFocus,
-                                                contentFocusRequester = contentFocus,
-                                                onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
-                                            )
-                                            TvNavTab.SETTINGS -> TvSettingsScreen(
-                                                preferences = library.preferences,
-                                                updateUi = updateUi,
-                                                isLinked = linkedSecret != null,
-                                                deviceIp = localIpv4Address().orEmpty(),
-                                                cacheCleared = cacheCleared,
-                                                navFocusRequester = navFocus,
-                                                contentFocusRequester = contentFocus,
-                                                onActivateUpdate = { updater.activate { startActivity(it) } },
-                                                onCheckUpdate = { updater.check() },
-                                                onUpdatePrefs = { transform -> libraryStore.updatePreferences(transform) },
-                                                onOpenPairing = {
-                                                    rotatePairingCredentials()
-                                                    pairingFromSettings = true
-                                                    route = TvRoute.PAIRING
-                                                },
-                                                onRequestUnlink = { confirmAction = TvConfirmAction.UNLINK },
-                                                onClearImageCache = {
-                                                    val loader = Coil.imageLoader(this@TvActivity)
-                                                    loader.memoryCache?.clear()
-                                                    scope.launch(Dispatchers.IO) {
-                                                        @OptIn(coil.annotation.ExperimentalCoilApi::class)
-                                                        runCatching { loader.diskCache?.clear() }
-                                                    }
-                                                    cacheCleared = true
-                                                },
-                                                onRequestClearHistory = { confirmAction = TvConfirmAction.CLEAR_HISTORY },
-                                            )
+                                        savedTabs.SaveableStateProvider(activeTab.name) {
+                                            when (activeTab) {
+                                                TvNavTab.HOME -> TvHomeScreen(
+                                                    feed = homeFeed,
+                                                    loading = homeLoading,
+                                                    library = library,
+                                                    profile = deviceProfile,
+                                                    listState = homeListState,
+                                                    navFocusRequester = navFocus,
+                                                    contentFocusRequester = contentFocus,
+                                                    onPlay = { m -> startStandaloneMedia(m) },
+                                                    onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                                    onToggleMyList = { m -> libraryStore.toggleMyList(m) },
+                                                    onRetryHome = { loadHome() },
+                                                )
+                                                TvNavTab.SEARCH -> TvSearchScreen(
+                                                    catalog = catalog,
+                                                    homeFeed = homeFeed,
+                                                    profile = deviceProfile,
+                                                    navFocusRequester = navFocus,
+                                                    contentFocusRequester = contentFocus,
+                                                    onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                                    onOpenPerson = { p -> overlayStack = overlayStack + TvOverlayRoute.Person(p) },
+                                                )
+                                                TvNavTab.MY_SPACE -> TvMySpaceScreen(
+                                                    library = library,
+                                                    profile = deviceProfile,
+                                                    navFocusRequester = navFocus,
+                                                    contentFocusRequester = contentFocus,
+                                                    onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
+                                                )
+                                                TvNavTab.SETTINGS -> TvSettingsScreen(
+                                                    preferences = library.preferences,
+                                                    updateUi = updateUi,
+                                                    isLinked = linkedSecret != null,
+                                                    deviceIp = localAddress.orEmpty(),
+                                                    cacheCleared = cacheCleared,
+                                                    navFocusRequester = navFocus,
+                                                    contentFocusRequester = contentFocus,
+                                                    onActivateUpdate = { updater.activate { startActivity(it) } },
+                                                    onCheckUpdate = { updater.check() },
+                                                    onUpdatePrefs = { transform -> libraryStore.updatePreferences(transform) },
+                                                    onOpenPairing = {
+                                                        rotatePairingCredentials()
+                                                        pairingFromSettings = true
+                                                        route = TvRoute.PAIRING
+                                                    },
+                                                    onRequestUnlink = { confirmAction = TvConfirmAction.UNLINK },
+                                                    onClearImageCache = {
+                                                        val loader = Coil.imageLoader(this@TvActivity)
+                                                        loader.memoryCache?.clear()
+                                                        scope.launch(Dispatchers.IO) {
+                                                            @OptIn(coil.annotation.ExperimentalCoilApi::class)
+                                                            runCatching { loader.diskCache?.clear() }
+                                                        }
+                                                        cacheCleared = true
+                                                    },
+                                                    onRequestClearHistory = { confirmAction = TvConfirmAction.CLEAR_HISTORY },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -397,7 +446,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
                         TvRoute.PLAYER -> {
                             val pb = currentPlayback
-                            val nextEp = computeNextEpisodeRef()
+                            val nextEp = remember(pb, activeEpisodes, activeMedia) { computeNextEpisodeRef() }
                             val outro = pb?.outroStartMs?.takeIf { it >= 0 }
                                 ?: activeSkipSegments.firstOrNull { it.isOutro }?.startMs ?: -1L
                             val intro = activeSkipSegments.firstOrNull { !it.isOutro }
@@ -405,11 +454,19 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                 (pb != null && pb.introStartMs >= 0 && pb.introEndMs > pb.introStartMs && positionMs in pb.introStartMs until pb.introEndMs)
                             TvPlayerScreen(
                                 playerView = playerView,
-                                title = pb?.title.orEmpty(),
+                                title = playerTitle,
+                                tracks = engine.tracks,
+                                playback = pb,
+                                onPlaybackChange = ::changePlayback,
+                                onTrack = ::selectTrack,
+                                onLanguage = { selectedSubtitleLanguage = it; fetchOnlineSubtitles() },
+                                language = selectedSubtitleLanguage,
+                                dismissNext = dismissNext,
+                                onIntroVisibleChanged = { introVisible = it },
                                 subtitleBadge = activeMedia
                                     ?.takeIf { it.type == TvMediaType.TV && activeEpisodeNumber > 0 }
                                     ?.let { "S$activeSeason E$activeEpisodeNumber" }
-                                    ?.takeUnless { badge -> pb?.title?.endsWith(badge) == true },
+                                    ?.takeUnless { badge -> playerTitle.endsWith(badge) },
                                 isPlaying = isPlaying,
                                 isEnded = isEnded,
                                 buffering = buffering,
@@ -417,13 +474,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                 durationMs = durationMs,
                                 controlsVisible = controlsVisible,
                                 drawerOpen = playerDrawer,
-                                onDrawerChange = { next ->
-                                    playerDrawer = next
-                                    if (next == null) scheduleHideControls() else hideControlsRunnable?.let(main::removeCallbacks)
-                                },
+                                onDrawerChange = ::changeDrawer,
                                 syncStatus = syncStatus,
                                 syncBusy = syncBusy,
-                                hasCaptions = currentVtt.isNotBlank(),
+                                hasCaptions = hasCaptions,
                                 showSkipIntro = showSkip,
                                 nextEpisode = nextEp,
                                 outroStartMs = outro,
@@ -434,30 +488,15 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                                 subtitleOptions = subtitleOptions,
                                 loadingSubtitles = loadingSubtitles,
                                 playbackError = playbackError,
-                                onRetryPlayback = {
-                                    playbackError = null
-                                    val retry = lastPlayRequest
-                                    val pb = currentPlayback
-                                    if (retry != null) retry()
-                                    else if (pb != null) startExoPlayer(pb, playWhenReady = true)
-                                },
+                                onRetryPlayback = { lastPlayRequest?.invoke() },
                                 onNextOverlayVisibleChanged = { nextOverlayVisible = it },
                                 onBack = { exitPlayer() },
-                                onPlayPause = {
-                                    exo?.let { p -> if (p.isPlaying) p.pause() else p.play() }
-                                    scheduleHideControls()
-                                },
-                                onSeekBy = { delta ->
-                                    exo?.let { p -> p.seekTo((p.currentPosition + delta).coerceIn(0L, p.duration.coerceAtLeast(0L))) }
-                                    scheduleHideControls()
-                                },
+                                onPlayPause = ::togglePlay,
+                                onSeekBy = ::seekBy,
                                 onSyncSubtitles = { requestSubtitleSync() },
                                 onOpenSubtitles = { fetchOnlineSubtitles() },
                                 onPickSubtitle = { opt -> applyOnlineSubtitle(opt) },
-                                onDisableSubtitles = {
-                                    currentVtt = ""
-                                    externalCaptions.replace(TvCaptions("", "", 24f, 0f, 0))
-                                },
+                                onDisableSubtitles = { selectTrack(C.TRACK_TYPE_TEXT, null) },
                                 onSkipIntro = {
                                     val end = intro?.endMs ?: pb?.introEndMs ?: -1L
                                     if (end > 0L) exo?.seekTo(end)
@@ -501,9 +540,14 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     override fun onStart() {
         super.onStart()
-        startLinkServices()
+        foreground = true
+        if (libraryReady) startLinkServices()
         updater.check()
-        if (route == TvRoute.PLAYER) startPlayerTicker()
+        if (route == TvRoute.PLAYER && engine.ready && (activeHandoffId == null || handoffStarted)) {
+            startPlayerTicker()
+            if (resumeOnStart) exo?.play()
+        }
+        resumeOnStart = false
     }
 
     override fun onResume() {
@@ -512,6 +556,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     }
 
     override fun onStop() {
+        foreground = false
+        resumeOnStart = exo?.playWhenReady == true
+        exo?.pause()
+        savePosition()
         stopPlayerTicker()
         stopLinkServices()
         super.onStop()
@@ -519,50 +567,102 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_BACKGROUND) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
             runCatching { Coil.imageLoader(this).memoryCache?.clear() }
         }
     }
 
     override fun onDestroy() {
         stopPlayerTicker()
-        resolveJob?.cancel()
-        syncJob?.cancel()
+        playbackScope?.cancel()
         scope.cancel()
-        releasePlayer()
+        main.removeCallbacksAndMessages(null)
+        engine.release()
+        if (libraryReady) libraryStore.close()
         stopLinkServices()
         updater.close()
         super.onDestroy()
     }
 
+    // The framework dispatch hook is also redeclared with library visibility by AndroidX Core.
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && route == TvRoute.PLAYER && confirmAction == null) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU -> {
-                    if (!controlsVisible && playerDrawer == null && !nextOverlayVisible && playbackError == null) {
+        if (route == TvRoute.PLAYER && event.action == KeyEvent.ACTION_DOWN && confirmAction == null) {
+            if (playbackError != null) return super.dispatchKeyEvent(event)
+            val key = event.keyCode
+            if (!engine.ready || (activeHandoffId != null && !handoffStarted)) {
+                if (key in REMOTE_KEYS) return true
+                return super.dispatchKeyEvent(event)
+            }
+            if (controlsVisible && playerDrawer == null) scheduleHideControls()
+            when (key) {
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (!controlsVisible && !nextOverlayVisible) {
+                        seekBy(if (key == KeyEvent.KEYCODE_DPAD_LEFT) -15_000 else 15_000)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (!controlsVisible && !nextOverlayVisible && !introVisible) {
+                        if (event.repeatCount == 0) togglePlay()
                         showControls()
                         return true
                     }
                 }
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    exo?.let { if (it.isPlaying) it.pause() else it.play() }
-                    return true
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_MENU -> {
+                    if (!controlsVisible) {
+                        if (nextOverlayVisible) dismissNext++
+                        showControls()
+                        return true
+                    }
                 }
-                KeyEvent.KEYCODE_MEDIA_PAUSE -> { exo?.pause(); return true }
-                KeyEvent.KEYCODE_MEDIA_PLAY -> { exo?.play(); return true }
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    exo?.let { it.seekTo((it.currentPosition + 15_000L).coerceAtMost(it.duration.coerceAtLeast(0L))) }
-                    return true
-                }
-                KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    exo?.let { it.seekTo((it.currentPosition - 15_000L).coerceAtLeast(0L)) }
-                    return true
-                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (event.repeatCount == 0) togglePlay(); return true }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> { exo?.pause(); showControls(); return true }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> { play(); return true }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(15_000L); return true }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-15_000L); return true }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.repeatCount == 0) playNextEpisode(); return true }
+                KeyEvent.KEYCODE_MEDIA_STOP -> { exitPlayer(); return true }
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun play() {
+        exo?.let {
+            if (it.playbackState == Player.STATE_ENDED) it.seekTo(0)
+            it.play()
+        }
+        scheduleHideControls()
+    }
+
+    private fun togglePlay() {
+        if (exo?.playWhenReady == true && exo?.playbackState != Player.STATE_ENDED) exo?.pause() else play()
+        scheduleHideControls()
+    }
+
+    private fun seekBy(delta: Long) {
+        val p = exo ?: return
+        if (!p.isCurrentMediaItemSeekable || p.duration <= 0L) return
+        val base = if (lastSeekTime == 0L) p.currentPosition else seekPending
+        seekPending = (base + delta).coerceIn(0L, p.duration)
+        positionMs = seekPending
+        lastSeekTime = SystemClock.elapsedRealtime()
+        main.removeCallbacks(commitSeek)
+        main.postDelayed(commitSeek, 120L)
+        if (!controlsVisible) {
+            showStatus(formatClock(seekPending), 1_000L)
+        } else scheduleHideControls()
+    }
+
+    private fun changeDrawer(value: String?) {
+        playerDrawer = value
+        if (value == null) scheduleHideControls() else hideControlsRunnable?.let(main::removeCallbacks)
+    }
+
+    private companion object {
+        val REMOTE_KEYS = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP)
     }
 
     private fun startPlayerTicker() {
@@ -577,27 +677,53 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
     }
 
     private fun startLinkServices() {
-        if (receiver != null) return
-        runCatching {
-            val rx = TvReceiver(this) { command ->
-                val task = FutureTask { handleCommand(command) }
-                main.post(task)
-                try { task.get(5, TimeUnit.SECONDS) } catch (_: Exception) { JSONObject().put("state", "busy") }
+        if (receiver != null || linkJob?.isActive == true) return
+        linkJob = scope.launch {
+            var pending: TvReceiver? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    pending = TvReceiver(applicationContext) { command ->
+                        val task = FutureTask {
+                            if (foreground) handleCommand(command) else JSONObject().put("state", "busy")
+                        }
+                        main.post(task)
+                        try {
+                            task.get(5, TimeUnit.SECONDS)
+                        } catch (_: Exception) {
+                            task.cancel(false)
+                            JSONObject().put("state", "busy")
+                        }
+                    }
+                }
+                val rx = pending ?: return@launch
+                receiver = rx
+                pending = null
+                receiverFingerprint = rx.fingerprint
+                discovery = TvDiscoveryResponder(
+                    nameProvider = { Build.MODEL.ifBlank { "Aliflix TV" } },
+                    addressProvider = { localIpv4Address() },
+                    port = TV_PORT,
+                    fingerprint = rx.fingerprint,
+                    isPairingProvider = { linkedSecret == null },
+                )
+                registerNsd(rx.fingerprint)
+            } catch (_: Exception) {
+                ensureActive()
+                pairingStatus = "Offline"
+            } finally {
+                pending?.close()
             }
-            receiver = rx
-            receiverFingerprint = rx.fingerprint
-            discovery = TvDiscoveryResponder(
-                nameProvider = { Build.MODEL.ifBlank { "Aliflix TV" } },
-                addressProvider = { localIpv4Address() },
-                port = TV_PORT,
-                fingerprint = rx.fingerprint,
-                isPairingProvider = { linkedSecret == null },
-            )
-            registerNsd(rx.fingerprint)
+            while (isActive) {
+                localAddress = withContext(Dispatchers.IO) { localIpv4Address() }
+                pairingStatus = if (localAddress == null || receiver == null) "Offline" else null
+                delay(10_000)
+            }
         }
     }
 
     private fun stopLinkServices() {
+        linkJob?.cancel()
+        localAddress = null
         runCatching { nsdRegistration?.let { nsdManager?.unregisterService(it) } }
         nsdRegistration = null
         runCatching { discovery?.close() }
@@ -665,6 +791,8 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         if (saved == null || !secretsEqual(secret, saved)) {
             return JSONObject().put("state", "unlinked")
         }
+        if (cmd in setOf("status", "start", "cancel", "caption-status", "captions") &&
+            req.optString("id") != activeHandoffId) return JSONObject().put("state", "idle")
         return when (cmd) {
             "ping" -> JSONObject().put("state", "linked")
             "unlink" -> {
@@ -672,25 +800,28 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 JSONObject().put("state", "unlinked")
             }
             "sync-state" -> {
-                runCatching {
+                val accepted = runCatching {
                     val state = TvSyncPayload.parse(req.getJSONObject("state"))
                     libraryStore.applySync(state)
                     homeFeed?.let { feed ->
                         libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
                     }
                 }
-                JSONObject().put("state", "accepted")
+                JSONObject().put("state", if (accepted.isSuccess) "accepted" else "rejected")
             }
             "pull-state" -> JSONObject().put("state", "ok").put("data", libraryStore.exportPayload().json())
             "prepare" -> {
                 val id = req.optString("id")
-                val payload = TvPlayback.parse(req.getJSONObject("playback"))
+                if (id.isBlank()) return JSONObject().put("state", "rejected")
+                if (id == activeHandoffId) return JSONObject().put("state", handoffState)
+                val payload = runCatching { TvPlayback.parse(req.getJSONObject("playback")) }.getOrNull()
+                    ?: return JSONObject().put("state", "rejected")
                 prepareHandoff(id, payload)
                 JSONObject().put("state", handoffState)
             }
             "status" -> JSONObject().put("state", handoffState)
             "start" -> {
-                if (handoffState == "ready" || handoffState == "playing") {
+                if (handoffState == "ready") {
                     handoffStarted = true
                     handoffState = "playing"
                     route = TvRoute.PLAYER
@@ -702,28 +833,40 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
                 JSONObject().put("state", handoffState)
             }
             "cancel" -> {
-                if (!handoffStarted && req.optString("id") == activeHandoffId) {
-                    activeHandoffId = null
-                    handoffState = "idle"
-                    releasePlayer()
-                }
+                if (!handoffStarted) exitPlayer()
                 JSONObject().put("state", handoffState)
             }
             "caption-status" -> JSONObject()
-                .put("state", if (exo != null) "active" else "idle")
+                .put("state", handoffState)
                 .put("syncRequest", syncRequestNonce)
                 .put("position", exo?.currentPosition ?: 0L)
             "captions" -> {
-                val incomingReq = req.optString("syncRequest")
-                val captions = TvCaptions.parse(req.getJSONObject("captions"))
-                syncJob?.cancel()
-                currentVtt = captions.vtt
-                externalCaptions.replace(captions)
-                if (incomingReq.isNotBlank() && incomingReq == syncRequestNonce) {
-                    syncRequestNonce = ""
-                    syncBusy = false
-                    syncStatus = "Synced"
-                    main.postDelayed({ if (!syncBusy) syncStatus = null }, 3_500L)
+                val nonce = req.optString("syncRequest")
+                if (nonce.isNotBlank() && nonce != syncRequestNonce) return JSONObject().put("state", "rejected")
+                val incoming = req.optJSONObject("captions")
+                if (incoming != null) {
+                    val captions = runCatching { TvCaptions.parse(incoming) }.getOrNull()
+                        ?: return JSONObject().put("state", "rejected")
+                    if (nonce.isNotBlank() || syncRequestNonce.isBlank() && captions != lastPhoneCaptions) {
+                        lastPhoneCaptions = captions
+                        subtitleJob?.cancel()
+                        syncJob?.cancel()
+                        syncRequestNonce = ""
+                        syncBusy = false
+                        installCaptions(captions)
+                        if (nonce.isNotBlank()) showStatus("Synced")
+                    }
+                } else if (nonce.isBlank()) return JSONObject().put("state", "rejected")
+                else when (req.optString("result")) {
+                    "syncing" -> { syncBusy = true; syncStatus = "Syncing…" }
+                    "unavailable" -> {
+                        syncRequestNonce = ""
+                        if (syncJob?.isActive != true) {
+                            syncBusy = false
+                            showStatus("Retry")
+                        }
+                    }
+                    else -> return JSONObject().put("state", "rejected")
                 }
                 JSONObject().put("state", "accepted")
             }
@@ -731,19 +874,82 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         }
     }
 
+    private fun newPlayback(media: TvMedia?, season: Int, episode: Int, title: String): CoroutineScope {
+        resetPlayback()
+        val jobs = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        playbackScope = jobs
+        confirmAction = null
+        activeMedia = media
+        activeSeason = season
+        activeEpisodeNumber = episode
+        playerTitle = title.take(512)
+        selectedSubtitleLanguage = libraryStore.state.value.preferences.subtitleLanguage.lowercase()
+        route = TvRoute.PLAYER
+        buffering = true
+        return jobs
+    }
+
     private fun prepareHandoff(id: String, payload: TvPlayback) {
+        val media = if (payload.tmdbId > 0) TvMedia(payload.tmdbId, TvMediaType.from(payload.mediaType),
+            payload.title.substringBefore(" · "), originalLanguage = payload.originalLanguage) else null
+        val jobs = newPlayback(media, payload.season, payload.episode, payload.title)
         activeHandoffId = id
         handoffState = "preparing"
-        handoffStarted = false
-        currentPlayback = payload
-        currentVtt = payload.subtitlesVtt
-        activeMedia = if (payload.tmdbId > 0) {
-            TvMedia(payload.tmdbId, TvMediaType.from(payload.mediaType), payload.title.substringBefore(" · "), originalLanguage = payload.originalLanguage)
-        } else null
-        activeSeason = payload.season
-        activeEpisodeNumber = payload.episode
-        activeSkipSegments = emptyList()
-        startExoPlayer(payload, playWhenReady = false)
+        lastPhoneCaptions = payload.captions()
+        lastPlayRequest = {
+            if (media != null) startStandaloneMedia(media, payload.season, payload.episode,
+                recoveryPosition = positionMs.takeIf { played } ?: payload.positionMs)
+            else retryHandoff(payload.copy(positionMs = positionMs.takeIf { played } ?: payload.positionMs))
+        }
+        jobs.launch {
+            if (attemptOrNull { engine.prepare(payload, 0, 16_000) } != true) {
+                handoffState = "error"
+                failPlayback()
+                return@launch
+            }
+            currentPlayback = payload.copy(subtitlesVtt = "")
+            positionMs = payload.positionMs
+            lastPhoneCaptions?.takeIf { it.vtt.isNotBlank() }?.let(::installCaptions)
+            handoffState = "ready"
+            if (media != null) loadEpisodeInfo(jobs, media, payload.season, payload.episode)
+            delay(20_000)
+            if (!handoffStarted && activeHandoffId == id) exitPlayer()
+        }
+    }
+
+    private fun retryHandoff(payload: TvPlayback) {
+        val jobs = newPlayback(null, 0, 0, payload.title)
+        lastPlayRequest = { retryHandoff(payload) }
+        jobs.launch {
+            if (attemptOrNull { engine.prepare(payload, 0, 12_000) } != true) {
+                failPlayback()
+                return@launch
+            }
+            currentPlayback = payload.copy(subtitlesVtt = "")
+            if (payload.subtitlesVtt.isNotBlank()) installCaptions(payload.captions())
+            startReadyPlayer()
+        }
+    }
+
+    private fun loadEpisodeInfo(jobs: CoroutineScope, media: TvMedia, season: Int, episode: Int) {
+        if (media.type != TvMediaType.TV || season <= 0) return
+        jobs.launch {
+            if (activeEpisodes.none { it.season == season && it.number == episode }) {
+                activeEpisodes = attemptOrNull { catalog.episodes(media.id, season) }.orEmpty()
+            }
+            if (activeEpisodes.isNotEmpty() && activeEpisodes.none { it.season > season || it.number > episode }) {
+                val following = attemptOrNull { catalog.episodes(media.id, season + 1) }.orEmpty()
+                activeEpisodes = activeEpisodes + following
+            }
+        }
+        jobs.launch {
+            val imdbId = media.imdbId.ifBlank {
+                attemptOrNull { catalog.details(media, includeSeasons = false) }?.imdbId.orEmpty()
+            }
+            if (imdbId.isNotBlank()) {
+                activeSkipSegments = attemptOrNull { catalog.fetchSkipMarkers(imdbId, season, episode) }.orEmpty()
+            }
+        }
     }
 
     private fun startStandaloneMedia(
@@ -753,264 +959,282 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         episodeTitle: String = "",
         episodeList: List<TvEpisode> = emptyList(),
         restart: Boolean = false,
+        failed: Set<String> = emptySet(),
+        recoveryPosition: Long? = null,
     ) {
-        resolveJob?.cancel()
-        playbackError = null
-        lastPlayRequest = { startStandaloneMedia(media, season, episode, episodeTitle, episodeList, restart) }
-        val saved = if (media.type == TvMediaType.TV && season > 0 && episode > 0) {
+        val series = media.type == TvMediaType.TV
+        val saved = if (series && season > 0 && episode > 0) {
             libraryStore.progressForEpisode(media, season, episode)
         } else libraryStore.progressFor(media)
-        val startSeason = if (season > 0) season else (saved?.season?.takeIf { it > 0 } ?: 1)
-        val startEpisode = if (episode > 0) episode else (saved?.episode?.takeIf { it > 0 } ?: 1)
-        val resumeMs = if (!restart && saved != null && saved.durationMs > 0 && saved.positionMs < saved.durationMs * 0.9) saved.positionMs else 0L
-        val prefsSnapshot = libraryStore.state.value.preferences
-
-        activeMedia = media
-        activeSeason = if (media.type == TvMediaType.TV) startSeason else 0
-        activeEpisodeNumber = if (media.type == TvMediaType.TV) startEpisode else 0
-        activeEpisodes = episodeList
-        playerDrawer = null
-        nextOverlayVisible = false
-        route = TvRoute.PLAYER
-        buffering = true
-        syncStatus = "Loading…"
-        currentPlayback = TvPlayback(
-            stream = TvStream("https://aliflix.local/pending.m3u8", "application/x-mpegURL"),
-            title = if (media.type == TvMediaType.TV) "${media.title} · S$startSeason E$startEpisode" else media.title,
-            positionMs = resumeMs,
-            speed = prefsSnapshot.playbackSpeed,
-            lowQuality = prefsSnapshot.lowQuality,
-            boostAudio = prefsSnapshot.boostAudio,
-            tmdbId = media.id,
-            mediaType = media.type.route,
-            season = activeSeason,
-            episode = activeEpisodeNumber,
-            originalLanguage = media.originalLanguage,
-        )
-        libraryStore.markPlayed(media)
-        startPlayerTicker()
-
-        resolveJob = scope.launch {
-            if (media.type == TvMediaType.TV && activeEpisodes.isEmpty()) {
-                runCatching { catalog.episodes(media.id, startSeason) }.onSuccess { activeEpisodes = it }
+        val s = if (series) (season.takeIf { it > 0 } ?: saved?.season ?: 1).coerceAtLeast(1) else 0
+        val e = if (series) (episode.takeIf { it > 0 } ?: saved?.episode ?: 1).coerceAtLeast(1) else 0
+        val resume = recoveryPosition ?: saved?.takeIf { !restart && it.canResume() }?.positionMs ?: 0L
+        val prefs = libraryStore.state.value.preferences
+        val title = if (series) "${media.title} · ${episodeTitle.ifBlank { "S$s E$e" }}" else media.title
+        val jobs = newPlayback(media, s, e, title)
+        activeEpisodes = episodeList.filter { it.season == s }
+        positionMs = resume
+        lastPlayRequest = { startStandaloneMedia(media, s, e, episodeTitle, activeEpisodes, restart, recoveryPosition = recoveryPosition) }
+        loadEpisodeInfo(jobs, media, s, e)
+        jobs.launch {
+            val rejected = failed.toMutableSet()
+            val tried = mutableSetOf<String>()
+            val winner = attemptOrNull {
+                withTimeoutOrNull(28_000L) {
+                    sources(media, s, e, prefs.preferredProvider, prefs.lowQuality, failed).firstOrNull { (label, stream) ->
+                        if (!tried.add(stream.url)) return@firstOrNull false
+                        val payload = TvPlayback(
+                            stream = stream, title = playerTitle, positionMs = resume,
+                            speed = prefs.playbackSpeed, lowQuality = prefs.lowQuality, boostAudio = prefs.boostAudio,
+                            subtitleSize = prefs.subtitleSize, subtitleOpacity = prefs.subtitleOpacity,
+                            subtitleLanguage = prefs.subtitleLanguage, originalLanguage = media.originalLanguage,
+                            tmdbId = media.id, mediaType = media.type.route, season = s, episode = e,
+                        )
+                        val minutes = if (series) activeEpisodes.find { it.season == s && it.number == e }?.runtimeMinutes ?: 0
+                            else media.runtimeMinutes
+                        val ok = attemptOrNull { engine.prepare(payload, minutes, 7_000L) } == true
+                        streamResolver.record(label, ok)
+                        if (ok) currentPlayback = payload
+                        else {
+                            rejected.add(label)
+                            engine.release()
+                        }
+                        ok
+                    }
+                }
             }
-            val resolved = streamResolver.resolve(
-                media = media,
-                season = startSeason,
-                episode = startEpisode,
-                episodeTitle = episodeTitle,
-                positionMs = resumeMs,
-                preferredProvider = prefsSnapshot.preferredProvider.takeIf { it.isNotBlank() },
-                lowQuality = prefsSnapshot.lowQuality,
-                onStatus = { label -> syncStatus = label },
-            )
-            if (resolved == null) {
-                buffering = false
-                syncStatus = null
-                playbackError = "Stream unavailable"
+            if (winner == null) {
+                failPlayback()
                 return@launch
             }
-            val (_, basePlayback) = resolved
-            val playback = basePlayback.copy(
-                speed = prefsSnapshot.playbackSpeed,
-                lowQuality = prefsSnapshot.lowQuality,
-                boostAudio = prefsSnapshot.boostAudio,
-                subtitleSize = prefsSnapshot.subtitleSize,
-                subtitleOpacity = prefsSnapshot.subtitleOpacity,
-            )
-            currentPlayback = playback
-            syncStatus = null
-            startExoPlayer(playback, playWhenReady = true)
-            if (prefsSnapshot.autoSubtitles) {
-                val lang = prefsSnapshot.subtitleLanguage
-                runCatching {
-                    val opts = catalog.searchSubtitles(media.type.route, media.id, startSeason, startEpisode, lang)
-                    subtitleOptions = opts
-                    opts.firstOrNull()?.let { first ->
-                        val vtt = catalog.downloadSubtitleVtt(first)
-                        if (vtt.isNotBlank()) {
-                            currentVtt = vtt
-                            externalCaptions.replace(TvCaptions(vtt, lang, prefsSnapshot.subtitleSize, prefsSnapshot.subtitleOpacity, 0))
-                        }
-                    }
-                }
+            recover = {
+                streamResolver.record(winner.first, false)
+                val position = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs
+                startStandaloneMedia(media, s, e, episodeTitle, activeEpisodes,
+                    failed = rejected + winner.first, recoveryPosition = position)
             }
-            if (media.type == TvMediaType.TV) {
-                runCatching {
-                    val detail = catalog.details(media)
-                    if (detail.imdbId.isNotBlank()) {
-                        activeSkipSegments = catalog.fetchSkipMarkers(detail.imdbId, startSeason, startEpisode)
-                    }
-                }
-            }
+            startReadyPlayer()
+            if (prefs.autoSubtitles) fetchOnlineSubtitles(automatic = true)
         }
     }
 
-    private fun startExoPlayer(payload: TvPlayback, playWhenReady: Boolean) {
-        releasePlayer()
-        if (deviceProfile.isConstrainedTv) {
-            runCatching { Coil.imageLoader(this).memoryCache?.clear() }
-        }
-        playbackError = null
-        lastSavedProgressSec = -1L
-        speechBuffer.reset()
-        val trackSelector = DefaultTrackSelector(this).apply {
-            val dm = resources.displayMetrics
-            val paramsBuilder = buildUponParameters()
-            if (payload.lowQuality) {
-                paramsBuilder.setMaxVideoSize(854, 480)
-            } else if (deviceProfile.isConstrainedTv) {
-                val maxW = maxOf(dm.widthPixels, dm.heightPixels).coerceAtMost(1280)
-                val maxH = minOf(dm.widthPixels, dm.heightPixels).coerceAtMost(720)
-                paramsBuilder.setMaxVideoSize(maxW, maxH)
-            }
-            setParameters(paramsBuilder)
-        }
-        val player = ExoPlayer.Builder(this, LightweightSpeechRenderersFactory(this, speechBuffer))
-            .setTrackSelector(trackSelector)
-            .build().apply {
-                setMediaSource(payload.mediaSource(this@TvActivity))
-                setPlaybackSpeed(payload.speed)
-                addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_READY && activeHandoffId != null && !handoffStarted) {
-                            handoffState = "ready"
-                        } else if (playbackState == Player.STATE_ENDED && activeHandoffId != null) {
-                            handoffState = "ended"
-                        }
-                    }
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (activeHandoffId != null) handoffState = "error"
-                        buffering = false
-                        syncStatus = null
-                        playbackError = "Playback error"
-                    }
-                })
-                if (payload.positionMs > 0L) seekTo(payload.positionMs)
-                this.playWhenReady = playWhenReady
-                prepare()
-            }
-        if (payload.boostAudio) {
-            runCatching {
-                loudnessEnhancer = LoudnessEnhancer(player.audioSessionId).apply {
-                    setTargetGain(600)
-                    enabled = true
-                }
-            }
-        }
-        exo = player
-        playerView.player = player
-        session = MediaSession.Builder(this, player).build()
-        if (payload.subtitlesVtt.isNotBlank()) {
-            externalCaptions.replace(payload.captions())
+    private fun startReadyPlayer() {
+        buffering = false
+        if (foreground) {
+            exo?.play()
+            startPlayerTicker()
+        } else resumeOnStart = true
+    }
+
+    private fun recoverPlayback() {
+        val fallback = recover
+        if (fallback != null) fallback() else {
+            if (activeHandoffId != null) handoffState = "error"
+            failPlayback()
         }
     }
 
-    private fun releasePlayer() {
-        runCatching { loudnessEnhancer?.release() }
-        loudnessEnhancer = null
-        session?.release(); session = null
-        playerView.player = null
-        exo?.release(); exo = null
-    }
-
-    private fun exitPlayer() {
+    private fun failPlayback() {
+        savePosition()
+        playbackScope?.cancel()
+        main.removeCallbacks(commitSeek)
         stopPlayerTicker()
-        resolveJob?.cancel()
-        syncJob?.cancel()
-        activeMedia?.let { m ->
-            val p = exo
-            if (p != null && p.duration > 0L) {
-                libraryStore.saveProgress(m, activeSeason, activeEpisodeNumber, currentPlayback?.title.orEmpty(), p.currentPosition, p.duration)
-            }
-        }
-        releasePlayer()
+        engine.release()
+        hideControls()
+        playerDrawer = null
+        buffering = false
+        syncStatus = null
+        playbackError = "Unavailable"
+    }
+
+    private fun savePosition() {
+        val p = exo ?: return
+        val m = activeMedia ?: return
+        if (!played || !engine.ready || p.duration <= 0) return
+        lastSavedProgressSec = p.currentPosition / 1000
+        val episodeTitle = activeEpisodes.find { it.season == activeSeason && it.number == activeEpisodeNumber }?.title.orEmpty()
+        libraryStore.saveProgress(m, activeSeason, activeEpisodeNumber, episodeTitle, p.currentPosition, p.duration)
+    }
+
+    private fun resetPlayback() {
+        savePosition()
+        playbackScope?.cancel()
+        playbackScope = null
+        stopPlayerTicker()
+        main.removeCallbacks(commitSeek)
+        lastSeekTime = 0L
+        hideControls()
+        engine.release()
+        externalCaptions.replace(TvCaptions("", "", 24f, 0f, 0))
+        currentVtt = ""
+        hasCaptions = false
+        currentPlayback = null
+        activeMedia = null
+        activeEpisodes = emptyList()
+        activeSkipSegments = emptyList()
         activeHandoffId = null
         handoffState = "idle"
         handoffStarted = false
+        lastPhoneCaptions = null
+        resumeOnStart = false
         syncStatus = null
+        syncRequestNonce = ""
         syncBusy = false
+        subtitleOptions = emptyList()
+        loadingSubtitles = false
         playbackError = null
         lastPlayRequest = null
-        controlsVisible = false
+        recover = null
         playerDrawer = null
         nextOverlayVisible = false
+        introVisible = false
+        isPlaying = false
+        isEnded = false
+        played = false
+        bufferSince = 0L
+        lastSavedProgressSec = -1L
+        durationMs = 0L
+        positionMs = 0L
+    }
+
+    private fun exitPlayer() {
+        resetPlayback()
         route = if (linkedSecret != null || guestMode) TvRoute.MAIN else TvRoute.PAIRING
+    }
+
+    private fun changePlayback(next: TvPlayback) {
+        val p = exo ?: return
+        val previous = currentPlayback ?: return
+        if (previous.speed != next.speed) p.setPlaybackSpeed(next.speed)
+        if (previous.boostAudio != next.boostAudio) engine.setBoost(next.boostAudio)
+        if (previous.lowQuality != next.lowQuality) p.setTvQuality(next.lowQuality, deviceProfile.isConstrainedTv)
+        playerView.resizeMode = if (next.zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        currentPlayback = next
+        if (currentVtt.isNotEmpty() && (next.subtitleSize != previous.subtitleSize ||
+                next.subtitleOffset != previous.subtitleOffset || next.subtitleOpacity != previous.subtitleOpacity)) {
+            installCaptions(next.captions().copy(vtt = currentVtt, language = selectedSubtitleLanguage))
+        }
+    }
+
+    private fun selectTrack(type: Int, option: TvTrackOption?) {
+        if (type == C.TRACK_TYPE_TEXT) {
+            subtitleJob?.cancel()
+            parseJob?.cancel()
+            syncJob?.cancel()
+            syncRequestNonce = ""
+            syncBusy = false
+            syncStatus = null
+            hasCaptions = false
+            currentVtt = ""
+            externalCaptions.replace(TvCaptions("", "", 24f, 0f, 0))
+        }
+        exo?.chooseTrack(type, option)
+    }
+
+    private fun showStatus(text: String, duration: Long = 3_000L) {
+        statusJob?.cancel()
+        syncStatus = text
+        statusJob = playbackScope?.launch {
+            delay(duration)
+            if (!syncBusy) syncStatus = null
+        }
+    }
+
+    private fun installCaptions(captions: TvCaptions) {
+        parseJob?.cancel()
+        parseJob = playbackScope?.launch {
+            val parsed = attemptOrNull { withContext(Dispatchers.Default) { externalCaptions.parse(captions) } }
+            if (parsed == null || (parsed.isEmpty() && captions.vtt.isNotBlank())) {
+                showStatus("Unavailable")
+                return@launch
+            }
+            exo?.chooseTrack(C.TRACK_TYPE_TEXT, null)
+            currentPlayback = currentPlayback?.copy(subtitleLanguage = captions.language,
+                subtitleSize = captions.size, subtitleOpacity = captions.opacity, subtitleOffset = captions.offset)
+            currentVtt = captions.vtt
+            hasCaptions = currentVtt.isNotBlank()
+            if (captions.language.isNotBlank()) selectedSubtitleLanguage = captions.language.lowercase()
+            externalCaptions.replace(captions, parsed)
+            externalCaptions.setControlsVisible(controlsVisible)
+            externalCaptions.render(exo?.currentPosition ?: 0L)
+        }
     }
 
     private fun requestSubtitleSync() {
         val pb = currentPlayback ?: return
-        val nonce = tvSecret()
-        syncRequestNonce = nonce
-        syncRequestedAt = SystemClock.elapsedRealtime()
-        if (currentVtt.isBlank()) {
-            syncStatus = "No subtitles"
-            return
-        }
+        if (currentVtt.isBlank() || syncBusy) return
+        syncRequestNonce = if (activeHandoffId != null) tvSecret() else ""
         syncJob?.cancel()
         syncBusy = true
         syncStatus = "Syncing…"
         val posSec = (exo?.currentPosition ?: 0L) / 1000.0
         val durSec = (exo?.duration ?: 0L) / 1000.0
-        syncJob = scope.launch {
-            val outcome = standaloneSync.sync(
-                playback = pb,
-                currentVtt = currentVtt,
-                positionSeconds = posSec,
-                durationSeconds = durSec,
-                speechBuffer = speechBuffer,
-                onStatus = { status -> syncStatus = status },
-            )
+        val vtt = currentVtt
+        val lang = externalCaptions.settings?.language ?: pb.subtitleLanguage
+        syncJob = playbackScope?.launch {
+            val outcome = attemptOrNull {
+                withTimeoutOrNull(18_000) {
+                    withContext(Dispatchers.Default) {
+                        standaloneSync.sync(pb.copy(subtitleLanguage = lang), vtt, posSec, durSec, engine.speech)
+                    }
+                }
+            }
+            if (outcome == null && syncRequestNonce.isNotBlank()) delay(20_000)
+            syncRequestNonce = ""
             syncBusy = false
             if (outcome != null) {
-                currentVtt = outcome.syncedVtt
-                externalCaptions.replace(
-                    TvCaptions(
-                        vtt = outcome.syncedVtt,
-                        language = outcome.switchedOption?.languageCode ?: pb.subtitleLanguage,
-                        size = pb.subtitleSize,
-                        opacity = pb.subtitleOpacity,
-                        offset = pb.subtitleOffset,
-                    ),
-                )
-                syncRequestNonce = ""
-                syncStatus = "Synced · ${outcome.label}"
-                main.postDelayed({ if (!syncBusy) syncStatus = null }, 4_000L)
-            } else {
-                syncStatus = "Retry"
-                main.postDelayed({ if (!syncBusy) syncStatus = null }, 3_500L)
+                installCaptions(TvCaptions(outcome.syncedVtt, outcome.switchedOption?.languageCode ?: lang,
+                    pb.subtitleSize, pb.subtitleOpacity, pb.subtitleOffset))
+                showStatus("Synced")
+            } else showStatus("Retry")
+        }
+    }
+
+    private fun fetchOnlineSubtitles(automatic: Boolean = false) {
+        val media = activeMedia ?: return
+        val lang = selectedSubtitleLanguage
+        if (!automatic && subtitleOptions.isNotEmpty() && subtitleOptions.first().languageCode.equals(lang, true)) return
+        searchJob?.cancel()
+        subtitleJob?.cancel()
+        subtitleOptions = emptyList()
+        loadingSubtitles = true
+        searchJob = playbackScope?.launch {
+            subtitleOptions = attemptOrNull {
+                catalog.searchSubtitles(media.type.route, media.id, activeSeason, activeEpisodeNumber, lang)
+            }.orEmpty().filter { it.languageCode.equals(lang, true) }
+            loadingSubtitles = false
+        }
+        if (automatic) subtitleJob = playbackScope?.launch {
+            searchJob?.join()
+            for (option in subtitleOptions.take(4)) {
+                if (downloadSubtitle(option)) break
             }
         }
     }
 
-    private fun fetchOnlineSubtitles() {
-        val media = activeMedia ?: return
-        loadingSubtitles = true
-        scope.launch {
-            val lang = libraryStore.state.value.preferences.subtitleLanguage
-            subtitleOptions = runCatching {
-                catalog.searchSubtitles(media.type.route, media.id, activeSeason, activeEpisodeNumber, lang)
-            }.getOrDefault(emptyList())
-            loadingSubtitles = false
-        }
+    private suspend fun downloadSubtitle(option: TvSubtitleOption): Boolean {
+        val pb = currentPlayback ?: return false
+        val vtt = attemptOrNull { catalog.downloadSubtitleVtt(option) }?.takeIf { it.isNotBlank() } ?: return false
+        val captions = attemptOrNull {
+            TvCaptions(vtt, option.languageCode, pb.subtitleSize, pb.subtitleOpacity, pb.subtitleOffset)
+        } ?: return false
+        installCaptions(captions)
+        return true
     }
 
     private fun applyOnlineSubtitle(option: TvSubtitleOption) {
-        scope.launch {
-            val vtt = runCatching { catalog.downloadSubtitleVtt(option) }.getOrNull().orEmpty()
-            if (vtt.isNotBlank()) {
-                currentVtt = vtt
-                val p = libraryStore.state.value.preferences
-                externalCaptions.replace(TvCaptions(vtt, option.languageCode, p.subtitleSize, p.subtitleOpacity, 0))
-                syncStatus = option.languageName
-                main.postDelayed({ if (!syncBusy) syncStatus = null }, 2_500L)
-            }
+        subtitleJob?.cancel()
+        syncJob?.cancel()
+        syncRequestNonce = ""
+        syncBusy = false
+        subtitleJob = playbackScope?.launch {
+            showStatus(if (downloadSubtitle(option)) option.languageName else "Unavailable")
         }
     }
 
     private fun computeNextEpisodeRef(): TvEpisodeRef? {
-        currentPlayback?.nextEpisode?.let { return it }
         if (activeMedia?.type != TvMediaType.TV || activeEpisodeNumber <= 0) return null
+        currentPlayback?.nextEpisode?.let { return it }
         val next = activeEpisodes
             .filter { it.season > activeSeason || (it.season == activeSeason && it.number > activeEpisodeNumber) }
             .minWithOrNull(compareBy({ it.season }, { it.number }))
@@ -1028,6 +1252,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         if (homeLoading) return
         homeLoading = true
         scope.launch {
+            if (homeFeed == null) homeFeed = withContext(Dispatchers.IO) { catalog.loadCachedHome() }
             runCatching { catalog.fetchHome() }.onSuccess { feed ->
                 homeFeed = feed
                 libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
@@ -1045,7 +1270,10 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         libraryStore.clear()
         rotatePairingCredentials()
         refreshNsdPairingFlag()
+        activeHandoffId = null
+        handoffState = "idle"
         if (route != TvRoute.PLAYER) route = TvRoute.PAIRING
+        else activeMedia = null
     }
 
     private fun rotatePairingCredentials() {
@@ -1061,9 +1289,9 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
         receiver?.fingerprint?.let(::registerNsd)
     }
 
-    private fun buildQrPayload(): String {
-        val fp = receiverFingerprint ?: return "ALIFLIX2:127.0.0.1:::"
-        val ip = localIpv4Address() ?: "127.0.0.1"
+    private fun buildQrPayload(): String? {
+        val fp = receiverFingerprint ?: return null
+        val ip = localAddress ?: return null
         return TvEndpoint(ip, TV_PORT, fp, pairingSecret).encodeQr()
     }
 
@@ -1090,7 +1318,7 @@ class TvActivity : ComponentActivity(), ImageLoaderFactory {
 
     private fun scheduleHideControls() {
         hideControlsRunnable?.let(main::removeCallbacks)
-        val task = Runnable { hideControls() }
+        val task = Runnable { if (playerDrawer == null && exo?.playWhenReady == true) hideControls() }
         hideControlsRunnable = task
         main.postDelayed(task, 5_000L)
     }

@@ -60,7 +60,7 @@ fun TvNextEpisodeOverlay(
         val thumbReq = rememberTvImageRequest(ep.stillUrl, 132.dp, 84.dp)
         Row(
             modifier = Modifier
-                .width(440.dp)
+                .width(484.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(TvPalette.SurfaceElevated.copy(alpha = 0.96f))
                 .padding(14.dp)
@@ -70,7 +70,7 @@ fun TvNextEpisodeOverlay(
         ) {
             Box(
                 Modifier
-                    .size(width = 132.dp, height = 84.dp)
+                    .size(width = 104.dp, height = 72.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(TvPalette.SurfacePrimary),
             ) {

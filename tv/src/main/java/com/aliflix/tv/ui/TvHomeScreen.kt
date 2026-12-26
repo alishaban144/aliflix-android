@@ -18,14 +18,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -41,6 +42,7 @@ import com.aliflix.tv.data.TvHomeFeed
 import com.aliflix.tv.data.TvLibraryState
 import com.aliflix.tv.data.TvMedia
 import com.aliflix.tv.data.TvMediaType
+import com.aliflix.tv.data.canResume
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -77,10 +79,11 @@ fun TvTopNavBar(
             )
             .padding(horizontal = TvPalette.SafeMargin, vertical = 18.dp)
             .onFocusChanged { onFocusChanged(it.hasFocus) }
-            .focusGroup()
-            .focusProperties {
-                down = contentFocusRequester
-            },
+            .onPreviewKeyEvent {
+                if (it.key != Key.DirectionDown || it.type != KeyEventType.KeyDown) false
+                else runCatching { contentFocusRequester.requestFocus() }.getOrDefault(false)
+            }
+            .focusGroup(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -119,7 +122,10 @@ fun TvTopNavBar(
                     icon = icon,
                     selected = activeTab == tab,
                     badgeDot = tab == TvNavTab.SETTINGS && hasUpdate,
-                    onClick = { onSelectTab(tab) },
+                    onClick = {
+                        if (tab == activeTab) runCatching { contentFocusRequester.requestFocus() }
+                        else onSelectTab(tab)
+                    },
                     modifier = if (activeTab == tab) Modifier.focusRequester(navFocusRequester) else Modifier,
                 )
             }
@@ -158,19 +164,10 @@ fun TvHomeScreen(
     onToggleMyList: (TvMedia) -> Unit,
     onRetryHome: () -> Unit = {},
 ) {
-    var filter by remember { mutableStateOf("All") }
+    var filter by rememberSaveable { mutableStateOf("All") }
     val heroFocusFlow = remember { MutableStateFlow<TvMedia?>(null) }
-    val heroVisible by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
+    val heroVisible by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     val retryFocus = remember { FocusRequester() }
-
-    val defaultHero = remember(feed, library.recent) {
-        library.recent.firstOrNull() ?: feed?.hero?.firstOrNull()
-    }
-    LaunchedEffect(defaultHero) {
-        if (heroFocusFlow.value == null && defaultHero != null) {
-            heroFocusFlow.value = defaultHero
-        }
-    }
 
     // ROW 1: ALL recently played items (phone-synced & TV-played), sorted newest-first!
     val recentlyPlayed = remember(library.recent, filter) {
@@ -196,6 +193,14 @@ fun TvHomeScreen(
         }
     }
 
+    val defaultHero = remember(feed, recentlyPlayed, visibleRails, filter) {
+        recentlyPlayed.firstOrNull() ?: feed?.hero?.firstOrNull {
+            filter == "All" || (filter == "Movies") == (it.type == TvMediaType.MOVIE)
+        } ?: visibleRails.firstOrNull()?.items?.firstOrNull() ?: library.recent.firstOrNull() ?: feed?.hero?.firstOrNull()
+    }
+    LaunchedEffect(defaultHero, filter) { heroFocusFlow.value = defaultHero }
+    var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val cardFocus = remember { FocusRequester() }
     val progressByMedia = remember(library.progress) {
         val map = HashMap<String, com.aliflix.tvlink.TvProgressEntry>()
         library.progress.values.forEach { entry ->
@@ -215,7 +220,12 @@ fun TvHomeScreen(
     LaunchedEffect(heroFocusReady) {
         if (heroFocusReady) {
             kotlinx.coroutines.delay(60)
-            runCatching { contentFocusRequester.requestFocus() }
+            if (selectedKey != null && runCatching { cardFocus.requestFocus() }.getOrDefault(false)) {
+                selectedKey = null
+            } else {
+                if (listState.firstVisibleItemIndex > 0) listState.scrollToItem(0)
+                runCatching { contentFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -228,7 +238,7 @@ fun TvHomeScreen(
 
     Box(Modifier.fillMaxSize().background(TvPalette.Background)) {
         // Isolated debounced hero backdrop — never recomposes LazyColumn or any LazyRow!
-        TvHeroBackdropLayer(
+        if (heroVisible) TvHeroBackdropLayer(
             heroFlow = heroFocusFlow,
             fallback = defaultHero,
             profile = profile,
@@ -239,6 +249,7 @@ fun TvHomeScreen(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = TvPalette.AccentFocus)
             }
+            LaunchedEffect(Unit) { runCatching { navFocusRequester.requestFocus() } }
             return@Box
         }
 
@@ -306,7 +317,7 @@ fun TvHomeScreen(
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.focusGroup().focusRestorer(),
+                            modifier = Modifier.focusGroup(),
                         ) {
                             items(recentlyPlayed, key = { "rp:${it.key}" }) { media ->
                                 val prog = progressByMedia[media.key]
@@ -320,7 +331,8 @@ fun TvHomeScreen(
                                     progress = fraction,
                                     badge = badge,
                                     onFocused = { if (heroVisible) heroFocusFlow.value = media },
-                                    onClick = { onOpenDetail(media) },
+                                    onClick = { selectedKey = "recent:${media.key}"; onOpenDetail(media) },
+                                    modifier = if (selectedKey == "recent:${media.key}") Modifier.focusRequester(cardFocus) else Modifier,
                                 )
                             }
                         }
@@ -328,7 +340,7 @@ fun TvHomeScreen(
                 }
             }
 
-            items(visibleRails, key = { it.id }) { rail ->
+            items(visibleRails, key = { "rail:${it.id}" }) { rail ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         rail.title,
@@ -340,7 +352,7 @@ fun TvHomeScreen(
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = TvPalette.SafeMargin, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.focusGroup().focusRestorer(),
+                        modifier = Modifier.focusGroup(),
                     ) {
                         itemsIndexed(rail.items, key = { idx, item -> "${rail.id}:${item.key}:$idx" }) { index, media ->
                             TvPosterCard(
@@ -348,7 +360,8 @@ fun TvHomeScreen(
                                 profile = profile,
                                 rank = if (rail.ranked && index < 10) index + 1 else null,
                                 onFocused = { if (heroVisible) heroFocusFlow.value = media },
-                                onClick = { onOpenDetail(media) },
+                                onClick = { selectedKey = "${rail.id}:${media.key}"; onOpenDetail(media) },
+                                modifier = if (selectedKey == "${rail.id}:${media.key}") Modifier.focusRequester(cardFocus) else Modifier,
                             )
                         }
                     }
@@ -424,7 +437,7 @@ private fun TvHeroHeader(
     val hero = active ?: fallback
     val inList = hero.key in myListKeys
     val prog = progressByMedia[hero.key]
-    val hasResume = prog != null && prog.durationMs > 0L && prog.positionMs > 10_000L && prog.positionMs < prog.durationMs * 0.9
+    val hasResume = prog != null && prog.canResume()
 
     Column(
         modifier = Modifier
@@ -597,6 +610,7 @@ fun TvRecentCard(
     progress: Float,
     badge: String?,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     onFocused: (() -> Unit)? = null,
 ) {
     val cardW = 264.dp
@@ -613,7 +627,7 @@ fun TvRecentCard(
         onFocused = onFocused,
         containerColor = TvPalette.SurfacePrimary,
         shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.width(cardW).height(cardH),
+        modifier = modifier.width(cardW).height(cardH),
     ) {
         AsyncImage(
             model = request,

@@ -26,13 +26,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
@@ -73,11 +73,13 @@ fun TvSearchScreen(
     onOpenDetail: (TvMedia) -> Unit,
     onOpenPerson: (TvPerson) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var items by remember { mutableStateOf<List<TvMedia>>(emptyList()) }
     var people by remember { mutableStateOf<List<TvPerson>>(emptyList()) }
     var corrected by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var retry by remember { mutableIntStateOf(0) }
 
     val trendingFallback = remember(homeFeed) {
         homeFeed?.rails?.flatMap { it.items }?.distinctBy(TvMedia::key)?.take(24).orEmpty()
@@ -88,21 +90,20 @@ fun TvSearchScreen(
         runCatching { contentFocusRequester.requestFocus() }
     }
 
-    LaunchedEffect(query) {
+    LaunchedEffect(query, retry) {
         val trimmed = query.trim()
-        if (trimmed.length < 2) {
-            items = emptyList()
-            people = emptyList()
-            corrected = null
-            loading = false
-            return@LaunchedEffect
-        }
-        delay(140)
-        loading = true
-        runCatching { catalog.search(trimmed) }.onSuccess { (resItems, resPeople, corr) ->
-            items = resItems
-            people = resPeople
-            corrected = corr
+        failed = false
+        items = emptyList()
+        people = emptyList()
+        corrected = null
+        loading = trimmed.length >= 2
+        if (!loading) return@LaunchedEffect
+        delay(180)
+        val results = com.aliflix.tv.playback.attemptOrNull { catalog.search(trimmed) }
+        if (results == null) failed = true else {
+            items = results.first
+            people = results.second
+            corrected = results.third
         }
         loading = false
     }
@@ -242,8 +243,7 @@ fun TvSearchScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .focusGroup()
-                .focusRestorer(),
+                .focusGroup(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
@@ -256,7 +256,7 @@ fun TvSearchScreen(
             if (showingSearch && people.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.focusGroup().focusRestorer(),
+                    modifier = Modifier.focusGroup(),
                 ) {
                     items(people.take(10), key = { "p:${it.id}" }) { person ->
                         TvCastCard(person = person, onClick = { onOpenPerson(person) })
@@ -282,7 +282,7 @@ fun TvSearchScreen(
                 }
             } else if (showingSearch && !loading) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text("No results", color = TvPalette.ContentTertiary, fontSize = 18.sp)
+                    if (failed) TvActionButton("Retry", { retry++ }) else Text("No results", color = TvPalette.ContentTertiary, fontSize = 18.sp)
                 }
             }
         }

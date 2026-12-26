@@ -32,10 +32,11 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
         }
     }
     val factory = DefaultHttpDataSource.Factory().setUserAgent(userAgent)
-        .setConnectTimeoutMs(15_000).setReadTimeoutMs(30_000).setDefaultRequestProperties(headers)
+        .setConnectTimeoutMs(5_000).setReadTimeoutMs(9_000).setDefaultRequestProperties(headers)
     val rules = if (urlRules.isBlank()) JSONObject() else JSONObject(urlRules)
     val scoped = ResolvingDataSource.Factory(factory) { spec ->
         val raw = spec.uri
+        if (rules.length() == 0 && cookie.isBlank()) return@Factory spec
         val builder = raw.buildUpon()
         rules.optJSONObject("origin")?.takeIf { it.optBoolean("enabled") }?.let {
             val origin = Uri.parse(it.getString("url"))

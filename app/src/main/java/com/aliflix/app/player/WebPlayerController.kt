@@ -1879,14 +1879,6 @@ class WebPlayerController(
     }
 }
 
-internal fun browserCompatibleUserAgent(userAgent: String): String =
-    userAgent
-        .replace(Regex(""";\s*wv(?=\))""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s+Version/4\.0""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s+Aliflix(?:Android|TV)/[^\s]+""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s{2,}"""), " ")
-        .trim()
-
 internal fun playbackSeekEligible(
     positionSeconds: Double,
     durationSeconds: Double,

@@ -16,9 +16,17 @@ Most Android Kotlin lives under `app/src/{main,mobile}/java/com/aliflix/app/`. B
 
 ## Playback
 
-1. `AliflixApp` dispatches a `PlaybackSelection` under [PlaybackNavigationPolicy](../app/src/main/java/com/aliflix/app/player/PlaybackNavigationPolicy.kt).
+1. `AliflixApp` dispatches a `PlaybackSelection` under [PlaybackNavigationPolicy](../tv-link/src/main/java/com/aliflix/app/player/PlaybackNavigationPolicy.kt).
 2. Native playback enters [NativePlayerActivity](../app/src/mobile/java/com/aliflix/app/player/NativePlayerActivity.kt). [NativeStreamResolver](../app/src/mobile/java/com/aliflix/app/player/NativeStreamResolver.kt) resolves provider streams. [NativePlaybackService](../app/src/mobile/java/com/aliflix/app/player/NativePlaybackService.kt) owns the Media3 session.
 3. [WebPlayerController](../app/src/main/java/com/aliflix/app/player/WebPlayerController.kt) runs headless provider resolution and drives the visible fallback in [WebPlayerScreen](../app/src/main/java/com/aliflix/app/player/WebPlayerScreen.kt). [MoviepireWebScripts](../app/src/main/java/com/aliflix/app/player/MoviepireWebScripts.kt) holds that provider's WebView scripts. Both route families share selection, progress, and subtitle primitives. Use the existing compatibility and fallback tests before changing provider dispatch.
+
+## Android TV
+
+[TvActivity](../tv/src/main/java/com/aliflix/tv/TvActivity.kt) handles the remote and [phone handoff](../app/src/mobile/java/com/aliflix/app/tv/TvLinkDialog.kt).
+[TvPlayerEngine](../tv/src/main/java/com/aliflix/tv/TvPlayerEngine.kt) owns the Media3 session and checks the first frame.
+[TvStreamResolver](../tv/src/main/java/com/aliflix/tv/playback/TvStreamResolver.kt) uses the shared [embed routes](../tv-link/src/main/java/com/aliflix/app/player/NativeEmbedRoutes.kt) and navigation policy.
+[TvWebResolver](../tv/src/main/java/com/aliflix/tv/playback/TvWebResolver.kt) shares [stream discovery](../tv-link/src/main/java/com/aliflix/app/player/NativeStreamDiscovery.kt) with the phone.
+TV device tests live in `tv/src/androidTest`. The wire format and shared playback primitives live in `tv-link`.
 
 ## In-player Talk 2.0
 

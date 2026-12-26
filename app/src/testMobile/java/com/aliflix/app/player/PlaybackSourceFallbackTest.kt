@@ -187,6 +187,20 @@ class PlaybackSourceFallbackTest {
         assertTrue(loserClosed)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun failedPrimaryReleasesQueuedMirrorsWithoutAnotherDelay() = runTest {
+        val selected = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"),
+            source = PlaybackSource(PlaybackProviderId.CINEJOY))
+        val sources = playbackSourceFallbacks(selected, PlaybackPreferences())
+        val target = sources.last()
+        val winner = racePlaybackSources(sources) { source ->
+            if (source != target) throw NoNativeServersException()
+            source
+        }
+        assertEquals(target, winner)
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
     @Test fun priorityTimeoutCannotHideAFastAvailableMirror() = runTest {
         val selection=PlaybackSelection(Media(180,MediaType.MOVIE,"Minority Report"),source=PlaybackSource(MobilePlaybackProvider.FILMO))
         val candidates=initialPlaybackRace(playbackSourceFallbacks(selection,PlaybackPreferences()))

@@ -10,12 +10,12 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aliflix.tv.TvDeviceProfile
@@ -36,7 +36,7 @@ fun TvMySpaceScreen(
     contentFocusRequester: FocusRequester,
     onOpenDetail: (TvMedia) -> Unit,
 ) {
-    var tab by remember { mutableStateOf(TvSpaceTab.RECENT) }
+    var tab by rememberSaveable { mutableStateOf(TvSpaceTab.RECENT) }
     val itemsForTab = remember(library, tab) {
         when (tab) {
             TvSpaceTab.RECENT -> library.recent
@@ -99,7 +99,7 @@ fun TvMySpaceScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
-                modifier = Modifier.weight(1f).focusGroup().focusRestorer(),
+                modifier = Modifier.weight(1f).focusGroup(),
             ) {
                 items(itemsForTab, key = TvMedia::key) { media ->
                     TvPosterCard(

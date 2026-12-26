@@ -40,13 +40,18 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
  */
 @Composable
 fun TvPairingScreen(
-    qrPayload: String,
+    qrPayload: String?,
     pin: String,
     statusLabel: String?,
     onBrowseGuest: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
 ) {
-    val qrBitmap = remember(qrPayload) { renderQrBitmap(qrPayload, 480) }
+    val qrBitmap by key(qrPayload) { produceState<Bitmap?>(null) {
+        value = null
+        if (qrPayload != null) value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            renderQrBitmap(qrPayload, 480)
+        }
+    } }
     val continueFocus = remember { FocusRequester() }
 
     LaunchedEffect(onBrowseGuest != null) {
@@ -124,9 +129,9 @@ fun TvPairingScreen(
                         }
                     },
                     update = { tv ->
-                        val spaced = if (pin.length == 6) "${pin.take(3)} ${pin.drop(3)}" else pin
+                        val spaced = if (qrBitmap == null) "—" else if (pin.length == 6) "${pin.take(3)} ${pin.drop(3)}" else pin
                         tv.text = spaced
-                        tv.contentDescription = "Pairing code $pin"
+                        tv.contentDescription = if (qrBitmap != null) "Pairing code $pin" else null
                     },
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -172,7 +177,7 @@ fun TvPairingScreen(
                     .padding(18.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                AndroidView(
+                if (qrBitmap == null) androidx.compose.material3.CircularProgressIndicator() else AndroidView(
                     factory = { ctx ->
                         ImageView(ctx).apply {
                             scaleType = ImageView.ScaleType.FIT_CENTER
