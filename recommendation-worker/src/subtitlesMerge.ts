@@ -2,17 +2,18 @@ import { searchSubdlSubtitles, type SubtitleSearchResponse, type SubtitleTrackRe
 import { searchWyzieSubtitles } from './wyzie';
 import type { RecommendationEnv } from './types';
 
-function editionBucket(track: SubtitleTrackResponse): string {
+export function editionBucket(track: SubtitleTrackResponse): string {
   const hay = `${track.releaseName} ${track.fileName}`.toUpperCase();
+  // Check broadcast HDTV cuts BEFORE streaming tags so groups like "HDTV.ReEnc-Max" never masquerade as HBO Max.
+  if (/\b(HDTV|PDTV|DSR)\b/.test(hay)) return 'HDTV';
   if (/\b(AMZN|AMAZON)\b/.test(hay)) return 'AMZN';
   if (/\b(NF|NETFLIX)\b/.test(hay)) return 'NF';
   if (/\b(DSNP|DISNEY\+?)\b/.test(hay)) return 'DSNP';
-  if (/\b(HMAX|MAX|ATVP|HULU|PCOK|PMTP)\b/.test(hay)) return 'STREAM';
+  if (/\b(HMAX|HBOMAX|ATVP|HULU|PCOK|PMTP)\b/.test(hay)) return 'STREAM';
   if (/\bWEB[.\-_ ]?DL\b/.test(hay)) return 'WEBDL';
   if (/\bWEB[.\-_ ]?RIP\b/.test(hay)) return 'WEBRIP';
   if (/\b(BLURAY|BLU[.\-_ ]?RAY|BDRIP|BRRIP)\b/.test(hay)) return 'BLURAY';
   if (/\b(DVD|DVDRIP)\b/.test(hay)) return 'DVD';
-  if (/\b(HDTV|PDTV|DSR)\b/.test(hay)) return 'HDTV';
   return 'OTHER';
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { decodeSubdlDownloadToken, parseSubdlSearchDocument, searchSubdlSubtitles } from '../src/subdl';
-import { searchMergedSubtitles } from '../src/subtitlesMerge';
+import { editionBucket, searchMergedSubtitles } from '../src/subtitlesMerge';
 
 const env: any = {
   SUBDL_API_KEY: 'private-subdl-key',
@@ -12,6 +12,21 @@ const env: any = {
 afterEach(() => vi.restoreAllMocks());
 
 describe('SubDL subtitle proxy', () => {
+  it('classifies HDTV.ReEnc-Max as HDTV rather than HBO Max stream', () => {
+    expect(editionBucket({
+      id: 'hdtv', languageCode: 'EN', languageName: 'English',
+      releaseName: 'How.I.Met.Your.Mother.S01E02.720p.HDTV.ReEnc-Max-Eng',
+      fileName: 'How.I.Met.Your.Mother.S01E02.720p.HDTV.ReEnc-Max-Eng.vtt',
+      hearingImpaired: false, format: 'vtt', downloadToken: 'tok',
+    })).toBe('HDTV');
+    expect(editionBucket({
+      id: 'amzn', languageCode: 'EN', languageName: 'English',
+      releaseName: 'How.I.Met.Your.Mother.S01E02.AMZN.WEBRip.DDP5.1',
+      fileName: 'How.I.Met.Your.Mother.S01E02.AMZN.WEBRip.DDP5.1.srt',
+      hearingImpaired: false, format: 'srt', downloadToken: 'tok2',
+    })).toBe('AMZN');
+  });
+
   it('phone searches include language-specific episode results beyond the early foreign tracks', async () => {
     const seen: URL[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
