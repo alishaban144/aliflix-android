@@ -1,12 +1,16 @@
 import {
+  buildPredictiveSuggestions,
   fallbackVariants,
   fetchImdbSuggestions,
   instantQueryRewrite,
+  lastTokenMatchesFullWord,
   normalizeSearch,
   pickCorrectedQuery,
   scoreSearchCandidate,
   seedWarmTitles,
+  type ImdbSuggestion,
 } from './instantSearch';
+import { predictPrefixMatches } from './popularCatalogIndex';
 import { summary } from './catalog';
 import { TmdbClient, TmdbPage } from './tmdb';
 import { MediaType, RecommendationEnv, ServiceError, TmdbListItem } from './types';
@@ -150,23 +154,30 @@ async function searchPage(tmdb: TmdbClient, query: string, filter: CatalogueSear
 
 export async function catalogueSearch(env: RecommendationEnv, query: string, filter: CatalogueSearchFilter, page: number) {
   query = query.trim().slice(0, 160);
-  if (!query) return { results: [], people: [], page, hasMore: false };
-  const tmdb = new TmdbClient(env, 16);
+  if (!query) return { results: [], people: [], suggestions: [], page, hasMore: false };
+  const tmdb = new TmdbClient(env, 24);
   const types: MediaType[] = filter === 'all' ? ['movie', 'tv'] : filter === 'person' ? [] : [filter];
   const instantRewrite = page === 1 ? instantQueryRewrite(query) : null;
+  const prefixHints = page === 1 ? predictPrefixMatches(query, filter, 6) : [];
+  const strippedQuery = normalizeSearch(query).replace(/^(?:the|an|a)\s+/, '');
+  const topPrefixTerm = page === 1 && !instantRewrite && prefixHints.length > 0 &&
+    normalizeSearch(prefixHints[0].searchTerm).replace(/^(?:the|an|a)\s+/, '') !== strippedQuery
+    ? prefixHints[0].searchTerm
+    : null;
 
-  // Fire genres, raw search, and any sub-1ms SymSpell/alias rewrite in parallel at t = 0 ms.
-  const [genreEntries, rawOutcome, rewriteOutcome] = await Promise.all([
+  // Fire genres, raw search, sub-1ms SymSpell/alias rewrite, and top popular prefix expansion in parallel at t = 0 ms.
+  const [genreEntries, rawOutcome, rewriteOutcome, prefixOutcome] = await Promise.all([
     Promise.all(types.map(async type => {
       const { genres } = await tmdb.genres(type).catch(() => ({ genres: [] }));
       return [type, new Map(genres.map(g => [g.id, g.name]))] as const;
     })),
     searchPage(tmdb, query, filter, page).then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error })),
     instantRewrite ? searchPage(tmdb, instantRewrite, filter, 1).catch(() => null) : Promise.resolve(null),
+    topPrefixTerm ? searchPage(tmdb, topPrefixTerm, filter, 1).catch(() => null) : Promise.resolve(null),
   ]);
 
-  if (!rawOutcome.ok && !rewriteOutcome) throw rawOutcome.error;
-  const response = rawOutcome.ok ? rawOutcome.value : rewriteOutcome!;
+  if (!rawOutcome.ok && !rewriteOutcome && !prefixOutcome) throw rawOutcome.error;
+  const response = rawOutcome.ok ? rawOutcome.value : (rewriteOutcome ?? prefixOutcome)!;
   const rows: SearchRow[] = [];
   const seen = new Set<string>();
   const addRow = (item: SearchRow) => {
@@ -178,6 +189,7 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
   };
   if (rawOutcome.ok) for (const item of rawOutcome.value.results as SearchRow[]) addRow(item);
   if (rewriteOutcome) for (const item of rewriteOutcome.results as SearchRow[]) addRow(item);
+  if (prefixOutcome) for (const item of prefixOutcome.results as SearchRow[]) addRow(item);
 
   let effectiveQuery = query;
   let correctedLabel: string | undefined;
@@ -193,9 +205,22 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
 
   let bestTextScore = Math.max(bestScoreFor(query), effectiveQuery !== query ? bestScoreFor(effectiveQuery) : 0);
 
-  // Fast edge typo rescue via IMDb Suggestion API (~60-150 ms) only when results are weak.
-  // Normal clean prefixes ("dark knight", "shawshank", "inter") never trigger this path.
-  if (page === 1 && query.length >= 3 && (bestTextScore < 0.72 || rows.length < 3)) {
+  // High-authority complete-word gate: clean full queries ("dark knight", "breaking bad") skip IMDb;
+  // partial prefixes ("fant", "fanta", "dun", "eben", "ody", "bre", "strang") and typos always trigger
+  // IMDb predictive suggestions + direct IMDb->TMDB find resolution so genuine titles appear instantly.
+  const highAuthorityFullWordHits = rawOutcome.ok
+    ? (rawOutcome.value.results as SearchRow[]).filter(item => {
+      if (item.adult || (filter !== 'person' && item.media_type === 'person')) return false;
+      const t = item.title || item.name || '';
+      const ot = item.original_title || item.original_name || '';
+      const s = scoreSearchCandidate(query, t, ot, item.popularity, item.vote_count, item.vote_average).textScore;
+      const highAuthority = (item.vote_count || 0) >= 500 || (item.popularity || 0) >= 35;
+      return s >= 0.85 && highAuthority && lastTokenMatchesFullWord(query, t, ot);
+    }).length
+    : 0;
+
+  let imdbHits: ImdbSuggestion[] = [];
+  if (page === 1 && query.length >= 2 && (bestTextScore < 0.72 || rows.length < 3 || highAuthorityFullWordHits < 2)) {
     const suggestions = await fetchImdbSuggestions(query, 900);
     const matchingSuggestions = suggestions.filter(s => {
       if (filter === 'person') return s.kind === 'person';
@@ -203,15 +228,16 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
       if (filter === 'tv') return s.kind === 'tv' || s.kind === 'other';
       return true;
     });
+    imdbHits = matchingSuggestions;
     const topLabels = [...new Set(matchingSuggestions.map(s => s.label))]
       .filter(label => normalizeSearch(label) !== normalizeSearch(query) && normalizeSearch(label) !== normalizeSearch(effectiveQuery))
       .slice(0, 2);
     const topImdbIds = matchingSuggestions
       .filter(s => s.id.startsWith('tt') && filter !== 'person')
       .map(s => s.id)
-      .slice(0, 3);
+      .slice(0, 4);
 
-    const queries = topLabels.length > 0 ? topLabels : fallbackVariants(query);
+    const queries = topLabels.length > 0 ? topLabels : (query.length >= 3 ? fallbackVariants(query) : []);
     const rescueTasks: Array<Promise<SearchRow[]>> = [
       ...queries.map(variant =>
         searchPage(tmdb, variant, filter, 1)
@@ -249,11 +275,23 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
     bestTextScore = Math.max(bestScoreFor(query), effectiveQuery !== query ? bestScoreFor(effectiveQuery) : 0);
   }
 
+  // Also promote top prefix match when query was a pure prefix with weak raw hits.
+  const boostedQueries = [
+    ...(effectiveQuery !== query ? [effectiveQuery] : []),
+    ...prefixHints.slice(0, 2).map(h => h.title),
+  ];
+
   const scoreItem = (item: SearchRow) => {
     const rawS = scoreSearchCandidate(query, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average);
-    if (effectiveQuery === query) return rawS;
-    const corrS = scoreSearchCandidate(effectiveQuery, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average);
-    return corrS.totalScore > rawS.totalScore ? corrS : rawS;
+    let best = rawS;
+    for (const bq of boostedQueries) {
+      const corrS = scoreSearchCandidate(bq, item.title || item.name || '', item.original_title || item.original_name || '', item.popularity, item.vote_count, item.vote_average);
+      // Only let prefix/correction boost items that actually relate to the raw query prefix/tokens.
+      const related = rawS.textScore >= 0.45 ||
+        (bq === effectiveQuery);
+      if (related && corrS.totalScore > best.totalScore) best = corrS;
+    }
+    return best;
   };
 
   // Filter out pure noise when rescue variants contributed unrelated items,
@@ -308,12 +346,23 @@ export async function catalogueSearch(env: RecommendationEnv, query: string, fil
     popularity: item.popularity,
   })));
 
+  const suggestions = page === 1
+    ? buildPredictiveSuggestions(
+      query,
+      rankedTitles.map(({ item }) => item.title || item.name || '').filter(Boolean),
+      prefixHints,
+      imdbHits,
+      6,
+    )
+    : [];
+
   const maps = new Map(genreEntries);
   return {
     page,
     hasMore: page < Math.min(500, response.total_pages),
     ...(correctedLabel ? { correctedQuery: correctedLabel } : {}),
     ...(personFirst ? { personFirst: true } : {}),
+    suggestions,
     results: rankedTitles.map(({ item }) => {
       const type = filter === 'all' ? item.media_type as MediaType : filter as MediaType;
       return summary(item, type, maps.get(type) ?? new Map());

@@ -73,8 +73,9 @@ export async function searchMergedSubtitles(env: RecommendationEnv, url: URL): P
   if (fulfilled.length === 1) return fulfilled[0];
 
   const preferredLang = (url.searchParams.get('language') || '').trim().toUpperCase().slice(0, 2);
-  const isPhone = url.searchParams.get('mode') === 'phone';
-  const maxTracks = isPhone ? 240 : 80;
+  const mode = url.searchParams.get('mode');
+  const expanded = mode === 'phone' || mode === 'tv';
+  const maxTracks = expanded ? 240 : 80;
   const mediaKey = fulfilled[0].mediaKey;
 
   const seenIds = new Set<string>();

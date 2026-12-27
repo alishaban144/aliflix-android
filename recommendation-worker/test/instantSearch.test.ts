@@ -245,4 +245,90 @@ describe('instant typo-tolerant search engine', () => {
     const result = await titleSearch(env, 'interstllar');
     expect(result.results[0]?.tmdbId).toBe(157336);
   });
+
+  it('predicts genuine titles on short prefixes without SymSpell corruption or IMDb promo noise', async () => {
+    expect(instantQueryRewrite('eben')).toBeNull();
+    expect(instantQueryRewrite('fant')).toBeNull();
+    expect(instantQueryRewrite('odys')).toBeNull();
+    expect(instantQueryRewrite('stran')).toBeNull();
+
+    const fantaVsFantastic = [
+      scoreSearchCandidate('fanta', 'Fanta', '', 0.6, 0, 0),
+      scoreSearchCandidate('fanta', 'The Fantastic 4: First Steps', '', 140, 2800, 7.3),
+    ];
+    expect(fantaVsFantastic[1].totalScore).toBeGreaterThan(fantaVsFantastic[0].totalScore);
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes('/genre/')) return jsonRes({ genres: [] });
+      if (url.hostname === 'v2.sg.media-imdb.com') {
+        return jsonRes({
+          d: [
+            { id: '/best-of/', l: 'Best Of', qid: undefined },
+            { id: 'tt10676052', l: 'The Fantastic Four: First Steps', qid: 'movie', y: 2025 },
+            { id: 'tt3183660', l: 'Fantastic Beasts and Where to Find Them', qid: 'movie', y: 2016 },
+          ],
+        });
+      }
+      if (url.pathname.includes('/find/tt10676052')) {
+        return jsonRes({
+          movie_results: [{ id: 617126, title: 'The Fantastic 4: First Steps', poster_path: '/f4.jpg', popularity: 160, vote_count: 3500, vote_average: 7.4 }],
+          tv_results: [],
+        });
+      }
+      if (url.pathname.includes('/find/tt3183660')) {
+        return jsonRes({
+          movie_results: [{ id: 259316, title: 'Fantastic Beasts and Where to Find Them', poster_path: '/fb.jpg', popularity: 95, vote_count: 19000, vote_average: 7.3 }],
+          tv_results: [],
+        });
+      }
+      const q = (url.searchParams.get('query') || '').toLowerCase();
+      if (q === 'fanta') {
+        return jsonRes({
+          total_pages: 1,
+          results: [{ id: 831931, media_type: 'movie', title: 'Fanta', poster_path: '/noise.jpg', popularity: 0.6, vote_count: 0, vote_average: 0 }],
+        });
+      }
+      return jsonRes({ total_pages: 1, results: [] });
+    }));
+
+    const result = await catalogueSearch(env, 'fanta', 'all', 1);
+    const topTwo = result.results.slice(0, 2).map(r => r.tmdbId);
+    expect(topTwo).toContain(617126);
+    expect(topTwo).toContain(259316);
+    expect(result.results[0]?.tmdbId).not.toBe(831931);
+    expect(result.correctedQuery).toBeUndefined();
+    expect(result.suggestions.length).toBeGreaterThanOrEqual(2);
+    expect(result.suggestions.some(s => s.includes('Fantastic'))).toBe(true);
+    expect(result.suggestions.includes('Best Of')).toBe(false);
+  });
+
+  it('expands popular 2-char prefixes immediately and finds Ebenezer for "eben"', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes('/genre/')) return jsonRes({ genres: [] });
+      if (url.hostname === 'v2.sg.media-imdb.com') {
+        return jsonRes({ d: [{ id: 'tt38773219', l: 'Ebenezer', qid: 'movie', y: 2026 }] });
+      }
+      if (url.pathname.includes('/find/tt38773219')) {
+        return jsonRes({
+          movie_results: [{ id: 1567605, title: 'Ebenezer', poster_path: '/eb.jpg', popularity: 80, vote_count: 150, vote_average: 7.2 }],
+          tv_results: [],
+        });
+      }
+      const q = (url.searchParams.get('query') || '').toLowerCase();
+      if (q.includes('ebenezer')) {
+        return jsonRes({
+          total_pages: 1,
+          results: [{ id: 1567605, media_type: 'movie', title: 'Ebenezer', poster_path: '/eb.jpg', popularity: 80, vote_count: 150, vote_average: 7.2 }],
+        });
+      }
+      return jsonRes({ total_pages: 1, results: [] });
+    }));
+
+    const result = await catalogueSearch(env, 'eben', 'all', 1);
+    expect(result.results[0]?.tmdbId).toBe(1567605);
+    expect(result.correctedQuery).toBeUndefined();
+    expect(result.suggestions).toContain('Ebenezer');
+  });
 });

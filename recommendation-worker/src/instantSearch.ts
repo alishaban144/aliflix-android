@@ -1,11 +1,13 @@
+import { isKnownWordPrefix, seedDynamicCatalogWords, type PrefixHint } from './popularCatalogIndex';
+
 /**
- * Instant, typo-tolerant, multi-signal search engine for Cloudflare Workers.
+ * Instant, typo-tolerant, multi-signal predictive search engine for Cloudflare Workers.
  * Combines:
- *   1. Sub-1 ms query normalization, curated acronym/alias expansion, and SymSpell
- *      symmetric-delete dictionary lookup over movie/TV/actor vocabulary.
+ *   1. Sub-1 ms query normalization, curated acronym/alias expansion, prefix-safe SymSpell
+ *      symmetric-delete dictionary lookup, and popular prefix index.
  *   2. Isolate-level warm title LRU seeded from /v3/home and previous TMDB results.
- *   3. Fast IMDb Suggestion API edge rescue (~60-150 ms) when raw results are weak.
- *   4. Composite multi-signal ranking balancing text, prefix, token-fuzzy, phonetic,
+ *   3. Fast IMDb Suggestion API edge rescue (~60-150 ms) when high-authority complete-word hits are scarce.
+ *   4. Authority-aware multi-signal ranking balancing text, prefix, token-fuzzy, phonetic,
  *      acronym, popularity, vote count, and rating — zero LLM latency in hot path.
  */
 
@@ -179,6 +181,7 @@ const SYMSPELL_VOCAB: string[] = [
   'potter', 'harry', 'philosopher', 'prisoner', 'azkaban', 'goblet', 'phoenix', 'hallows',
   'lord', 'rings', 'fellowship', 'towers', 'return', 'pirates', 'caribbean', 'stranger', 'things',
   'mother', 'father', 'friends', 'office', 'modern', 'family', 'criminal', 'minds', 'mentalist',
+  'fantastic', 'beasts', 'first', 'steps', 'odyssey', 'ebenezer', 'bang', 'theory', 'young', 'sheldon',
   'dexter', 'sopranos', 'wire', 'chernobyl', 'succession', 'severance', 'silo', 'fallout',
   'witcher', 'mandalorian', 'andor', 'wars', 'trek', 'dune', 'blade', 'runner', 'matrix',
   'gladiator', 'titanic', 'parasite', 'whiplash', 'arrival', 'prestige', 'memento', 'oppenheimer',
@@ -292,8 +295,13 @@ function symSpellToken(token: string): string | null {
   if (token.length < 3 || /^\d+$/.test(token)) return null;
   if (TOKEN_HOMOPHONES[token]) return TOKEN_HOMOPHONES[token];
   if (token.length < 4) return null;
+  // Never "correct" a valid prefix of a known movie/TV word (e.g. "eben" -> "ben", "fant" -> ...).
+  if (isKnownWordPrefix(token)) return null;
   const { deletes, vocab, phonetics } = ensureSymSpell();
   if (vocab.has(token)) return null;
+  for (const w of vocab) {
+    if (w.length > token.length && w.startsWith(token)) return null;
+  }
 
   const maxDist = token.length >= 6 ? SYMSPELL_MAX_DIST : 1;
   const candidates = new Set<string>();
@@ -349,11 +357,13 @@ const MAX_WARM_TITLES = 600;
 const warmTitles = new Map<string, { title: string; normalized: string; stripped: string; compact: string; popularity: number }>();
 
 export function seedWarmTitles(entries: Array<{ title?: string | null; originalTitle?: string | null; popularity?: number }>): void {
+  const dynamicTitles: string[] = [];
   for (const entry of entries) {
     for (const raw of [entry.title, entry.originalTitle]) {
       if (!raw) continue;
       const title = raw.trim();
       if (title.length < 2 || title.length > 100) continue;
+      dynamicTitles.push(title);
       const normalized = normalizeSearch(title);
       if (!normalized) continue;
       const pop = entry.popularity ?? 0;
@@ -377,6 +387,7 @@ export function seedWarmTitles(entries: Array<{ title?: string | null; originalT
       });
     }
   }
+  if (dynamicTitles.length > 0) seedDynamicCatalogWords(dynamicTitles);
 }
 
 function warmTitleCorrection(normalizedQuery: string): string | null {
@@ -473,12 +484,14 @@ export async function fetchImdbSuggestions(rawQuery: string, timeoutMs = 900): P
     };
     if (!Array.isArray(data.d)) return [];
     const out: ImdbSuggestion[] = [];
-    for (const row of data.d.slice(0, 8)) {
+    for (const row of data.d.slice(0, 12)) {
       if (!row?.id || !row?.l) continue;
+      // Filter out IMDb promo links like "/best-of/", "/streaming", "in0000105".
+      if (!/^(?:tt|nm)\d+$/.test(row.id)) continue;
       const qid = String(row.qid || '').toLowerCase();
       const kind: ImdbSuggestion['kind'] = row.id.startsWith('nm')
         ? 'person'
-        : qid.includes('tv') || qid.includes('series') || qid.includes('episode')
+        : qid.includes('tv') || qid.includes('series') || qid.includes('episode') || qid.includes('mini')
           ? 'tv'
           : qid.includes('movie') || qid.includes('feature') || qid.includes('short') || row.id.startsWith('tt')
             ? 'movie'
@@ -490,6 +503,7 @@ export async function fetchImdbSuggestions(rawQuery: string, timeoutMs = 900): P
         year: typeof row.y === 'number' ? row.y : undefined,
         rank: typeof row.rank === 'number' ? row.rank : undefined,
       });
+      if (out.length >= 8) break;
     }
     return out;
   } catch {
@@ -593,11 +607,11 @@ function singleFormRelevance(rawQuery: string, qNorm: string, qStripped: string,
   }
   if (tStripped.startsWith(qStripped) || tNorm.startsWith(qNorm)) {
     const coverage = Math.min(1, qStripped.length / Math.max(1, tStripped.length));
-    return 0.88 + 0.08 * coverage;
+    return 0.91 + 0.07 * coverage;
   }
   if (tBase.startsWith(qStripped) && qStripped.length >= 3) {
     const coverage = Math.min(1, qStripped.length / Math.max(1, tBase.length));
-    return 0.86 + 0.08 * coverage;
+    return 0.89 + 0.07 * coverage;
   }
   if (tStrippedCompact.startsWith(qCompact) && qCompact.length >= 3) {
     return 0.85;
@@ -667,12 +681,57 @@ export function scoreSearchCandidate(
     ? singleFormRelevance(rawQuery, qNorm, qStripped, qCompact, originalTitle)
     : 0;
   const textScore = Math.max(primary, orig);
-  const popBoost = Math.log10(Math.max(1, popularity + 1)) * 18;
-  const voteBoost = Math.log10(Math.max(1, voteCount + 1)) * 28;
-  const ratingBoost = Math.min(10, Math.max(0, voteAverage)) * 2.2;
-  // Strong text matches dominate; popularity & votes reliably sort famous titles above 0-vote noise.
-  const totalScore = textScore * 1_000 + (textScore >= 0.45 ? popBoost + voteBoost + ratingBoost : popBoost * 0.25);
+  const popBoost = Math.log10(Math.max(1, popularity + 1)) * 34;
+  const voteBoost = Math.log10(Math.max(1, voteCount + 1)) * 52;
+  const ratingBoost = Math.min(10, Math.max(0, voteAverage)) * 2.5;
+  // Prevent obscure 0-vote exact word collisions (e.g. "Fanta" 1972) from burying iconic prefix matches
+  // ("The Fantastic 4: First Steps", "Fantastic Beasts"), while keeping new/upcoming hits with popularity >= 8.
+  const lowAuthorityPenalty = textScore >= 0.85 && voteCount < 25 && popularity < 8 ? 170 : 0;
+  const totalScore = textScore * 1_000 +
+    (textScore >= 0.45 ? popBoost + voteBoost + ratingBoost : popBoost * 0.25) -
+    lowAuthorityPenalty;
   return { textScore, totalScore, strongMatch: textScore >= 0.72 };
+}
+
+/** True when `lastToken` matches a complete word (or plural stem) inside `title`. */
+export function lastTokenMatchesFullWord(rawQuery: string, title: string, originalTitle = ''): boolean {
+  const qTokens = stripLeadingArticle(normalizeSearch(rawQuery)).split(' ').filter(Boolean);
+  const last = qTokens[qTokens.length - 1];
+  if (!last || last.length < 2) return false;
+  const lastStem = stemPlural(last);
+  for (const form of [title, originalTitle]) {
+    if (!form) continue;
+    const words = normalizeSearch(form).split(' ').filter(Boolean);
+    if (words.some(w => w === last || stemPlural(w) === lastStem)) return true;
+  }
+  return false;
+}
+
+/** Build deduplicated Netflix-style predictive autocomplete suggestion pills. */
+export function buildPredictiveSuggestions(
+  rawQuery: string,
+  rankedTitles: string[],
+  prefixHints: PrefixHint[],
+  imdbSuggestions: ImdbSuggestion[],
+  limit = 6,
+): string[] {
+  const qNorm = normalizeSearch(rawQuery);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string | undefined) => {
+    const clean = raw?.trim();
+    if (!clean || clean.length < 2 || clean.length > 60) return;
+    const key = stripLeadingArticle(normalizeSearch(clean));
+    if (!key || key === stripLeadingArticle(qNorm) || seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  // Surface top ranked matches first, then curated prefix hints, then IMDb hits.
+  for (const t of rankedTitles.slice(0, 4)) push(t);
+  for (const h of prefixHints) { if (out.length >= limit) break; push(h.title); }
+  for (const s of imdbSuggestions) { if (out.length >= limit) break; if (s.kind !== 'person') push(s.label); }
+  for (const t of rankedTitles.slice(4)) { if (out.length >= limit) break; push(t); }
+  return out.slice(0, limit);
 }
 
 /** Decide whether a human-facing "correctedQuery" label is helpful and non-redundant. */
@@ -681,7 +740,11 @@ export function pickCorrectedQuery(rawQuery: string, candidate: string | null | 
   const qNorm = normalizeSearch(rawQuery);
   const cNorm = normalizeSearch(candidate);
   if (!qNorm || !cNorm || qNorm === cNorm) return undefined;
-  if (stripLeadingArticle(qNorm) === stripLeadingArticle(cNorm)) return undefined;
-  if (stripLeadingArticle(cNorm).startsWith(stripLeadingArticle(qNorm))) return undefined;
+  const qStripped = stripLeadingArticle(qNorm);
+  const cStripped = stripLeadingArticle(cNorm);
+  if (qStripped === cStripped) return undefined;
+  if (cStripped.startsWith(qStripped)) return undefined;
+  // Do not treat valid partial prefix matches ("fant" -> "Fantastic Beasts") as spelling corrections.
+  if (cStripped.split(' ').some(w => w.startsWith(qStripped))) return undefined;
   return candidate.trim().slice(0, 120);
 }

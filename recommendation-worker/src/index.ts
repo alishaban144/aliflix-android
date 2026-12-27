@@ -331,7 +331,7 @@ export default {
         if (isDiscover && !DISCOVER_CATEGORIES.includes(category) && !/^(genre|keyword):(movie|tv):\d+(?::[a-z0-9-]+)?$/.test(category))
           throw new ServiceError('INVALID_REQUEST', 'Unknown Discover category', 400, false);
         const cacheUrl = new URL(url.origin + url.pathname);
-        cacheUrl.searchParams.set('v', '5'); cacheUrl.searchParams.set('type', filter); cacheUrl.searchParams.set('page', String(page));
+        cacheUrl.searchParams.set('v', '6'); cacheUrl.searchParams.set('type', filter); cacheUrl.searchParams.set('page', String(page));
         const query = (url.searchParams.get('query') || '').trim().slice(0, 160);
         const cacheQuery = query.toLowerCase().replace(/\s+/g, ' ').trim();
         cacheUrl.searchParams.set(isDiscover ? 'category' : 'query', isDiscover ? category : cacheQuery);

@@ -1,12 +1,16 @@
 import { TmdbClient, TmdbCompany, TmdbDetails, TmdbPage, TmdbWatchProvider } from './tmdb';
 import {
+  buildPredictiveSuggestions,
   fallbackVariants,
   fetchImdbSuggestions,
   instantQueryRewrite,
+  lastTokenMatchesFullWord,
   normalizeSearch,
   scoreSearchCandidate,
   seedWarmTitles,
+  type ImdbSuggestion,
 } from './instantSearch';
+import { predictPrefixMatches } from './popularCatalogIndex';
 import { MediaType, RecommendationEnv, ServiceError, TmdbGenre, TmdbListItem } from './types';
 
 export interface CatalogPerson {
@@ -285,28 +289,38 @@ function titleSearchScore(item: TmdbListItem, mediaType: MediaType, query: strin
     (item.popularity || 0) * 2 + Math.log10(Math.max(1, item.vote_count || 0)) * 20;
 }
 
-export async function titleSearch(env: RecommendationEnv, rawQuery: string): Promise<{ results: CatalogMediaSummary[] }> {
+export async function titleSearch(env: RecommendationEnv, rawQuery: string): Promise<{ results: CatalogMediaSummary[]; suggestions?: string[] }> {
   const query = rawQuery.trim();
   const normalizedQuery = normalizeSearch(query);
   if (normalizedQuery.length < 2) throw new ServiceError('INVALID_QUERY', 'Enter at least two characters', 400, false);
-  const tmdb = new TmdbClient(env, 14);
+  const tmdb = new TmdbClient(env, 20);
   const rewrite = instantQueryRewrite(query);
-  const [movieBatch, tvBatch, rewriteMovie, rewriteTv, movieGenres, tvGenres] = await Promise.all([
+  const prefixHints = predictPrefixMatches(query, 'all', 6);
+  const strippedQuery = normalizedQuery.replace(/^(?:the|an|a)\s+/, '');
+  const topPrefixTerm = !rewrite && prefixHints.length > 0 &&
+    normalizeSearch(prefixHints[0].searchTerm).replace(/^(?:the|an|a)\s+/, '') !== strippedQuery
+    ? prefixHints[0].searchTerm
+    : null;
+  const [movieBatch, tvBatch, rewriteMovie, rewriteTv, prefixMovie, prefixTv, movieGenres, tvGenres] = await Promise.all([
     Promise.allSettled([tmdb.searchTitle('movie', query)]).then(([r]) => r),
     Promise.allSettled([tmdb.searchTitle('tv', query)]).then(([r]) => r),
     rewrite ? tmdb.searchTitle('movie', rewrite).catch(() => null) : Promise.resolve(null),
     rewrite ? tmdb.searchTitle('tv', rewrite).catch(() => null) : Promise.resolve(null),
+    topPrefixTerm ? tmdb.searchTitle('movie', topPrefixTerm).catch(() => null) : Promise.resolve(null),
+    topPrefixTerm ? tmdb.searchTitle('tv', topPrefixTerm).catch(() => null) : Promise.resolve(null),
     tmdb.genres('movie').catch(() => ({ genres: [] })),
     tmdb.genres('tv').catch(() => ({ genres: [] })),
   ]);
-  if (movieBatch.status === 'rejected' && tvBatch.status === 'rejected' && !rewriteMovie && !rewriteTv) throw movieBatch.reason;
+  if (movieBatch.status === 'rejected' && tvBatch.status === 'rejected' && !rewriteMovie && !rewriteTv && !prefixMovie && !prefixTv) throw movieBatch.reason;
   const movieRows: TmdbListItem[] = [
     ...(movieBatch.status === 'fulfilled' ? movieBatch.value.results : []),
     ...(rewriteMovie?.results ?? []),
+    ...(prefixMovie?.results ?? []),
   ];
   const tvRows: TmdbListItem[] = [
     ...(tvBatch.status === 'fulfilled' ? tvBatch.value.results : []),
     ...(rewriteTv?.results ?? []),
+    ...(prefixTv?.results ?? []),
   ];
   const scoreRow = (item: TmdbListItem, mediaType: MediaType, q: string) =>
     scoreSearchCandidate(q, mediaType === 'movie' ? item.title || '' : item.name || '', mediaType === 'movie' ? item.original_title || '' : item.original_name || '', item.popularity, item.vote_count, item.vote_average);
@@ -316,13 +330,23 @@ export async function titleSearch(env: RecommendationEnv, rawQuery: string): Pro
     ...tvRows.map(item => Math.max(scoreRow(item, 'tv', query).textScore, rewrite ? scoreRow(item, 'tv', rewrite).textScore : 0)),
     0,
   );
-  if (query.length >= 3 && (bestText() < 0.72 || movieRows.length + tvRows.length < 3)) {
-    const suggestions = (await fetchImdbSuggestions(query, 900)).filter(s => s.kind !== 'person');
-    const variants = [...new Set(suggestions.map(s => s.label))]
+  const fullWordAuthority = [
+    ...(movieBatch.status === 'fulfilled' ? movieBatch.value.results.map(item => ({ item, mediaType: 'movie' as const })) : []),
+    ...(tvBatch.status === 'fulfilled' ? tvBatch.value.results.map(item => ({ item, mediaType: 'tv' as const })) : []),
+  ].filter(({ item, mediaType }) => {
+    const t = mediaType === 'movie' ? item.title || '' : item.name || '';
+    const ot = mediaType === 'movie' ? item.original_title || '' : item.original_name || '';
+    const auth = (item.vote_count || 0) >= 500 || (item.popularity || 0) >= 35;
+    return auth && scoreRow(item, mediaType, query).textScore >= 0.85 && lastTokenMatchesFullWord(query, t, ot);
+  }).length;
+  let imdbHits: ImdbSuggestion[] = [];
+  if (query.length >= 2 && (bestText() < 0.72 || movieRows.length + tvRows.length < 3 || fullWordAuthority < 2)) {
+    imdbHits = (await fetchImdbSuggestions(query, 900)).filter(s => s.kind !== 'person');
+    const variants = [...new Set(imdbHits.map(s => s.label))]
       .filter(label => normalizeSearch(label) !== normalizedQuery)
       .slice(0, 2);
-    const searchTerms = variants.length > 0 ? variants : fallbackVariants(query);
-    const imdbIds = suggestions.filter(s => s.id.startsWith('tt')).map(s => s.id).slice(0, 3);
+    const searchTerms = variants.length > 0 ? variants : (query.length >= 3 ? fallbackVariants(query) : []);
+    const imdbIds = imdbHits.filter(s => s.id.startsWith('tt')).map(s => s.id).slice(0, 3);
     const rescueResults = await Promise.all([
       ...searchTerms.map(async term => {
         const [m, t] = await Promise.all([
@@ -365,7 +389,8 @@ export async function titleSearch(env: RecommendationEnv, rawQuery: string): Pro
       entry.mediaType === 'movie' ? movieGenreMap : tvGenreMap,
     ));
   seedWarmTitles(ranked.slice(0, 10));
-  return { results: ranked };
+  const suggestions = buildPredictiveSuggestions(query, ranked.map(r => r.title), prefixHints, imdbHits, 6);
+  return { results: ranked, suggestions };
 }
 
 export async function companySearch(env: RecommendationEnv, rawQuery: string): Promise<{ results: CatalogCompany[] }> {

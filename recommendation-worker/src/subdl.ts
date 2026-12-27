@@ -337,7 +337,8 @@ export async function searchSubdlSubtitles(
   requestUrl: URL,
 ): Promise<SubtitleSearchResponse> {
   const key = requiredSubdlKey(env);
-  const expanded = requestUrl.searchParams.get('mode') === 'phone';
+  const mode = requestUrl.searchParams.get('mode');
+  const expanded = mode === 'phone' || mode === 'tv';
   const requestedLanguage = (requestUrl.searchParams.get('language') || 'EN').toUpperCase();
   const preferredLanguage = /^[A-Z]{2,3}$/.test(requestedLanguage) ? requestedLanguage : 'EN';
   const hashValue = requestUrl.searchParams.get('videoHash') || '';
