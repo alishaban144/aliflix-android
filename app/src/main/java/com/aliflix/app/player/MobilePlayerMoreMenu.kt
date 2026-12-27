@@ -217,7 +217,13 @@ internal fun MobilePlayerMoreSheet(
                             }
                         }
                         onPlayOnTv?.let { action ->
-                            MoreOptionRow(Icons.Rounded.Tv, "Play on TV", "", onClick = { onDismiss(); action() })
+                            val linkedLabel = run {
+                                val ctx = androidx.compose.ui.platform.LocalContext.current
+                                remember(ctx, visible) {
+                                    if (ctx.noBackupFilesDir.resolve("linked-tv").isFile) "Linked" else ""
+                                }
+                            }
+                            MoreOptionRow(Icons.Rounded.Tv, "Play on TV", linkedLabel, onClick = { onDismiss(); action() })
                         }
                         onCast?.let { action ->
                             MoreOptionRow(Icons.Rounded.Cast, "Cast", if (castActive) "Connected" else "",

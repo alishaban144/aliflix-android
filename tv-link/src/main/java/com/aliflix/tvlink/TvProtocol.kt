@@ -431,6 +431,7 @@ data class TvSyncPayload(
     val progress: List<TvProgressEntry> = emptyList(),
     val preferences: TvSyncedPreferences = TvSyncedPreferences(),
     val syncedAt: Long = 0L,
+    val liveTvFavorites: List<JSONObject> = emptyList(),
 ) {
     fun json() = JSONObject()
         .put("myList", org.json.JSONArray().apply { myList.take(200).forEach { put(it.json()) } })
@@ -439,6 +440,11 @@ data class TvSyncPayload(
         .put("progress", org.json.JSONArray().apply { progress.sortedByDescending { it.updatedAt }.take(300).forEach { put(it.json()) } })
         .put("preferences", preferences.json())
         .put("syncedAt", syncedAt.coerceAtLeast(0L))
+        .apply {
+            if (liveTvFavorites.isNotEmpty()) {
+                put("liveTvFavorites", org.json.JSONArray().apply { liveTvFavorites.take(250).forEach(::put) })
+            }
+        }
 
     companion object {
         private fun parseList(arr: org.json.JSONArray?): List<TvLibraryEntry> {
@@ -449,6 +455,10 @@ data class TvSyncPayload(
             if (arr == null) return emptyList()
             return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(TvProgressEntry::parse) }
         }
+        private fun parseObjects(arr: org.json.JSONArray?): List<JSONObject> {
+            if (arr == null) return emptyList()
+            return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i) }
+        }
         fun parse(j: JSONObject) = TvSyncPayload(
             myList = parseList(j.optJSONArray("myList")),
             favorites = parseList(j.optJSONArray("favorites")),
@@ -456,6 +466,7 @@ data class TvSyncPayload(
             progress = parseProgress(j.optJSONArray("progress")),
             preferences = TvSyncedPreferences.parse(j.optJSONObject("preferences")),
             syncedAt = j.optLong("syncedAt", 0L).coerceAtLeast(0L),
+            liveTvFavorites = parseObjects(j.optJSONArray("liveTvFavorites")),
         )
     }
 }

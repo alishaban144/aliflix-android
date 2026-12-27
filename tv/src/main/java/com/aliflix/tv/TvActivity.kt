@@ -68,6 +68,7 @@ private enum class TvRoute {
     PAIRING,
     MAIN,
     PLAYER,
+    LIVE_TV_PLAYER,
 }
 
 private sealed interface TvOverlayRoute {
@@ -118,6 +119,8 @@ class TvActivity : ComponentActivity() {
 
     private lateinit var deviceProfile: TvDeviceProfile
     private lateinit var libraryStore: TvLibraryStore
+    private lateinit var liveTvFavoritesStore: com.aliflix.tvlink.livetv.LiveTvFavoritesStore
+    private lateinit var famelackRepository: com.aliflix.tvlink.livetv.FamelackRepository
     private lateinit var catalog: TvCatalogClient
     private val replay = TvReplayCache(SystemClock::elapsedRealtime)
     private var activeStreamEntry: Pair<TvPlaybackKey, Pair<String, TvStream>>? = null
@@ -227,6 +230,10 @@ class TvActivity : ComponentActivity() {
     // Navigation & UI state (hoisted so Back from Detail/Person preserves exact state)
     private val searchState = TvSearchState()
     private val mySpaceState = TvMySpaceState()
+    private val liveTvState = TvLiveTvState()
+    private var activeLiveChannel by mutableStateOf<com.aliflix.tvlink.livetv.LiveTvChannel?>(null)
+    private var activeLiveCountryName by mutableStateOf("")
+    private var activeLiveQueue by mutableStateOf<List<com.aliflix.tvlink.livetv.LiveTvChannel>>(emptyList())
     private var route by mutableStateOf(TvRoute.PAIRING)
     private var activeTab by mutableStateOf(TvNavTab.HOME)
     private var overlayStack by mutableStateOf<List<TvOverlayRoute>>(emptyList())
@@ -373,6 +380,8 @@ class TvActivity : ComponentActivity() {
             libraryReady = true
             if (foreground) startLinkServices()
         }
+        liveTvFavoritesStore = com.aliflix.tvlink.livetv.LiveTvFavoritesStore.get(applicationContext)
+        famelackRepository = com.aliflix.tvlink.livetv.FamelackRepository(applicationContext)
         catalog = TvCatalogClient(this)
         sources = { media, s, e, preferred, lowQuality, excluded ->
             streamResolver.candidates(media, s, e, preferred, lowQuality, excluded) { item ->
@@ -398,6 +407,11 @@ class TvActivity : ComponentActivity() {
                 override fun handleOnBackPressed() {
                     when {
                         confirmAction != null -> confirmAction = null
+                        route == TvRoute.LIVE_TV_PLAYER -> {
+                            activeLiveChannel = null
+                            route = TvRoute.MAIN
+                            activeTab = TvNavTab.LIVE_TV
+                        }
                         route == TvRoute.PLAYER -> when {
                             playerDrawer != null -> changeDrawer(null)
                             nextOverlayVisible -> dismissNext++
@@ -539,7 +553,27 @@ class TvActivity : ComponentActivity() {
                                                     onOpenDetail = { m -> overlayStack = overlayStack + TvOverlayRoute.Detail(m) },
                                                     onToggleMyList = { m -> libraryStore.toggleMyList(m) },
                                                     onRetryHome = { loadHome() },
+                                                    onOpenLiveTv = { activeTab = TvNavTab.LIVE_TV },
                                                 )
+                                                TvNavTab.LIVE_TV -> {
+                                                    val liveFavs by liveTvFavoritesStore.favorites.collectAsState()
+                                                    TvLiveTvScreen(
+                                                        state = liveTvState,
+                                                        repository = famelackRepository,
+                                                        favorites = liveFavs,
+                                                        navFocusRequester = navFocus,
+                                                        contentFocusRequester = contentFocus,
+                                                        onToggleFavorite = { ch, countryName ->
+                                                            liveTvFavoritesStore.toggle(ch, countryName)
+                                                        },
+                                                        onPlayChannel = { ch, countryName, queue ->
+                                                            activeLiveChannel = ch
+                                                            activeLiveCountryName = countryName
+                                                            activeLiveQueue = queue
+                                                            route = TvRoute.LIVE_TV_PLAYER
+                                                        },
+                                                    )
+                                                }
                                                 TvNavTab.SEARCH -> TvSearchScreen(
                                                     state = searchState,
                                                     catalog = catalog,
@@ -600,6 +634,38 @@ class TvActivity : ComponentActivity() {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        TvRoute.LIVE_TV_PLAYER -> {
+                            val ch = activeLiveChannel
+                            if (ch == null) {
+                                route = TvRoute.MAIN
+                            } else {
+                                val liveFavs by liveTvFavoritesStore.favorites.collectAsState()
+                                val favIds = remember(liveFavs) { liveFavs.mapTo(HashSet()) { it.channel.id } }
+                                TvLiveTvPlayerScreen(
+                                    channel = ch,
+                                    countryName = activeLiveCountryName,
+                                    channels = activeLiveQueue,
+                                    favoriteIds = favIds,
+                                    onToggleFavorite = { c, countryName ->
+                                        liveTvFavoritesStore.toggle(c, countryName)
+                                    },
+                                    onSelectChannel = { next ->
+                                        activeLiveChannel = next
+                                        if (liveTvState.panel == TvLiveTvPanel.FAVORITES) {
+                                            liveFavs.firstOrNull { it.channel.id == next.id }?.countryName?.let {
+                                                activeLiveCountryName = it
+                                            }
+                                        }
+                                    },
+                                    onBack = {
+                                        activeLiveChannel = null
+                                        route = TvRoute.MAIN
+                                        activeTab = TvNavTab.LIVE_TV
+                                    },
+                                )
                             }
                         }
 
@@ -1022,13 +1088,24 @@ class TvActivity : ComponentActivity() {
                 val accepted = runCatching {
                     val state = TvSyncPayload.parse(req.getJSONObject("state"))
                     libraryStore.applySync(state)
+                    if (state.liveTvFavorites.isNotEmpty()) {
+                        liveTvFavoritesStore.mergeJson(state.liveTvFavorites)
+                    }
                     homeFeed?.let { feed ->
                         libraryStore.enrichFromCatalog(feed.hero + feed.rails.flatMap { it.items })
                     }
                 }
                 JSONObject().put("state", if (accepted.isSuccess) "accepted" else "rejected")
             }
-            "pull-state" -> JSONObject().put("state", "ok").put("data", libraryStore.exportPayload().json())
+            "pull-state" -> JSONObject().put(
+                "state",
+                "ok",
+            ).put(
+                "data",
+                libraryStore.exportPayload()
+                    .copy(liveTvFavorites = if (::liveTvFavoritesStore.isInitialized) liveTvFavoritesStore.exportJson() else emptyList())
+                    .json(),
+            )
             "prepare" -> {
                 val id = req.optString("id")
                 if (id.isBlank()) return JSONObject().put("state", "rejected")
@@ -1117,27 +1194,28 @@ class TvActivity : ComponentActivity() {
             payload.tmdbId, TvMediaType.from(payload.mediaType),
             payload.title.substringBefore(" · "), originalLanguage = payload.originalLanguage,
         ) else null
-        val jobs = newPlayback(media, payload.season, payload.episode, payload.title)
+        val normalizedPayload = payload.copy(subtitleOffset = 0)
+        val jobs = newPlayback(media, normalizedPayload.season, normalizedPayload.episode, normalizedPayload.title)
         activeHandoffId = id
         handoffState = "preparing"
-        lastPhoneCaptions = payload.captions()
+        lastPhoneCaptions = normalizedPayload.captions()
         lastPlayRequest = {
             if (media != null) startStandaloneMedia(
-                media, payload.season, payload.episode,
-                recoveryPosition = positionMs.takeIf { played } ?: payload.positionMs,
-            ) else retryHandoff(payload.copy(positionMs = positionMs.takeIf { played } ?: payload.positionMs))
+                media, normalizedPayload.season, normalizedPayload.episode,
+                recoveryPosition = positionMs.takeIf { played } ?: normalizedPayload.positionMs,
+            ) else retryHandoff(normalizedPayload.copy(positionMs = positionMs.takeIf { played } ?: normalizedPayload.positionMs, subtitleOffset = 0))
         }
         jobs.launch {
-            if (attemptOrNull { engine.prepare(payload, 0, 16_000L) } != true) {
+            if (attemptOrNull { engine.prepare(normalizedPayload, 0, 16_000L) } != true) {
                 handoffState = "error"
                 failPlayback()
                 return@launch
             }
-            currentPlayback = payload.copy(subtitlesVtt = "")
-            positionMs = payload.positionMs
-            startCaptions(payload, fromPhone = true)
+            currentPlayback = normalizedPayload.copy(subtitlesVtt = "")
+            positionMs = normalizedPayload.positionMs
+            startCaptions(normalizedPayload, fromPhone = true)
             handoffState = "ready"
-            if (media != null) loadEpisodeInfo(jobs, media, payload.season, payload.episode)
+            if (media != null) loadEpisodeInfo(jobs, media, normalizedPayload.season, normalizedPayload.episode)
             delay(20_000L)
             if (!handoffStarted && activeHandoffId == id) exitPlayer()
         }
@@ -1293,7 +1371,7 @@ class TvActivity : ComponentActivity() {
                                 stream = stream, title = title, positionMs = resume,
                                 speed = prefs.playbackSpeed, lowQuality = prefs.lowQuality, boostAudio = prefs.boostAudio,
                                 subtitleSize = prefs.subtitleSize, subtitleOpacity = prefs.subtitleOpacity,
-                                subtitleOffset = prefs.subtitleOffset,
+                                subtitleOffset = 0, // TV subtitles always start in Normal position.
                                 subtitleLanguage = prefs.subtitleLanguage, originalLanguage = media.originalLanguage,
                                 tmdbId = media.id, mediaType = media.type.route, season = s, episode = e,
                             )
@@ -1627,7 +1705,7 @@ class TvActivity : ComponentActivity() {
         val prefs = libraryStore.state.value.preferences
         captionsEnabled = prefs.autoSubtitles || (fromPhone && payload.subtitlesVtt.isNotBlank())
         android.util.Log.i("AliflixTvSub", "startCaptions lang=$selectedSubtitleLanguage enabled=$captionsEnabled fromPhone=$fromPhone")
-        externalCaptions.applyStyle(payload.subtitleSize, payload.subtitleOpacity, payload.subtitleOffset, controlsVisible)
+        externalCaptions.applyStyle(payload.subtitleSize, payload.subtitleOpacity, 0, controlsVisible)
         val phone = payload.captions()
         if (fromPhone && phone.vtt.isNotBlank() &&
             (!prefs.autoSubtitles || subtitleLanguage(phone.language) == selectedSubtitleLanguage)) {

@@ -306,6 +306,8 @@ fun TvUnderlineTab(
     icon: ImageVector? = null,
     badgeDot: Boolean = false,
     countBadge: Int? = null,
+    horizontalPadding: Dp = 14.dp,
+    fontSizeSp: Float = 15f,
     onFocused: (() -> Unit)? = null,
 ) {
     val reduced = rememberReducedTvMotion()
@@ -354,7 +356,7 @@ fun TvUnderlineTab(
                 indication = null,
                 onClick = onClick,
             )
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .padding(horizontal = horizontalPadding, vertical = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -368,7 +370,7 @@ fun TvUnderlineTab(
             Text(
                 text = label,
                 color = fg,
-                fontSize = 15.sp,
+                fontSize = fontSizeSp.sp,
                 fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false,

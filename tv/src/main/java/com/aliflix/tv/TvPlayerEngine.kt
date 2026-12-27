@@ -325,6 +325,11 @@ internal class TvPlayerEngine(
                 view.setEnableComposeSurfaceSyncWorkaround(true)
             }
             view.player = p
+            view.subtitleView?.apply {
+                setApplyEmbeddedStyles(false)
+                setApplyEmbeddedFontSizes(false)
+                setBottomPaddingFraction(subtitleBottomPadding(0, false))
+            }
             p.setTvQuality(payload.lowQuality, constrained)
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguage(payload.audio?.language?.ifBlank { null } ?: payload.originalLanguage.ifBlank { null })

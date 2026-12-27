@@ -17,8 +17,8 @@ android {
         applicationId = "com.aliflix.tv"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "2.4.0"
+        versionCode = 9
+        versionName = "2.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "CATALOG_BASE_URL", "\"$recommendationBaseUrl\"")
     }

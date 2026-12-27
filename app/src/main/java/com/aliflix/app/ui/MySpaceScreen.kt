@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -123,6 +124,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import com.aliflix.app.ui.common.MobileTopSafeArea
+import androidx.compose.ui.platform.testTag
+import com.aliflix.app.ui.theme.AliflixSuccess
 import com.aliflix.app.downloads.downloadAtmosphere
 
 internal data class MobileUpdateUiState(
@@ -522,6 +525,59 @@ private fun MobileUpdatePanel(
     }
 }
 
+@Composable
+private fun LiveTvEntryButton(onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = tween(AliflixMotion.Press),
+        label = "live-tv-entry-scale",
+    )
+    Row(
+        modifier = Modifier
+            .scale(scale)
+            .heightIn(min = 42.dp)
+            .clip(AliflixCorners.Card)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(
+                        AliflixAccentPrimary.copy(alpha = 0.28f),
+                        AliflixAccentPrimary.copy(alpha = 0.14f),
+                    ),
+                ),
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 9.dp)
+            .testTag("my-space-live-tv-button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Public,
+            contentDescription = "Live TV",
+            tint = AliflixAccentSecondary,
+            modifier = Modifier.size(17.dp),
+        )
+        Text(
+            text = "TV",
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(AliflixSuccess),
+        )
+    }
+}
+
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun MySpaceScreen(
@@ -557,6 +613,7 @@ internal fun MySpaceScreen(
     onCollapseFractionChange: (Float) -> Unit = {},
     initiallyOpenSettings: Boolean = false,
     modifier: Modifier = Modifier,
+    onOpenLiveTv: () -> Unit = {},
 ) {
     val pagerState = rememberPagerState(
         initialPage = page.coerceIn(0, 3),
@@ -688,13 +745,22 @@ internal fun MySpaceScreen(
                 }
             }
         }
-        MySpaceAccountCard(
-            accountState = accountState,
-            onOpenAccount = {
-                if (accountState.isSignedIn) onManageAccount() else onOpenEmailAccount()
-            },
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = AliflixSpacing.Medium, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            MySpaceAccountCard(
+                accountState = accountState,
+                onOpenAccount = {
+                    if (accountState.isSignedIn) onManageAccount() else onOpenEmailAccount()
+                },
+                modifier = Modifier.weight(1f),
+            )
+            LiveTvEntryButton(onClick = onOpenLiveTv)
+        }
         val libraryTabs = listOf(
             "My List" to myList.size,
             "Favorites" to likes.size,

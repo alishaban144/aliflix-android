@@ -315,6 +315,9 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     ?.let { runCatching { TvSyncPayload.parse(it) }.getOrNull() }
 
                 if (tvPayload != null) {
+                    if (tvPayload.liveTvFavorites.isNotEmpty()) {
+                        runCatching { com.aliflix.tvlink.livetv.LiveTvFavoritesStore.get(app).mergeJson(tvPayload.liveTvFavorites) }
+                    }
                     applyNewerTvStateToPhone(tvPayload)
                 }
 
@@ -452,7 +455,7 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     subtitleLanguage = preferredLang,
                     subtitleSize = settings.subtitleFontSizeSp,
                     subtitleOpacity = settings.subtitleBackgroundOpacity,
-                    subtitleOffset = settings.subtitleVerticalOffsetDp,
+                    subtitleOffset = 0, // TV subtitles always start in Normal position.
                     lowQuality = settings.preferredVideoQuality == PreferredVideoQuality.LOW,
                     playNextEpisode = settings.playNextEpisode,
                     autoSubtitles = autoSub,
@@ -462,6 +465,7 @@ class TvBackgroundSync private constructor(private val app: AliflixApplication) 
                     updatedAt = prefsUpdatedAt,
                 ),
                 syncedAt = now,
+                liveTvFavorites = runCatching { com.aliflix.tvlink.livetv.LiveTvFavoritesStore.get(context).exportJson() }.getOrDefault(emptyList()),
             )
         }
     }

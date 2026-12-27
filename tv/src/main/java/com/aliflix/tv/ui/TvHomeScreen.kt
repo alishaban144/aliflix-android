@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 enum class TvNavTab(val label: String) {
     HOME("Home"),
+    LIVE_TV("TV"),
     SEARCH("Search"),
     MY_SPACE("My Space"),
     SETTINGS("Settings"),
@@ -117,6 +118,7 @@ internal fun TvTopNavBar(
             TvNavTab.entries.forEach { tab ->
                 val icon = when (tab) {
                     TvNavTab.HOME -> Icons.Rounded.Home
+                    TvNavTab.LIVE_TV -> Icons.Rounded.LiveTv
                     TvNavTab.SEARCH -> Icons.Rounded.Search
                     TvNavTab.MY_SPACE -> Icons.Rounded.VideoLibrary
                     TvNavTab.SETTINGS -> Icons.Rounded.Settings
@@ -185,6 +187,7 @@ fun TvHomeScreen(
     onOpenDetail: (TvMedia) -> Unit,
     onToggleMyList: (TvMedia) -> Unit,
     onRetryHome: () -> Unit = {},
+    onOpenLiveTv: () -> Unit = {},
 ) {
     var filter by rememberSaveable { mutableStateOf("All") }
     val heroFocusFlow = remember { MutableStateFlow<TvMedia?>(null) }
@@ -326,6 +329,7 @@ fun TvHomeScreen(
                         navFocusRequester = navFocusRequester,
                         contentFocusRequester = contentFocusRequester,
                         onFilterChange = { filter = it },
+                        onOpenLiveTv = onOpenLiveTv,
                         onWarmPlayback = onWarmPlayback,
                         onPlay = onPlay,
                         onOpenDetail = onOpenDetail,
@@ -462,6 +466,7 @@ private fun TvHeroHeader(
     navFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
     onFilterChange: (String) -> Unit,
+    onOpenLiveTv: () -> Unit,
     onWarmPlayback: (TvMedia) -> Unit,
     onPlay: (TvMedia) -> Unit,
     onOpenDetail: (TvMedia) -> Unit,
@@ -539,6 +544,12 @@ private fun TvHeroHeader(
                     onClick = { onFilterChange(label) },
                 )
             }
+            TvUnderlineTab(
+                label = "TV",
+                icon = Icons.Rounded.Public,
+                selected = false,
+                onClick = onOpenLiveTv,
+            )
         }
     }
 }

@@ -100,10 +100,18 @@ class TvPlaybackTest {
     }
 
     @Test fun subtitlePositionClearsControlsAndUsesTheFullScreen() {
+        assertEquals(0.08f, subtitleBottomPadding(0, false), 0.0001f)
         assertTrue(subtitleBottomPadding(-30, false) < subtitleBottomPadding(0, false))
         assertTrue(subtitleBottomPadding(180, false) > .70f)
         assertTrue(subtitleBottomPadding(0, true) >= .35f)
         assertEquals(subtitleBottomPadding(180, false), subtitleBottomPadding(180, true), .001f)
+
+        val merged = TvLibraryMerge.mergeSync(
+            TvLibraryState(),
+            TvSyncPayload(preferences = TvSyncedPreferences(subtitleLanguage = "en", subtitleOffset = 120, updatedAt = 5_000L)),
+            nowMs = 5_000L,
+        )
+        assertEquals(0, merged.preferences.subtitleOffset)
     }
 
     @Test fun ramoflixLookupKeepsExactEpisodeAndRejectsDifferentTitles() {

@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package com.aliflix.app.tv
 
 import android.app.Activity
@@ -10,32 +12,44 @@ import android.os.Build
 import android.util.AtomicFile
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
+import com.aliflix.app.ui.common.AliflixCorners
+import com.aliflix.app.ui.common.AliflixSurface
 import com.aliflix.app.ui.common.AliflixSurfaceDefaults
 import com.aliflix.app.ui.common.AliflixSurfaceLevel
-import com.aliflix.app.ui.theme.AliflixAccentSecondary
-import com.aliflix.app.ui.theme.AliflixContentPrimary
-import com.aliflix.app.ui.theme.AliflixContentSecondary
+import com.aliflix.app.ui.theme.*
 import com.aliflix.tvlink.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +105,26 @@ private suspend fun pairWithPin(device: TvDiscoveredDevice, pin: String): TvEndp
     target.copy(secret = reply.getString("secret"))
 }
 
-private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = withContext(Dispatchers.IO) {
+private suspend fun pingLinkedTv(endpoint: TvEndpoint): TvEndpoint? = withContext(Dispatchers.IO) {
+    val direct = runCatching {
+        TvClient.exchange(endpoint, tvCommand("ping", endpoint.secret)).optString("state") == "linked"
+    }.getOrDefault(false)
+    if (direct) return@withContext endpoint
+    val found = runCatching {
+        TvDiscoveryClient.discover(timeoutMs = 900).firstOrNull { it.fingerprint == endpoint.fingerprint }
+    }.getOrNull() ?: return@withContext null
+    val moved = endpoint.copy(address = found.address, port = found.port)
+    val ok = runCatching {
+        TvClient.exchange(moved, tvCommand("ping", moved.secret)).optString("state") == "linked"
+    }.getOrDefault(false)
+    if (ok) moved else null
+}
+
+private suspend fun sendPlayback(
+    endpoint: TvEndpoint,
+    payload: TvPlayback,
+    onStage: (String) -> Unit,
+) = withContext(Dispatchers.IO) {
     val id = tvSecret()
     var target = endpoint
     fun exchange(command: String) = TvClient.exchange(target, tvCommand(command, target.secret).put("id", id)).optString("state")
@@ -102,7 +135,6 @@ private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = wi
             var state = try {
                 TvClient.exchange(target, prepare)
             } catch (error: java.io.IOException) {
-                // A paired TV may move to another IP. Keep the original certificate pin and request ID.
                 val found = TvDiscoveryClient.discover(timeoutMs = 1_200)
                     .firstOrNull { it.fingerprint == endpoint.fingerprint } ?: throw error
                 target = endpoint.copy(address = found.address, port = found.port)
@@ -135,6 +167,7 @@ private suspend fun sendPlayback(endpoint: TvEndpoint, payload: TvPlayback) = wi
                 "ready" -> Unit
                 else -> error("TV unavailable")
             }
+            withContext(Dispatchers.Main) { onStage("Starting…") }
             startRequested = true
             val result = try { exchange("start") } catch (_: java.io.IOException) {
                 val status = exchange("status")
@@ -157,11 +190,14 @@ internal fun TvLinkDialog(
     onTransferFailed: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val store = remember(context) { TvLinkStore(context) }
     var linked by remember { mutableStateOf(store.load()) }
+    var linkedOnline by remember { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var switching by remember { mutableStateOf(false) }
+    var installSheetVisible by remember { mutableStateOf(false) }
     var discovered by remember { mutableStateOf<List<TvDiscoveredDevice>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var selectedDevice by remember { mutableStateOf<TvDiscoveredDevice?>(null) }
@@ -174,6 +210,14 @@ internal fun TvLinkDialog(
     val latestStarted by rememberUpdatedState(onStarted)
     val latestPreparing by rememberUpdatedState(onPreparing)
     val latestFailed by rememberUpdatedState(onTransferFailed)
+
+    if (installSheetVisible) {
+        TvCompanionInstallSheet(
+            onDismiss = { installSheetVisible = false; discoveryTick++ },
+            onLinkExistingTv = { installSheetVisible = false; discoveryTick++ },
+        )
+        return
+    }
 
     fun hasNetworkAccess() =
         Build.VERSION.SDK_INT < 37 || context.checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
@@ -195,6 +239,26 @@ internal fun TvLinkDialog(
         }
     }
 
+    // Live online check + DHCP IP self-heal for linked TV
+    LaunchedEffect(linked, switching, permissionGranted) {
+        val current = linked
+        if (current == null || switching || !permissionGranted) {
+            linkedOnline = null
+            return@LaunchedEffect
+        }
+        linkedOnline = null
+        val alive = pingLinkedTv(current)
+        if (alive != null) {
+            if (alive != current) {
+                withContext(Dispatchers.IO) { store.save(alive) }
+                linked = alive
+            }
+            linkedOnline = true
+        } else {
+            linkedOnline = false
+        }
+    }
+
     fun transfer(endpoint: TvEndpoint) {
         val payload = runCatching { latestPlayback?.invoke() }.getOrNull()
         if (payload == null) {
@@ -206,15 +270,15 @@ internal fun TvLinkDialog(
         latestPreparing()
         scope.launch {
             try {
-                val connection = sendPlayback(endpoint, payload)
+                val connection = sendPlayback(endpoint, payload) { stage -> status = stage }
                 withContext(Dispatchers.IO) {
                     runCatching {
                         if (connection.endpoint != endpoint && store.load() == endpoint) store.save(connection.endpoint)
                         store.saveSession(connection)
                     }
                 }
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 latestStarted()
-                // History and library synchronization must never delay the first TV frame.
                 TvBackgroundSync.get(context).triggerNow(force = true)
                 busy = false
                 onDismiss()
@@ -235,7 +299,9 @@ internal fun TvLinkDialog(
     }
 
     fun finishPaired(paired: TvEndpoint) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         linked = paired
+        linkedOnline = true
         switching = false
         selectedDevice = null
         pinInput = ""
@@ -298,7 +364,6 @@ internal fun TvLinkDialog(
 
     val showLinking = linked == null || switching
 
-    // Auto-discover TVs on LAN via UDP + NSD whenever linking UI is open.
     DisposableEffect(showLinking, permissionGranted, discoveryTick) {
         if (!showLinking) return@DisposableEffect onDispose {}
         if (!permissionGranted) {
@@ -307,6 +372,13 @@ internal fun TvLinkDialog(
         }
         val nsd = runCatching { context.getSystemService(NsdManager::class.java) }.getOrNull()
         val seen = LinkedHashMap<String, TvDiscoveredDevice>()
+        val castNamesByIp = HashMap<String, String>()
+        fun applyBestName(device: TvDiscoveredDevice): TvDiscoveredDevice {
+            val castName = castNamesByIp[device.address]
+            return if (castName != null && (device.name.isBlank() || device.name == "Android TV")) {
+                device.copy(name = castName.take(64))
+            } else device
+        }
         val nsdListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) = Unit
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
@@ -325,7 +397,7 @@ internal fun TvLinkDialog(
                                 .ifBlank { resolved.serviceName }
                             val pairing = resolved.attributes["pairing"]?.toString(Charsets.UTF_8) != "0"
                             val device = runCatching {
-                                TvDiscoveredDevice(name, host, resolved.port, fp, pairing)
+                                applyBestName(TvDiscoveredDevice(name, host, resolved.port, fp, pairing))
                             }.getOrNull() ?: return
                             scope.launch(Dispatchers.Main) {
                                 seen[device.fingerprint] = device
@@ -336,14 +408,51 @@ internal fun TvLinkDialog(
                 }
             }
         }
+        val castListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onDiscoveryStopped(serviceType: String) = Unit
+            override fun onServiceLost(service: NsdServiceInfo) = Unit
+            override fun onServiceFound(service: NsdServiceInfo) {
+                runCatching {
+                    nsd?.resolveService(service, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            val host = resolved.host?.hostAddress ?: return
+                            val fn = resolved.attributes["fn"]?.toString(Charsets.UTF_8)?.trim()
+                                ?.takeIf { it.isNotEmpty() } ?: return
+                            scope.launch(Dispatchers.Main) {
+                                castNamesByIp[host] = fn
+                                var changed = false
+                                seen.entries.toList().forEach { (k, d) ->
+                                    if (d.address == host && (d.name.isBlank() || d.name == "Android TV")) {
+                                        seen[k] = d.copy(name = fn.take(64))
+                                        changed = true
+                                    }
+                                }
+                                if (changed) discovered = seen.values.toList()
+                            }
+                        }
+                    })
+                }
+            }
+        }
         runCatching { nsd?.discoverServices(TV_NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, nsdListener) }
+        runCatching { nsd?.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, castListener) }
         val job = scope.launch {
             searching = true
             try {
                 val udpDevices = withContext(Dispatchers.IO) {
                     runCatching { TvDiscoveryClient.discover(timeoutMs = 1_400) }.getOrDefault(emptyList())
                 }
-                udpDevices.forEach { seen[it.fingerprint] = it }
+                udpDevices.forEach { d ->
+                    val prev = seen[d.fingerprint]
+                    val merged = if (prev != null && prev.name.isNotBlank() && prev.name != "Android TV" && d.name == "Android TV") {
+                        d.copy(name = prev.name)
+                    } else applyBestName(d)
+                    seen[merged.fingerprint] = merged
+                }
                 discovered = seen.values.toList()
                 if (selectedDevice == null) {
                     val onlyPairing = discovered.singleOrNull { it.pairing }
@@ -356,6 +465,7 @@ internal fun TvLinkDialog(
         onDispose {
             job.cancel()
             runCatching { nsd?.stopServiceDiscovery(nsdListener) }
+            runCatching { nsd?.stopServiceDiscovery(castListener) }
         }
     }
 
@@ -366,132 +476,363 @@ internal fun TvLinkDialog(
         }
     }
 
-    AlertDialog(
+    val pulse = rememberInfiniteTransition(label = "tv-radar")
+    val radarScale by pulse.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(tween(1_100), RepeatMode.Restart),
+        label = "radar-scale",
+    )
+    val radarAlpha by pulse.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(1_100), RepeatMode.Restart),
+        label = "radar-alpha",
+    )
+
+    ModalBottomSheet(
         onDismissRequest = { if (!busy) onDismiss() },
-        containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated),
-        title = {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        modifier = Modifier.testTag("tv-link-sheet"),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetMaxWidth = 560.dp,
+        containerColor = AliflixSurfaceDefaults.color(AliflixSurfaceLevel.Elevated, alpha = 1f),
+        contentColor = AliflixContentPrimary,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Color.White.copy(alpha = .20f)) },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Header row
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    if (searching || busy) {
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .scale(radarScale)
+                                .clip(CircleShape)
+                                .background(AliflixAccentSecondary.copy(alpha = radarAlpha)),
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(AliflixAccentPrimary.copy(alpha = 0.22f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (playing) Icons.Rounded.Cast else Icons.Rounded.Tv,
+                            null,
+                            tint = AliflixAccentSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
                 Text(
                     if (playing && !switching) "Play on TV" else "Link TV",
                     Modifier.weight(1f),
                     color = AliflixContentPrimary,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
                 )
                 if (showLinking && !busy) {
-                    IconButton(onClick = { status = null; discoveryTick++ }, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = { status = null; discoveryTick++ }, modifier = Modifier.size(38.dp)) {
                         Icon(Icons.Rounded.Refresh, "Refresh", tint = AliflixAccentSecondary)
                     }
                 }
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (busy || (showLinking && searching && discovered.isEmpty())) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = AliflixAccentSecondary)
-                        Text(status ?: "Searching…", color = AliflixContentSecondary, fontSize = 14.sp)
-                    }
-                } else if (status != null) {
-                    Text(status!!, color = AliflixAccentSecondary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                }
 
-                if (!showLinking && linked != null) {
-                    Text("Linked · ${linked!!.address}", color = AliflixContentSecondary, fontSize = 14.sp)
-                    if (!busy) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { switching = true; status = null; discoveryTick++ }) { Text("Switch TV") }
-                            if (!playing) TextButton(onClick = {
-                                val endpoint = linked
-                                store.clear(); linked = null; status = null; discovered = emptyList(); selectedDevice = null
-                                if (endpoint != null) scope.launch(Dispatchers.IO) {
-                                    runCatching { TvClient.exchange(endpoint, tvCommand("unlink", endpoint.secret)) }
-                                }
-                            }) { Text("Unlink") }
+            // Live transfer / busy status bar
+            if (busy || (showLinking && searching && discovered.isEmpty())) {
+                Surface(shape = AliflixCorners.Card, color = Color.White.copy(alpha = 0.055f)) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = AliflixAccentSecondary)
+                            Text(status ?: "Searching…", color = AliflixContentSecondary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
+                        if (busy) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(3.dp),
+                                color = AliflixAccentSecondary,
+                                trackColor = Color.Transparent,
+                            )
                         }
                     }
-                } else if (showLinking && !busy) {
-                    if (discovered.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            discovered.forEach { device ->
-                                val isSelected = selectedDevice?.fingerprint == device.fingerprint
-                                Surface(
-                                    color = AliflixSurfaceDefaults.color(
-                                        if (isSelected) AliflixSurfaceLevel.Selected else AliflixSurfaceLevel.Content,
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            selectedDevice = device
-                                            pinInput = ""
-                                            status = null
+                }
+            } else if (status != null) {
+                Text(
+                    status!!,
+                    color = AliflixAccentSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+
+            if (!showLinking && linked != null) {
+                val ep = linked!!
+                Surface(shape = AliflixCorners.Panel, color = Color.White.copy(alpha = 0.055f)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(
+                                Modifier.size(44.dp).clip(CircleShape).background(
+                                    when (linkedOnline) {
+                                        true -> AliflixSuccess.copy(alpha = 0.16f)
+                                        false -> AliflixError.copy(alpha = 0.14f)
+                                        null -> AliflixAccentPrimary.copy(alpha = 0.18f)
+                                    },
+                                ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Tv,
+                                    null,
+                                    tint = when (linkedOnline) {
+                                        true -> AliflixSuccess
+                                        false -> AliflixError
+                                        null -> AliflixAccentSecondary
+                                    },
+                                )
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    "Linked · ${ep.address}",
+                                    color = AliflixContentPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Box(
+                                        Modifier.size(7.dp).clip(CircleShape).background(
+                                            when (linkedOnline) {
+                                                true -> AliflixSuccess
+                                                false -> AliflixError
+                                                null -> AliflixContentTertiary
+                                            },
+                                        ),
+                                    )
+                                    Text(
+                                        when (linkedOnline) {
+                                            true -> "Online"
+                                            false -> "Offline"
+                                            null -> "Checking…"
                                         },
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        color = AliflixContentSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!busy) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (playing) {
+                                    Button(
+                                        onClick = { runWithNetwork { linked?.let(::transfer) } },
+                                        shape = AliflixCorners.Card,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
+                                        modifier = Modifier.weight(1f).height(48.dp),
                                     ) {
-                                        Icon(Icons.Rounded.Tv, null, tint = if (isSelected) AliflixAccentSecondary else AliflixContentSecondary)
-                                        Column(Modifier.weight(1f)) {
-                                            Text(device.name, color = AliflixContentPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(device.address, color = AliflixContentSecondary, fontSize = 12.sp)
+                                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Play", fontWeight = FontWeight.Bold)
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = onDismiss,
+                                        shape = AliflixCorners.Card,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
+                                        modifier = Modifier.weight(1f).height(48.dp),
+                                    ) {
+                                        Text("Done", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { switching = true; status = null; discoveryTick++ },
+                                    shape = AliflixCorners.Card,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = Color.White.copy(alpha = 0.08f),
+                                        contentColor = AliflixContentPrimary,
+                                    ),
+                                    modifier = Modifier.height(48.dp),
+                                ) {
+                                    Text("Switch TV", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (!playing) {
+                                TextButton(
+                                    onClick = {
+                                        val endpoint = linked
+                                        store.clear(); linked = null; status = null; discovered = emptyList(); selectedDevice = null
+                                        if (endpoint != null) scope.launch(Dispatchers.IO) {
+                                            runCatching { TvClient.exchange(endpoint, tvCommand("unlink", endpoint.secret)) }
                                         }
+                                    },
+                                    modifier = Modifier.align(Alignment.End),
+                                ) {
+                                    Text("Unlink", color = AliflixError)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (showLinking && !busy) {
+                if (discovered.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        discovered.forEach { device ->
+                            val isSelected = selectedDevice?.fingerprint == device.fingerprint
+                            Surface(
+                                color = if (isSelected) AliflixAccentPrimary.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.055f),
+                                shape = AliflixCorners.Card,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(AliflixCorners.Card)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        selectedDevice = device
+                                        pinInput = ""
+                                        status = null
+                                    },
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        Modifier.size(38.dp).clip(CircleShape).background(
+                                            if (isSelected) AliflixAccentPrimary.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.07f),
+                                        ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Tv,
+                                            null,
+                                            tint = if (isSelected) AliflixAccentSecondary else AliflixContentSecondary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            device.name,
+                                            color = AliflixContentPrimary,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(device.address, color = AliflixContentSecondary, fontSize = 12.sp)
+                                    }
+                                    if (isSelected) {
+                                        Icon(Icons.Rounded.CheckCircle, null, tint = AliflixAccentSecondary, modifier = Modifier.size(20.dp))
                                     }
                                 }
                             }
                         }
-                    } else if (!searching && status == null) {
-                        Text("No TV found", color = AliflixContentSecondary, fontSize = 14.sp)
                     }
-
-                    val target = selectedDevice
-                    if (target != null) {
-                        OutlinedTextField(
-                            value = pinInput,
-                            onValueChange = { raw ->
-                                val digits = raw.filter(Char::isDigit).take(6)
-                                pinInput = digits
-                                if (digits.length == 6) submitPin(target, digits)
-                            },
-                            label = { Text("6-digit code") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            colors = AliflixSurfaceDefaults.textFieldColors(),
-                            modifier = Modifier.fillMaxWidth().focusRequester(pinFocus),
-                        )
+                } else if (!searching && status == null) {
+                    Surface(shape = AliflixCorners.Card, color = Color.White.copy(alpha = 0.055f)) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(Icons.Rounded.TvOff, null, tint = AliflixContentTertiary)
+                            Text("No TV found", color = AliflixContentSecondary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { status = null; discoveryTick++ }) { Text("Retry", color = AliflixAccentSecondary) }
+                        }
                     }
+                }
 
-                    TextButton(
+                val target = selectedDevice
+                if (target != null) {
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { raw ->
+                            val digits = raw.filter(Char::isDigit).take(6)
+                            pinInput = digits
+                            if (digits.length == 6) submitPin(target, digits)
+                        },
+                        label = { Text("6-digit code") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        colors = AliflixSurfaceDefaults.textFieldColors(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(pinFocus),
+                    )
+                    if (pinInput.length == 6) {
+                        Button(
+                            onClick = { submitPin(target, pinInput) },
+                            shape = AliflixCorners.Card,
+                            colors = ButtonDefaults.buttonColors(containerColor = AliflixAccentPrimary),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                        ) {
+                            Text("Pair", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilledTonalButton(
                         onClick = {
                             runWithNetwork {
                                 scanner.launch(Intent(context, TvQrScannerActivity::class.java))
                             }
                         },
-                        modifier = Modifier.padding(top = 2.dp),
+                        shape = AliflixCorners.Card,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color.White.copy(alpha = 0.08f),
+                            contentColor = AliflixContentPrimary,
+                        ),
+                        modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Scan QR")
+                        Text("Scan QR", fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.height(48.dp),
+                    ) {
+                        Text("Cancel", color = AliflixContentSecondary)
                     }
                 }
             }
-        },
-        confirmButton = {
-            when {
-                showLinking && selectedDevice != null && pinInput.length == 6 -> {
-                    TextButton(enabled = !busy, onClick = { submitPin(selectedDevice!!, pinInput) }) { Text("Pair") }
+
+            // Always accessible: Install TV companion right from Play on TV / Link TV
+            Surface(
+                onClick = { installSheetVisible = true },
+                shape = AliflixCorners.Card,
+                color = Color.White.copy(alpha = 0.055f),
+                modifier = Modifier.fillMaxWidth().testTag("tv-link-install-companion"),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(Icons.Rounded.DownloadForOffline, null, tint = AliflixAccentSecondary, modifier = Modifier.size(22.dp))
+                    Text(
+                        "Install TV companion",
+                        color = AliflixContentPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary, modifier = Modifier.size(20.dp))
                 }
-                !showLinking && linked != null && playing -> {
-                    TextButton(enabled = !busy, onClick = { runWithNetwork { linked?.let(::transfer) } }) { Text("Play") }
-                }
-                !showLinking && linked != null -> {
-                    TextButton(enabled = !busy, onClick = onDismiss) { Text("Done") }
-                }
-                else -> {}
             }
-        },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel") } },
-    )
+        }
+    }
 }

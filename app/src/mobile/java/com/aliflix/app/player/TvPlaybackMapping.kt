@@ -48,7 +48,7 @@ internal fun NativePlaybackRequest.toTvPlayback(
         speed = player?.playbackParameters?.speed ?: settings.playbackSpeed,
         lowQuality = settings.preferredVideoQuality == PreferredVideoQuality.LOW,
         zoom = settings.resizeModeZoom, subtitleSize = settings.subtitleFontSizeSp,
-        subtitleOpacity = settings.subtitleBackgroundOpacity, subtitleOffset = settings.subtitleVerticalOffsetDp,
+        subtitleOpacity = settings.subtitleBackgroundOpacity, subtitleOffset = 0,
         boostAudio = settings.boostAudio,
         tmdbId = sel?.media?.id ?: 0,
         mediaType = sel?.media?.type?.routeName.orEmpty(),

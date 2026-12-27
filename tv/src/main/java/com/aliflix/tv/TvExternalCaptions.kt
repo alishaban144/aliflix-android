@@ -57,7 +57,7 @@ internal class TvExternalCaptions(private val view: SubtitleView) {
     }
 
     fun applyStyle(sizeSp: Float, opacity: Float, offset: Int, controlsVisible: Boolean) {
-        settings = settings?.copy(size = sizeSp, opacity = opacity, offset = offset)
+        settings = (settings ?: TvCaptions("", "", sizeSp, opacity, offset)).copy(size = sizeSp, opacity = opacity, offset = offset)
         view.setApplyEmbeddedFontSizes(false)
         view.setApplyEmbeddedStyles(false)
         view.setFractionalTextSize(.0533f * sizeSp / 24f)

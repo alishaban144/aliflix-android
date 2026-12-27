@@ -56,7 +56,12 @@ internal fun MobileSettingsDialog(
     val playerSettings by store.settings.collectAsState()
     val context = LocalContext.current
     var tvLinkVisible by remember { mutableStateOf(false) }
+    var installTvVisible by remember { mutableStateOf(false) }
     if (tvLinkVisible) com.aliflix.app.tv.TvLinkDialog(onDismiss = { tvLinkVisible = false })
+    if (installTvVisible) com.aliflix.app.tv.TvCompanionInstallSheet(
+        onDismiss = { installTvVisible = false },
+        onLinkExistingTv = { installTvVisible = false; tvLinkVisible = true },
+    )
     var contactCard by remember { mutableStateOf(false) }
     var clearConfirmation by remember { mutableStateOf(false) }
     if (clearConfirmation) AlertDialog(
@@ -149,6 +154,10 @@ internal fun MobileSettingsDialog(
                         }
                         SettingsDivider()
                         SettingsRow(Icons.Rounded.Tv, "Link TV", "", onClick = { tvLinkVisible = true }) {
+                            Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary)
+                        }
+                        SettingsDivider()
+                        SettingsRow(Icons.Rounded.DownloadForOffline, "Install TV companion", "", onClick = { installTvVisible = true }) {
                             Icon(Icons.Rounded.ChevronRight, null, tint = AliflixContentTertiary)
                         }
                         SettingsDivider()

@@ -146,6 +146,7 @@ private enum class AppScreen {
     GENRE_EXPLORE,
     PERSON,
     ACCOUNT,
+    LIVE_TV,
 }
 
 internal enum class MobileNavigationMotion {
@@ -210,6 +211,8 @@ internal sealed interface MobileDestination {
     data class DiscoverCategory(val category: String, val filter: String, val title: String = "") : MobileDestination
 
     data class Account(val route: AccountRoute) : MobileDestination
+
+    data object LiveTv : MobileDestination
 }
 
 private data class MobileAnimatedDestination(
@@ -256,6 +259,7 @@ internal fun mobileDestinationSaveKey(
         is MobileDestination.DiscoverCategory -> "${destinations.size}:discover:${destination.category}:${destination.filter}"
         is MobileDestination.Account ->
             "${destinations.size}:account:${destination.route.name}"
+        MobileDestination.LiveTv -> "${destinations.size}:livetv"
     }
 }
 
@@ -300,6 +304,7 @@ private val MobileDestinationStackSaver = Saver<List<MobileDestination>, String>
                         is MobileDestination.Account -> JSONObject()
                             .put("kind", "account")
                             .put("route", destination.route.name)
+                        MobileDestination.LiveTv -> JSONObject().put("kind", "livetv")
                     },
                 )
             }
@@ -360,6 +365,7 @@ private val MobileDestinationStackSaver = Saver<List<MobileDestination>, String>
                                 } ?: AccountRoute.SIGN_IN,
                             ),
                         )
+                        "livetv" -> add(MobileDestination.LiveTv)
                     }
                 }
             }.let { restored ->
@@ -730,6 +736,7 @@ private fun AliflixAppContent(
             is MobileDestination.DiscoverCategory -> Unit
             is MobileDestination.Account -> Unit
             is MobileDestination.Root -> Unit
+            MobileDestination.LiveTv -> Unit
         }
         destinationStack = popMobileDestinationStack(destinationStack)
         val destination = destinationStack.last()
@@ -761,6 +768,7 @@ private fun AliflixAppContent(
             }
             is MobileDestination.DiscoverCategory -> Unit
             is MobileDestination.Account -> Unit
+            MobileDestination.LiveTv -> Unit
         }
     }
 
@@ -842,6 +850,7 @@ private fun AliflixAppContent(
             }
             is MobileDestination.DiscoverCategory -> Unit
             is MobileDestination.Account -> Unit
+            MobileDestination.LiveTv -> Unit
         }
     }
 
@@ -1068,6 +1077,7 @@ private fun AliflixAppContent(
                 is MobileDestination.Genre -> AppScreen.GENRE_EXPLORE
                 is MobileDestination.Person -> AppScreen.PERSON
                 is MobileDestination.Account -> AppScreen.ACCOUNT
+                MobileDestination.LiveTv -> AppScreen.LIVE_TV
                 is MobileDestination.Root -> when (selectedTab) {
                     AppTab.HOME -> AppScreen.HOME
                     AppTab.SEARCH -> AppScreen.SEARCH
@@ -1451,6 +1461,10 @@ private fun AliflixAppContent(
                         catalogBottomPadding = padding.calculateBottomPadding(),
                     )
 
+                    AppScreen.LIVE_TV -> com.aliflix.app.livetv.MobileLiveTvScreen(
+                        onBack = ::popDestination,
+                    )
+
                     AppScreen.MY_SPACE -> MySpaceScreen(
                         initiallyOpenSettings = assistantAction?.optString("screen")=="settings",
                         onCollapseFractionChange = { libraryCollapseFraction = it },
@@ -1488,6 +1502,9 @@ private fun AliflixAppContent(
                         autoDisplaySubtitles = playbackPreferences.autoDisplaySubtitles,
                         onSetAutoDisplaySubtitles = viewModel::setAutoDisplaySubtitles,
                         modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
+                        onOpenLiveTv = {
+                            destinationStack = destinationStack + MobileDestination.LiveTv
+                        },
                     )
                 }
             }

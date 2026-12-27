@@ -83,10 +83,10 @@ object TvLibraryMerge {
             .map { it.second }
             .take(100)
 
-        val nextPrefs = if (
+        val nextPrefs = (if (
             payload.preferences.updatedAt >= current.preferences.updatedAt ||
             current.preferences.updatedAt == 0L
-        ) payload.preferences else current.preferences
+        ) payload.preferences else current.preferences).copy(subtitleOffset = 0)
 
         return TvLibraryState(
             myList = incomingMyList,
