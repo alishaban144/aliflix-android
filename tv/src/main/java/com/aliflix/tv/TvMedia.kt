@@ -9,8 +9,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
@@ -20,6 +21,9 @@ import com.aliflix.app.player.CineJoyFragmentDataSource
 import com.aliflix.app.player.CineJoyLoadErrorPolicy
 import com.aliflix.app.player.CineJoyManifestDataSource
 import com.aliflix.app.player.HlsPlaylistCompatDataSource
+import com.aliflix.tv.playback.CachedResourceDataSource
+import com.aliflix.tv.playback.TvManifestCache
+import com.aliflix.tv.playback.TvPlaybackHttp
 import com.aliflix.tvlink.TvPlayback
 import com.aliflix.tvlink.TvStream
 import org.json.JSONObject
@@ -34,11 +38,8 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
             }
         }
     }
-    val factory = DefaultHttpDataSource.Factory()
+    val factory = OkHttpDataSource.Factory(TvPlaybackHttp.streamingClient)
         .setUserAgent(userAgent.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36" })
-        .setConnectTimeoutMs(5_000)
-        .setReadTimeoutMs(9_000)
-        .setAllowCrossProtocolRedirects(true)
         .setDefaultRequestProperties(headers)
     val rules = if (urlRules.isBlank()) JSONObject() else runCatching { JSONObject(urlRules) }.getOrDefault(JSONObject())
     val scoped = ResolvingDataSource.Factory(factory) { spec ->
@@ -63,9 +64,12 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
         if (cookie.isNotBlank() && resolved.uri.host == Uri.parse(url).host)
             resolved.withRequestHeaders(resolved.httpRequestHeaders + ("Cookie" to cookie)) else resolved
     }
+    val cached = DataSource.Factory {
+        CachedResourceDataSource(scoped.createDataSource(), TvManifestCache.shared)
+    }
     val cineJoy = referer == "https://cinejoy.pk/"
     val fragments = DataSource.Factory {
-        val source = scoped.createDataSource()
+        val source = cached.createDataSource()
         if (cineJoy) CineJoyFragmentDataSource(source, url) else source
     }
     val playlists = DataSource.Factory {
@@ -79,19 +83,33 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
     }
 }
 
+private fun TvStream.createMediaSource(context: Context, item: MediaItem, adaptive: Boolean): MediaSource {
+    val ds = dataSource(context, adaptive = adaptive)
+    val policy = CineJoyLoadErrorPolicy { referer == "https://cinejoy.pk/" }
+    val isHls = mime.contains("mpegurl", ignoreCase = true) ||
+        url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+    return if (isHls) {
+        HlsMediaSource.Factory(ds)
+            .setAllowChunklessPreparation(true)
+            .setLoadErrorHandlingPolicy(policy)
+            .createMediaSource(item)
+    } else {
+        DefaultMediaSourceFactory(ds)
+            .setLoadErrorHandlingPolicy(policy)
+            .createMediaSource(item)
+    }
+}
+
 internal fun TvPlayback.mediaSource(context: Context): MediaSource {
     val item = MediaItem.Builder().setUri(stream.url).setMimeType(stream.mime.ifBlank { null })
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
-    val primary = DefaultMediaSourceFactory(stream.dataSource(context, adaptive = !lowQuality))
-        .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { stream.referer == "https://cinejoy.pk/" })
-        .createMediaSource(item.build())
+        .build()
+    val primary = stream.createMediaSource(context, item, adaptive = !lowQuality)
     val donor = companion ?: return primary
     val audio = MediaItem.Builder().setUri(donor.url).setMimeType(donor.mime.ifBlank { null })
     if (companionOffsetMs > 0) audio.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
         .setStartPositionMs(companionOffsetMs).build())
-    val companionSource = DefaultMediaSourceFactory(donor.dataSource(context))
-        .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { donor.referer == "https://cinejoy.pk/" })
-        .createMediaSource(audio.build())
+    val companionSource = donor.createMediaSource(context, audio.build(), adaptive = true)
     return MergingMediaSource(true, false,
         FilteringMediaSource(primary, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
         FilteringMediaSource(companionSource, setOf(C.TRACK_TYPE_AUDIO)))

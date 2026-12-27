@@ -23,9 +23,8 @@ import java.util.TreeMap
 import kotlin.math.abs
 
 /**
- * Lightweight, zero-native-dependency PCM capture ring + Spectral VAD shared
- * by standalone Aliflix TV so TV runs full Sync With Audio (acoustic + Whisper
- * + alternate file switching + piecewise act breaks) with zero phone needed.
+ * Speech probabilities on the playback clock. A zero PCM capacity keeps
+ * only the compact acoustic evidence needed for on-device alignment.
  */
 class LightweightSpeechBuffer(
     private val maxPcmFrames: Int = 6_050, // ~121 s @ 20 ms
@@ -49,7 +48,7 @@ class LightweightSpeechBuffer(
     private var block16kFill = 0
     private var asrAccum = 0.0
     private var asrCount = 0
-    var generation = 0L
+    @Volatile var generation = 0L
         private set
 
     fun configure(format: Format) {
@@ -95,6 +94,7 @@ class LightweightSpeechBuffer(
             } else if (presentationTimeUs >= 0L && abs(presentationTimeUs - cursorUs) > 250_000L) {
                 discontinuity(presentationTimeUs)
             }
+            if (currentEncoding != C.ENCODING_PCM_16BIT && currentEncoding != C.ENCODING_PCM_FLOAT) return
             val sr = currentSampleRate.coerceAtLeast(8_000)
             val ch = currentChannels.coerceAtLeast(1)
             val bytesPerSample = if (currentEncoding == C.ENCODING_PCM_FLOAT) 4 else 2
@@ -163,8 +163,18 @@ class LightweightSpeechBuffer(
         if (encoding == C.ENCODING_PCM_FLOAT) buf.float.toDouble().coerceIn(-1.0, 1.0)
         else buf.short.toDouble() / 32768.0
 
-    fun speechWindows(): List<SpeechWindow> = synchronized(lock) {
-        if (evidence.isEmpty()) return emptyList()
+    fun speechWindows(maxBlocks: Int = Int.MAX_VALUE): List<SpeechWindow> {
+        require(maxBlocks > 0)
+        // Copy compact samples under the lock. Expanding them on the audio thread
+        // or holding the lock during a full-film scan can interrupt playback.
+        val snapshot = synchronized(lock) {
+            val skip = (evidence.size - maxBlocks).coerceAtLeast(0)
+            val keepFirst = if (skip > 0) maxBlocks / 3 else 0
+            evidence.entries.mapIndexedNotNull { index, entry ->
+                if (index < keepFirst || index >= skip + keepFirst) entry.key to entry.value.copyOf() else null
+            }
+        }
+        if (snapshot.isEmpty()) return emptyList()
         val out = mutableListOf<SpeechWindow>()
         var currentStart = -1
         val currentValues = mutableListOf<Double>()
@@ -176,7 +186,7 @@ class LightweightSpeechBuffer(
             currentValues.clear()
         }
         var lastIdx = -2
-        for ((blockIdx, bytes) in evidence) {
+        for ((blockIdx, bytes) in snapshot) {
             for (i in bytes.indices) {
                 val b = bytes[i].toInt()
                 if (b < 0) continue
@@ -189,7 +199,7 @@ class LightweightSpeechBuffer(
             }
         }
         flush()
-        out
+        return out
     }
 
     /** Returns up to [maxSeconds] of the most recent 16 kHz mono PCM WAV plus its start time in seconds. */

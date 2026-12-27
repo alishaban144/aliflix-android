@@ -45,6 +45,7 @@ fun TvDetailScreen(
     library: TvLibraryState,
     profile: TvDeviceProfile,
     onBack: () -> Unit,
+    onWarmPlayback: (TvMedia, Int, Int) -> Unit,
     onPlay: (TvMedia, Int, Int, String, List<TvEpisode>, Boolean) -> Unit,
     onOpenDetail: (TvMedia) -> Unit,
     onOpenPerson: (TvPerson) -> Unit,
@@ -189,6 +190,10 @@ fun TvDetailScreen(
                                 }
                             },
                             modifier = Modifier.focusRequester(playFocus),
+                            onFocused = {
+                                if (media.type == TvMediaType.TV) onWarmPlayback(active, targetSeason, targetEp)
+                                else onWarmPlayback(active, 0, 0)
+                            },
                         )
                         if (resumable) {
                             TvActionButton(
@@ -266,6 +271,7 @@ fun TvDetailScreen(
                                     fallbackUrl = active.landscapeUrl(profile.landscapeTmdbSize),
                                     profile = profile,
                                     progress = frac,
+                                    onFocused = { onWarmPlayback(active, ep.season, ep.number) },
                                     onClick = { onPlay(active, ep.season, ep.number, ep.title, episodes, false) },
                                 )
                             }
@@ -341,6 +347,7 @@ private fun TvEpisodeCard(
     fallbackUrl: String,
     profile: TvDeviceProfile,
     progress: Float,
+    onFocused: () -> Unit,
     onClick: () -> Unit,
 ) {
     val w = 252.dp
@@ -353,6 +360,7 @@ private fun TvEpisodeCard(
         maxHeightPx = if (profile.isConstrainedTv) 169 else 281,
     )
     TvCardSurface(
+        onFocused = onFocused,
         onClick = onClick,
         containerColor = TvPalette.SurfacePrimary,
         shape = RoundedCornerShape(10.dp),

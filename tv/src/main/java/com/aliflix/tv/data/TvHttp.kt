@@ -31,6 +31,13 @@ internal suspend fun OkHttpClient.fetchWithFinalUrl(
     request: Request,
     limit: Int = 2 * 1024 * 1024,
 ): Pair<String, ByteArray> =
+    readResponse(request) { response ->
+        val body = response.body ?: throw IOException("No body")
+        if (body.contentLength() > limit) throw IOException("Response too large")
+        response.request.url.toString() to body.byteStream().readLimited(limit)
+    }
+
+internal suspend fun <T> OkHttpClient.readResponse(request: Request, read: (Response) -> T): T =
     suspendCancellableCoroutine { continuation ->
         val call = newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -41,9 +48,7 @@ internal suspend fun OkHttpClient.fetchWithFinalUrl(
                 val result = try {
                     response.use {
                         if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
-                        val body = it.body ?: throw IOException("No body")
-                        if (body.contentLength() > limit) throw IOException("Response too large")
-                        it.request.url.toString() to body.byteStream().readLimited(limit)
+                        read(it)
                     }
                 } catch (error: Exception) {
                     continuation.resumeWithException(error)

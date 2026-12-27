@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
@@ -12,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
+import android.os.SystemClock
 import android.webkit.*
 import android.widget.FrameLayout
 import androidx.webkit.WebViewCompat
@@ -29,15 +29,60 @@ import java.net.URI
 import java.util.Collections
 
 /**
- * Compact (360x200), off-screen, accessibility-hidden preparation surface.
+ * Compact (640x360), hidden, accessibility-silent preparation surface behind the opaque Compose UI.
  * Only Media3 presents video, and every candidate URL is pre-probed over HTTP
  * before being handed off so dead mirrors never stall ExoPlayer or leak provider UI.
  */
 internal class TvWebResolver(private val activity: Activity) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var webViewWarmed = false
+    private var prewarmed: SilentResolverWebView? = null
     private val discovery by lazy {
-        nativeStreamDiscoveryScript() + "\n" + nativePreparationScript()
+        "window.open = () => null;\n" + nativeStreamDiscoveryScript() + "\n" + nativePreparationScript()
+    }
+
+    fun prewarm() {
+        main.post {
+            if (prewarmed != null || activity.isFinishing || activity.isDestroyed) return@post
+            val view = runCatching { SilentResolverWebView(activity) }.getOrNull() ?: return@post
+            runCatching {
+                view.apply {
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    isClickable = false
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        loadsImagesAutomatically = false
+                        blockNetworkImage = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                    }
+                    loadUrl("about:blank")
+                }
+                webViewWarmed = true
+                prewarmed = view
+            }.onFailure {
+                runCatching { view.destroy() }
+            }
+        }
+    }
+
+    fun clearPrewarmed() {
+        val action = {
+            val view = prewarmed
+            prewarmed = null
+            if (view != null) {
+                runCatching {
+                    view.stopLoading()
+                    view.onPause()
+                    view.destroy()
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action() else main.post(action)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -57,16 +102,16 @@ internal class TvWebResolver(private val activity: Activity) {
         val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return@withContext null
         val host = FrameLayout(activity).apply {
             alpha = 0f
-            translationX = -10_000f
             isFocusable = false
             isFocusableInTouchMode = false
             isClickable = false
             isEnabled = false
-            clipBounds = Rect(0, 0, 0, 0)
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        val view = runCatching { SilentResolverWebView(activity) }.getOrNull() ?: return@withContext null
+        val view = prewarmed?.also { prewarmed = null }
+            ?: runCatching { SilentResolverWebView(activity) }.getOrNull()
+            ?: return@withContext null
         val coldGrace = if (!webViewWarmed) {
             webViewWarmed = true
             2_000L
@@ -76,14 +121,15 @@ internal class TvWebResolver(private val activity: Activity) {
         var documentScript = false
         val rejectedUrls = Collections.synchronizedSet(mutableSetOf<String>())
         val validatingUrls = Collections.synchronizedSet(mutableSetOf<String>())
-        val probeJobs = mutableListOf<Job>()
+        val probeJobs = mutableSetOf<Job>()
+        val started = SystemClock.elapsedRealtime()
         var pendingFallback: Job? = null
         var domProbeJob: Job? = null
         val ua = browserCompatibleUserAgent(runCatching { view.settings.userAgentString.orEmpty() }.getOrDefault(""))
 
         fun accept(url: String, mime: String, referer: String, master: Boolean) {
             if (result.isCompleted || rendererGone || url.length > 16_384) return
-            if (url in rejectedUrls || !validatingUrls.add(url)) return
+            if (url in rejectedUrls || validatingUrls.size >= 4 || !validatingUrls.add(url)) return
             val streamPair = runCatching {
                 val ref = URI(referer)
                 val owner = batch.firstOrNull { runCatching { URI(it.embedUrl).host }.getOrNull() == ref.host } ?: candidate
@@ -94,10 +140,10 @@ internal class TvWebResolver(private val activity: Activity) {
                 return
             }
             val job = launch {
-                val alive = attemptOrNull { withTimeoutOrNull(2_800L) { validateStream(streamPair.second) } == true } == true
+                val alive = attemptOrNull { withTimeoutOrNull(4_500L) { validateStream(streamPair.second) } == true } == true
+                validatingUrls.remove(url)
                 if (!alive) {
-                    rejectedUrls.add(url)
-                    validatingUrls.remove(url)
+                    if (rejectedUrls.size < 64) rejectedUrls.add(url)
                     return@launch
                 }
                 if (result.isCompleted || rendererGone) return@launch
@@ -111,6 +157,7 @@ internal class TvWebResolver(private val activity: Activity) {
                 }
             }
             probeJobs.add(job)
+            job.invokeOnCompletion { probeJobs.remove(job) }
         }
 
         try {
@@ -139,9 +186,6 @@ internal class TvWebResolver(private val activity: Activity) {
                     javaScriptCanOpenWindowsAutomatically = false
                     userAgentString = ua
                 }
-                // Software layer on the invisible off-screen resolver cuts Chromium GPU tile VRAM to 0
-                // and eliminates tile_manager.cc warnings on low-RAM TV sticks (PlayerView stays hardware-accelerated).
-                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
             }
             runCatching { cookies?.setAcceptThirdPartyCookies(view, true) }
@@ -189,13 +233,13 @@ internal class TvWebResolver(private val activity: Activity) {
                 },
                 onFailure = { gone ->
                     if (gone) rendererGone = true
-                    main.post { result.complete(null) }
+                    result.complete(null)
                 },
             )
-            // Compact 360x200 size cuts Chromium GPU tile memory by >90% on low-RAM TV sticks
-            // while keeping play overlays non-zero sized for JS click selectors.
-            root.addView(host, 0, ViewGroup.LayoutParams(360, 200))
-            host.addView(view, FrameLayout.LayoutParams(360, 200))
+            // Keep a standard 16:9 viewport so responsive embed overlays stay visible to JS clickers
+            // while remaining hidden behind the opaque Compose UI (alpha = 0f).
+            root.addView(host, 0, ViewGroup.LayoutParams(640, 360))
+            host.addView(view, FrameLayout.LayoutParams(640, 360))
             if (parent == null) {
                 view.loadUrl(top, mapOf("Referer" to candidate.referer))
                 if (!bridge || !documentScript || topHost == "flixer.gd") domProbeJob = launch {
@@ -222,21 +266,24 @@ internal class TvWebResolver(private val activity: Activity) {
                 view.loadDataWithBaseURL(parent, "<html><meta name='viewport' content='width=device-width,initial-scale=1'>" +
                     "<body style='margin:0;background:black'>$frames</body></html>", "text/html", "UTF-8", null)
             }
-            withTimeoutOrNull(effectiveTimeoutMs) { result.await() }
+            val resolved = withTimeoutOrNull(effectiveTimeoutMs) { result.await() }
+            if (resolved == null && !rendererGone && validatingUrls.isNotEmpty()) {
+                // A late playlist may already be validating when the page times out.
+                withTimeoutOrNull(1_200L) { result.await() }
+            } else resolved
         } finally {
             result.cancel()
             pendingFallback?.cancel()
             domProbeJob?.cancel()
-            probeJobs.forEach(Job::cancel)
+            probeJobs.toList().forEach(Job::cancel)
             if (!rendererGone) runCatching {
                 view.stopLoading()
                 view.onPause()
-                view.loadUrl("about:blank")
-                view.webViewClient = WebViewClient()
             }
             runCatching { host.removeView(view) }
             runCatching { root.removeView(host) }
-            main.post { if (!rendererGone) runCatching { view.destroy() } }
+            if (!rendererGone) runCatching { view.destroy() }
+            if (rendererGone) android.util.Log.w("AliflixTvResolve", "Renderer lost after ${SystemClock.elapsedRealtime() - started}ms")
         }
     }
 

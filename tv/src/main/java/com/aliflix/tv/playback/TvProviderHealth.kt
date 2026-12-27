@@ -160,8 +160,9 @@ internal class TvProviderHealthStore(
         val latency = snap?.ewmaMs?.takeIf { it > 0L } ?: 2_500L
         return when {
             cooldown -> 1_000_000L + latency
-            label == lastSuccess -> latency
+            label == lastSuccess -> latency.coerceAtMost(25_000L)
             !preferred.isNullOrBlank() && label.startsWith(preferred, ignoreCase = true) -> 50_000L + latency
+            (snap?.successes ?: 0) > 0 && snap?.consecutiveFailures == 0 -> 75_000L + latency.coerceAtMost(20_000L)
             else -> 100_000L + latency
         }
     }

@@ -153,6 +153,7 @@ data class TvSubtitleOption(
     val fileName: String,
     val hearingImpaired: Boolean,
     val downloadToken: String,
+    val hashMatched: Boolean = false,
 )
 
 @Immutable

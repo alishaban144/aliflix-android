@@ -3,6 +3,7 @@
 
 package com.aliflix.tv.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -23,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,9 +54,9 @@ import coil.compose.AsyncImage
 import com.aliflix.tv.TvDeviceProfile
 import com.aliflix.tv.TvTrackOption
 import com.aliflix.tv.data.TvEpisode
-import com.aliflix.tv.data.TvSubtitleOption
 import com.aliflix.tv.options
 import com.aliflix.tv.videoQualityOptions
+import com.aliflix.tv.subtitleBottomPadding
 import com.aliflix.tvlink.TvEpisodeRef
 import com.aliflix.tvlink.TvPlayback
 import com.aliflix.tvlink.TvProgressEntry
@@ -95,15 +97,10 @@ internal fun TvPlayerScreen(
     drawerOpen: String?,
     onDrawerChange: (String?) -> Unit,
     syncStatus: String?,
-    syncDetail: String?,
-    syncApplied: Boolean,
+    phoneHandoff: Boolean,
     syncBusy: Boolean,
     hasCaptions: Boolean,
-    subtitleDelayMs: Long,
-    onStepSubtitleDelay: (Long) -> Unit,
-    onResetSubtitleDelay: () -> Unit,
-    onResetSubtitleSync: () -> Unit,
-    activeSubtitleOptionId: String?,
+    captionsEnabled: Boolean,
     showSkipIntro: Boolean,
     nextEpisode: TvEpisodeRef?,
     outroStartMs: Long,
@@ -117,7 +114,6 @@ internal fun TvPlayerScreen(
     mediaKey: String,
     currentSeason: Int,
     currentEpisodeNumber: Int,
-    subtitleOptions: List<TvSubtitleOption>,
     loadingSubtitles: Boolean,
     playbackError: String? = null,
     onRetryPlayback: () -> Unit = {},
@@ -127,7 +123,6 @@ internal fun TvPlayerScreen(
     onSeekBy: (Long) -> Unit,
     onSyncSubtitles: () -> Unit,
     onOpenSubtitles: () -> Unit,
-    onPickSubtitle: (TvSubtitleOption) -> Unit,
     onDisableSubtitles: () -> Unit,
     onSkipIntro: () -> Unit,
     onPlayNext: () -> Unit,
@@ -138,6 +133,7 @@ internal fun TvPlayerScreen(
     var nextAdvanced by remember(title, currentSeason, currentEpisodeNumber) { mutableStateOf(false) }
     var countdownMs by remember(title, currentSeason, currentEpisodeNumber) { mutableLongStateOf(0L) }
     var showLanguagePicker by remember { mutableStateOf(false) }
+    var wasLanguagePickerOpen by remember { mutableStateOf(false) }
     val skipFocus = remember { FocusRequester() }
     val triggerFocus = remember { FocusRequester() }
     var previousDrawer by remember { mutableStateOf<String?>(null) }
@@ -145,6 +141,8 @@ internal fun TvPlayerScreen(
     val videoQualities = remember(tracks) { tracks.videoQualityOptions() }
     val subtitles = remember(tracks) { tracks.options(C.TRACK_TYPE_TEXT) }
     val playFocus = remember { FocusRequester() }
+    val languageFocus = remember { FocusRequester() }
+    val seekFocus = remember { FocusRequester() }
     val drawerFirstFocus = remember { FocusRequester() }
     val drawerCloseFocus = remember { FocusRequester() }
     val retryFocus = remember { FocusRequester() }
@@ -161,9 +159,9 @@ internal fun TvPlayerScreen(
         }
     }
     val inNextWindow = nextEpisode != null && (isEnded || (nextWindowStart != null && positionMs >= nextWindowStart))
-    val showNext = inNextWindow && !nextDismissed && !nextAdvanced && drawerOpen == null &&
+    val showNext = inNextWindow && trickplayLabel == null && !nextDismissed && !nextAdvanced && drawerOpen == null &&
         !controlsVisible && playbackError == null && !buffering
-    val canSkip = showSkipIntro && !showNext && !controlsVisible && drawerOpen == null && playbackError == null && playback != null
+    val canSkip = showSkipIntro && trickplayLabel == null && !showNext && !controlsVisible && drawerOpen == null && playbackError == null && playback != null
     val canAdvance = isEnded || (validOutro != null && positionMs >= validOutro)
 
     LaunchedEffect(canSkip) {
@@ -203,15 +201,19 @@ internal fun TvPlayerScreen(
     }
 
     LaunchedEffect(controlsVisible, drawerOpen) {
-        if (drawerOpen == null) showLanguagePicker = false
+        if (drawerOpen == null) {
+            showLanguagePicker = false
+            wasLanguagePickerOpen = false
+        }
         if (drawerOpen != null) {
             previousDrawer = drawerOpen
             if (drawerOpen == "episodes" && episodes.isNotEmpty()) {
                 val curIdx = episodes.indexOfFirst { it.season == currentSeason && it.number == currentEpisodeNumber }
                 if (curIdx > 0) runCatching { episodesListState.scrollToItem(curIdx) }
             }
-            delay(32)
-            if (!runCatching { drawerFirstFocus.requestFocus() }.getOrDefault(false)) {
+            withFrameNanos { }
+            val first = if (drawerOpen == "subs") languageFocus else drawerFirstFocus
+            if (!runCatching { first.requestFocus() }.getOrDefault(false)) {
                 runCatching { drawerCloseFocus.requestFocus() }
             }
         } else if (controlsVisible) {
@@ -223,7 +225,7 @@ internal fun TvPlayerScreen(
         }
     }
 
-    val initialLoading = !playedOnce && buffering && playbackError == null
+    val initialLoading = !playedOnce && (buffering || playback == null) && playbackError == null
     val loadingBackdropReq = rememberTvImageRequest(
         url = artworkUrl,
         widthDp = if (profile.isConstrainedTv) 780.dp else 1280.dp,
@@ -477,56 +479,49 @@ internal fun TvPlayerScreen(
                         .padding(horizontal = TvPalette.SafeMargin, vertical = 32.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    TvSeekBarRow(positionMs, bufferedMs, durationMs, onSeekBy, onPlayPause)
-
+                    TvSeekBarRow(positionMs, bufferedMs, durationMs, onSeekBy, onPlayPause, seekFocus)
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.focusGroup(),
                     ) {
-                        TvActionButton(label = "−15 s", icon = Icons.Rounded.FastRewind, onClick = { onUserActivity(); onSeekBy(-15_000L) })
+                        fun trigger(name: String): Modifier =
+                            if (previousDrawer == name) Modifier.focusRequester(triggerFocus) else Modifier
                         TvActionButton(
                             label = if (isEnded) "Replay" else if (isPlaying) "Pause" else "Play",
                             icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             primary = true,
                             onClick = { onUserActivity(); onPlayPause() },
-                            modifier = Modifier.focusRequester(playFocus),
+                            modifier = Modifier.focusRequester(playFocus).focusProperties { up = seekFocus },
                         )
-                        TvActionButton(label = "+15 s", icon = Icons.Rounded.FastForward, onClick = { onUserActivity(); onSeekBy(15_000L) })
                         if (nextEpisode != null) {
                             TvActionButton("Next", onPlayNext, icon = Icons.Rounded.SkipNext)
                         }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.focusGroup()) {
-                        fun trigger(name: String): Modifier =
-                            if (previousDrawer == name) Modifier.focusRequester(triggerFocus) else Modifier
                         TvActionButton(
                             "Subtitles",
-                            {
-                                onOpenSubtitles()
-                                onDrawerChange("subs")
-                            },
+                            { onOpenSubtitles(); onDrawerChange("subs") },
                             trigger("subs"),
                             Icons.Rounded.Subtitles,
                             selected = hasCaptions || subtitles.any { it.selected },
                         )
-                        if (hasCaptions) {
-                            TvActionButton(
-                                if (syncBusy) "Syncing…" else "Sync subtitles",
-                                onSyncSubtitles,
-                                icon = Icons.Rounded.Sync,
-                                selected = syncApplied,
-                            )
+                        if (audio.size > 1) {
+                            TvActionButton("Audio", { onDrawerChange("audio") }, trigger("audio"), Icons.AutoMirrored.Rounded.VolumeUp)
                         }
                         if (episodes.isNotEmpty() || availableSeasons.isNotEmpty()) {
                             TvActionButton("Episodes", { onDrawerChange("episodes") }, trigger("episodes"), Icons.AutoMirrored.Rounded.List)
                         }
                         TvActionButton("Playback", { onDrawerChange("playback") }, trigger("playback"), Icons.Rounded.Tune)
+                        if (phoneHandoff && hasCaptions) {
+                            TvActionButton(if (syncBusy) "Syncing…" else "Sync subtitles", onSyncSubtitles, icon = Icons.Rounded.Sync)
+                        }
                     }
                 }
             }
         }
 
+        if (drawerOpen == "subs" && playback != null && !showLanguagePicker) {
+            SubtitlePreview(playback)
+        }
         if (drawerOpen != null) {
             Column(
                 modifier = Modifier
@@ -545,7 +540,7 @@ internal fun TvPlayerScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        when (drawerOpen) { "subs" -> "Subtitles"; "episodes" -> "Episodes"; else -> "Playback" },
+                        when (drawerOpen) { "subs" -> "Subtitles"; "episodes" -> "Episodes"; "audio" -> "Audio"; else -> "Playback" },
                         color = TvPalette.ContentPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
@@ -632,12 +627,17 @@ internal fun TvPlayerScreen(
                                     onClick = { onSelectVideoQuality(q.height, false) },
                                 )
                             }
-                            if (audio.isNotEmpty()) item(key = "pb_a_head", contentType = "drawer_heading") { DrawerHeading("Audio") }
-                            items(audio, contentType = { "drawer_row" }) { option ->
+                        }
+                    }
+
+                    drawerOpen == "audio" -> {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                            itemsIndexed(audio, contentType = { _, _ -> "drawer_row" }) { index, option ->
                                 TvSettingRow(
                                     option.label,
                                     if (option.selected) "✓" else "",
-                                    { onTrack(C.TRACK_TYPE_AUDIO, option) },
+                                    { onTrack(C.TRACK_TYPE_AUDIO, option); onDrawerChange(null) },
+                                    modifier = if (index == 0) Modifier.focusRequester(drawerFirstFocus) else Modifier,
                                     accentValue = option.selected,
                                 )
                             }
@@ -649,54 +649,20 @@ internal fun TvPlayerScreen(
                             item {
                                 TvSettingRow(
                                     label = "Off",
-                                    value = if (!hasCaptions && subtitles.none { it.selected }) "✓" else "",
-                                    accentValue = !hasCaptions && subtitles.none { it.selected },
+                                    value = if (!captionsEnabled) "✓" else "",
+                                    accentValue = !captionsEnabled,
                                     onClick = {
                                         onDisableSubtitles()
                                         onDrawerChange(null)
                                     },
-                                    modifier = Modifier.focusRequester(drawerFirstFocus),
                                 )
-                            }
-                            if (hasCaptions) {
-                                item {
-                                    TvSettingRow(
-                                        label = "Sync subtitles",
-                                        value = when {
-                                            syncBusy -> "…"
-                                            syncApplied && !syncDetail.isNullOrBlank() -> "✓ $syncDetail"
-                                            syncApplied -> "✓"
-                                            else -> ""
-                                        },
-                                        accentValue = syncApplied || syncBusy,
-                                        onClick = {
-                                            onSyncSubtitles()
-                                            onDrawerChange(null)
-                                        },
-                                    )
-                                }
-                                if (syncApplied) {
-                                    item {
-                                        TvSettingRow(
-                                            label = "Reset Sync",
-                                            value = "",
-                                            icon = Icons.Rounded.RestartAlt,
-                                            onClick = onResetSubtitleSync,
-                                        )
-                                    }
-                                }
-                                item {
-                                    TvSubtitleTimingRow(
-                                        delayMs = subtitleDelayMs,
-                                        onStep = onStepSubtitleDelay,
-                                        onReset = onResetSubtitleDelay,
-                                    )
-                                }
                             }
                             item(key = "sub_lang", contentType = "drawer_row") {
                                 TvSettingRow(
                                     "Language",
                                     SUBTITLE_LANGUAGES.find { it.first.equals(language, true) }?.second ?: language.uppercase(),
+                                    accentValue = captionsEnabled,
+                                    modifier = Modifier.focusRequester(languageFocus),
                                     onClick = { showLanguagePicker = true },
                                     onStep = { dir ->
                                         val idx = SUBTITLE_LANGUAGES.indexOfFirst { it.first.equals(language, true) }.coerceAtLeast(0)
@@ -705,32 +671,8 @@ internal fun TvPlayerScreen(
                                     },
                                 )
                             }
-                            item(key = "sub_online_head", contentType = "drawer_heading") { DrawerHeading("Online") }
                             if (loadingSubtitles) item(key = "sub_loading", contentType = "drawer_loading") {
-                                CircularProgressIndicator(Modifier.padding(12.dp).size(28.dp), color = TvPalette.AccentFocus)
-                            } else if (subtitleOptions.isEmpty()) item(key = "sub_retry", contentType = "drawer_row") {
-                                TvActionButton("Retry", onOpenSubtitles, icon = Icons.Rounded.Refresh)
-                            }
-                            items(subtitleOptions, key = { it.id }, contentType = { "drawer_row" }) { opt ->
-                                val selected = activeSubtitleOptionId == opt.id
-                                TvSettingRow(
-                                    opt.releaseName.ifBlank { opt.fileName }.ifBlank { opt.languageName },
-                                    if (selected) "✓" else if (opt.hearingImpaired) "SDH" else opt.languageCode,
-                                    { onPickSubtitle(opt); onDrawerChange(null) },
-                                    accentValue = selected,
-                                )
-                            }
-                            if (subtitles.isNotEmpty()) item(key = "sub_emb_head", contentType = "drawer_heading") { DrawerHeading("Embedded") }
-                            items(subtitles, contentType = { "drawer_row" }) { option ->
-                                TvSettingRow(
-                                    option.label,
-                                    if (option.selected) "✓" else "",
-                                    {
-                                        onTrack(C.TRACK_TYPE_TEXT, option)
-                                        onDrawerChange(null)
-                                    },
-                                    accentValue = option.selected,
-                                )
+                                LinearProgressIndicator(Modifier.fillMaxWidth(), color = TvPalette.AccentFocus)
                             }
                             item(key = "sub_style_head", contentType = "drawer_heading") { DrawerHeading("Appearance") }
                             item(key = "sub_size", contentType = "drawer_row") {
@@ -897,50 +839,23 @@ internal fun TvPlayerScreen(
                 onSelect = { code ->
                     showLanguagePicker = false
                     onLanguage(code)
+                    onDrawerChange(null)
                 },
-                onDismiss = { showLanguagePicker = false },
+                onDismiss = {
+                    showLanguagePicker = false
+                },
             )
         }
     }
-}
-
-@Composable
-private fun TvSubtitleTimingRow(
-    delayMs: Long,
-    onStep: (Long) -> Unit,
-    onReset: () -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val sec = delayMs / 1000.0
-    val formatted = when {
-        delayMs == 0L -> "0.0 s"
-        delayMs > 0L -> "+%.1f s".format(Locale.US, sec)
-        else -> "%.1f s".format(Locale.US, sec)
-    }
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(if (focused) TvPalette.SurfaceElevated else TvPalette.SurfacePrimary, shape)
-            .border(if (focused) 2.dp else 0.dp, if (focused) TvPalette.ContentPrimary else Color.Transparent, shape)
-            .onPreviewKeyEvent {
-                if (it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                val step = if (it.nativeKeyEvent.repeatCount > 4) 500L else 100L
-                when (it.key) {
-                    Key.DirectionLeft -> { onStep(-step); true }
-                    Key.DirectionRight -> { onStep(step); true }
-                    else -> false
-                }
-            }
-            .clickable(interactionSource = interaction, indication = null, onClick = onReset)
-            .padding(horizontal = 20.dp, vertical = 15.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Timing", color = TvPalette.ContentPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-        Text("◀  $formatted  ▶", color = if (delayMs != 0L) TvPalette.AccentFocus else TvPalette.ContentSecondary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    BackHandler(enabled = showLanguagePicker) { showLanguagePicker = false }
+    LaunchedEffect(showLanguagePicker, drawerOpen) {
+        if (showLanguagePicker) {
+            wasLanguagePickerOpen = true
+        } else if (wasLanguagePickerOpen && drawerOpen == "subs") {
+            wasLanguagePickerOpen = false
+            withFrameNanos { }
+            runCatching { languageFocus.requestFocus() }
+        }
     }
 }
 
@@ -951,6 +866,7 @@ private fun TvSeekBarRow(
     durationMs: Long,
     onSeek: (Long) -> Unit,
     onPlayPause: () -> Unit,
+    focus: FocusRequester,
 ) {
     var focused by remember { mutableStateOf(false) }
     val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
@@ -960,27 +876,15 @@ private fun TvSeekBarRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(34.dp)
+            .focusRequester(focus)
             .semantics { contentDescription = "Seek" }
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent {
                 if (it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (it.key) {
-                    Key.DirectionLeft -> {
-                        val step = when {
-                            it.nativeKeyEvent.repeatCount > 10 -> 60_000L
-                            it.nativeKeyEvent.repeatCount > 4 -> 30_000L
-                            else -> 10_000L
-                        }
-                        onSeek(-step)
-                        true
-                    }
-                    Key.DirectionRight -> {
-                        val step = when {
-                            it.nativeKeyEvent.repeatCount > 10 -> 60_000L
-                            it.nativeKeyEvent.repeatCount > 4 -> 30_000L
-                            else -> 10_000L
-                        }
-                        onSeek(step)
+                    Key.DirectionLeft, Key.DirectionRight -> {
+                        val step = tvSeekStep(it.nativeKeyEvent.repeatCount)
+                        onSeek(if (it.key == Key.DirectionLeft) -step else step)
                         true
                     }
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
@@ -1037,6 +941,29 @@ private fun TvSeekBarRow(
             fontSize = 13.sp,
         )
     }
+}
+
+@Composable
+private fun SubtitlePreview(playback: TvPlayback) {
+    val bottom = subtitleBottomPadding(playback.subtitleOffset, false)
+    BoxWithConstraints(Modifier.fillMaxSize().padding(end = 440.dp)) {
+        Text(
+            text = "Subtitles",
+            color = Color.White,
+            fontSize = (playback.subtitleSize * 0.9f).sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = maxHeight * bottom)
+                .background(Color.Black.copy(alpha = playback.subtitleOpacity))
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}
+
+internal fun tvSeekStep(repeatCount: Int): Long = when {
+    repeatCount >= 10 -> 60_000L
+    repeatCount >= 4 -> 30_000L
+    else -> 15_000L
 }
 
 @Composable

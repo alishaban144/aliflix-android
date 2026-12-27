@@ -31,11 +31,15 @@ data class TvDeviceProfile(
             val memoryClass = am?.memoryClass ?: 128
             val cores = Runtime.getRuntime().availableProcessors()
             val constrained = lowRam || memoryClass <= 192 || cores <= 4 || Build.VERSION.SDK_INT <= 30
-            val singleWebView = lowRam || memoryClass <= 128
+            val singleWebView = lowRam || memoryClass <= 128 || (am?.let { info ->
+                val memory = ActivityManager.MemoryInfo()
+                info.getMemoryInfo(memory)
+                memory.totalMem < 1_300L * 1024 * 1024
+            } == true)
             return if (constrained) {
                 TvDeviceProfile(
                     isConstrainedTv = true,
-                    coilMemoryPercent = 0.14,
+                    coilMemoryPercent = if (singleWebView) 0.08 else 0.12,
                     coilDiskBytes = 50L * 1024L * 1024L,
                     posterTmdbSize = "w185",
                     landscapeTmdbSize = "w300",

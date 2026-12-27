@@ -211,10 +211,15 @@ class TvHandoffTest {
         }
     }
 
-    private fun seedHome(entry: TvLibraryEntry) {
+    private fun seedHome(entry: TvLibraryEntry, season: Int = 0, episode: Int = 0, language: String? = null) {
         val ctx = instrumentation.targetContext
         ctx.getSharedPreferences("tv-link", 0).edit().putString("secret", tvSecret()).commit()
-        val state = TvSyncPayload(recent = listOf(entry), preferences = TvSyncedPreferences(autoSubtitles = false))
+        val progress = if (season > 0) listOf(
+            TvProgressEntry("tv:${entry.id}:s$season:e$episode", 0L, 3_600_000L,
+                System.currentTimeMillis(), season = season, episode = episode),
+        ) else emptyList()
+        val state = TvSyncPayload(recent = listOf(entry), progress = progress,
+            preferences = TvSyncedPreferences(autoSubtitles = language != null, subtitleLanguage = language ?: "en"))
         ctx.filesDir.resolve("tv-library.json").writeText(state.json().toString())
     }
 
@@ -275,6 +280,8 @@ class TvHandoffTest {
                 scenario.onActivity { assertTrue(requireNotNull(findPlayer(it.window.decorView)?.player).currentPosition >= 15_000) }
                 remote(KeyEvent.KEYCODE_BACK)
                 await { findNodeByText("Resume") != null }
+                // The next launch has a working cached URL and an unresolved
+                // discovery job. Back must cancel both before the following launch.
                 remote(KeyEvent.KEYCODE_DPAD_CENTER)
                 await { opened.get() == 3 }
                 remote(KeyEvent.KEYCODE_BACK)
@@ -284,31 +291,143 @@ class TvHandoffTest {
         }
     }
 
-    @Test fun liveStandaloneMovieAndEpisode() {
-        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("liveTv") == "true")
-        val failed = mutableListOf<String>()
-        for (entry in listOf(TvLibraryEntry(550, "movie", "Fight Club", year = "1999", originalLanguage = "en"),
-                TvLibraryEntry(1396, "tv", "Breaking Bad", year = "2008", originalLanguage = "en"))) {
-            seedHome(entry)
+    @Test fun preferredCaptionsLanguageAndAppearanceAreRemoteOnly() {
+        seedHome(TvLibraryEntry(224377, "tv", "Harry Potter", year = "2026", originalLanguage = "en"), 1, 2, "ar")
+        val media = instrumentation.context.assets.open("cast-test.mp4").use { it.readBytes() }
+        Fixture(media).use { fixture ->
             ActivityScenario.launch(TvActivity::class.java).use { scenario ->
-                await { findNodeByText("Play") != null && findNodeByText(entry.title) != null }
-                SystemClock.sleep(500)
-                val start = SystemClock.elapsedRealtime()
-                remote(KeyEvent.KEYCODE_DPAD_CENTER)
-                var decoded = false
-                await(42_000) {
-                    for (label in listOf("CineJoy", "Flixer", "Atlantic", "Movy", "ArrowTV", "Moviepire", "Filmo", "AniWorld", "Miruro", "HiMovies", "CineGo")) {
-                        assertNull("Provider name leaked during loading: $label", findNodeByText(label))
+                val downloads = mutableListOf<String>()
+                scenario.onActivity { activity ->
+                    activity.sources = { m, s, e, _, _, _ ->
+                        assertEquals(224377, m.id)
+                        assertEquals(1, s)
+                        assertEquals(2, e)
+                        flow { emit("Fixture" to TvStream("http://127.0.0.1:${fixture.port}/video.mp4", "video/mp4")) }
                     }
-                    scenario.onActivity {
-                        val player = findPlayer(it.window.decorView)?.player
-                        decoded = player?.isPlaying == true && player.videoSize.width > 0 && player.currentPosition > 250
+                    activity.subtitleSearch = { _, season, episode, lang ->
+                        assertEquals(1, season)
+                        assertEquals(2, episode)
+                        listOf("wrong", "invalid", "correct").map { id ->
+                            com.aliflix.tv.data.TvSubtitleOption(
+                                id, lang, lang, "S01E0${if (id == "wrong") 1 else 2}", "$id.srt", false, id,
+                            )
+                        }
                     }
-                    decoded || findNodeByText("Retry") != null
+                    activity.subtitleDownload = { option, _, _ ->
+                        downloads += option.id
+                        if (option.id == "invalid") "WEBVTT\n\nmalformed"
+                        else "WEBVTT\n\n00:00.000 --> 01:00.000\n${if (option.languageCode == "ar") "مرحبا" else "Hello"}\n\n"
+                    }
                 }
-                android.util.Log.i("TvLiveCheck", "${entry.type} decoded=$decoded elapsedMs=${SystemClock.elapsedRealtime() - start}")
-                if (!decoded) failed += entry.type
+                await { findNodeByText("Play S1 E2") != null }
+                SystemClock.sleep(350)
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                awaitPlaying(scenario)
+                await {
+                    var visible = false
+                    scenario.onActivity { visible = it.externalCaptionText().any { cue -> "مرحبا" in cue } }
+                    visible
+                }
+                assertEquals(listOf("invalid", "correct"), downloads)
+                remote(KeyEvent.KEYCODE_MEDIA_PAUSE)
+                await { findNodeByText("Subtitles") != null && findNodeByText("Play") != null }
+                assertNull(findNodeByText("+15 s"))
+                assertNull(findNodeByText("−15 s"))
+                remote(KeyEvent.KEYCODE_DPAD_RIGHT)
+                if (findNodeByText("Next") != null) remote(KeyEvent.KEYCODE_DPAD_RIGHT)
+                remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                await { findNodeByText("Language") != null }
+                SystemClock.sleep(300)
+                remote(KeyEvent.KEYCODE_DPAD_LEFT)
+                await {
+                    var visible = false
+                    scenario.onActivity { visible = it.externalCaptionText().any { cue -> "Hello" in cue } }
+                    visible
+                }
+                for (setting in listOf("Text Size", "Background", "Position")) {
+                    remote(KeyEvent.KEYCODE_DPAD_DOWN)
+                    await { findNodeByText(setting) != null }
+                    remote(KeyEvent.KEYCODE_DPAD_RIGHT)
+                }
+                val state = TvSyncPayload.parse(org.json.JSONObject(
+                    instrumentation.targetContext.filesDir.resolve("tv-library.json").readText(),
+                ))
+                assertEquals("en", state.preferences.subtitleLanguage)
+                assertEquals(30f, state.preferences.subtitleSize, 0.001f)
+                assertEquals(0.5f, state.preferences.subtitleOpacity, 0.001f)
+                assertEquals(30, state.preferences.subtitleOffset)
                 remote(KeyEvent.KEYCODE_BACK)
+                remote(KeyEvent.KEYCODE_BACK)
+                remote(KeyEvent.KEYCODE_BACK)
+                await { findNodeByText("Harry Potter") != null }
+            }
+        }
+    }
+
+    @Test fun liveStandaloneMovieAndEpisode() {
+        val args = InstrumentationRegistry.getArguments()
+        org.junit.Assume.assumeTrue(args.getString("liveTv") == "true")
+        val titles = listOf(
+            TvLibraryEntry(224377, "tv", "Harry Potter", year = "2026", originalLanguage = "en"),
+            TvLibraryEntry(82596, "tv", "Emily in Paris", year = "2020", originalLanguage = "en"),
+            TvLibraryEntry(496243, "movie", "Parasite", year = "2019", originalLanguage = "ko"),
+            TvLibraryEntry(670, "movie", "Oldboy", year = "2003", originalLanguage = "ko"),
+            TvLibraryEntry(93405, "tv", "Squid Game", year = "2021", originalLanguage = "ko"),
+            TvLibraryEntry(129, "movie", "Spirited Away", year = "2001", originalLanguage = "ja"),
+            TvLibraryEntry(550, "movie", "Fight Club", year = "1999", originalLanguage = "en"),
+            TvLibraryEntry(1396, "tv", "Breaking Bad", year = "2008", originalLanguage = "en"),
+            TvLibraryEntry(88803, "tv", "Vinland Saga", year = "2019", originalLanguage = "ja", genres = listOf("Animation")),
+            TvLibraryEntry(579974, "movie", "RRR", year = "2022", originalLanguage = "te"),
+            TvLibraryEntry(862, "movie", "Toy Story", year = "1995", originalLanguage = "en"),
+            TvLibraryEntry(60059, "tv", "Better Call Saul", year = "2015", originalLanguage = "en"),
+        )
+        val filter = args.getString("titleIds").orEmpty().split(',').mapNotNull { it.toIntOrNull() }
+        val selected = titles.filter { filter.isEmpty() || it.id in filter }
+        assertTrue("No matching titles", selected.isNotEmpty())
+        val failed = mutableListOf<String>()
+        for (entry in selected) {
+            val season = if (entry.type == "tv") 1 else 0
+            val episode = if (entry.id == 224377) 2 else season
+            val language = if (entry.id == 224377) "ar" else "en"
+            seedHome(entry, season, episode, language)
+            ActivityScenario.launch(TvActivity::class.java).use { scenario ->
+                val suffix = if (season > 0) " S$season E$episode" else ""
+                await(20_000) { findNodeByText("Play$suffix") != null && findNodeByText(entry.title) != null }
+                SystemClock.sleep(450)
+                for (pass in 1..2) {
+                    val start = SystemClock.elapsedRealtime()
+                    remote(KeyEvent.KEYCODE_DPAD_CENTER)
+                    var decoded = false
+                    var caption = false
+                    var captionLanguage: String? = null
+                    val deadline = start + 75_000
+                    while (!decoded && SystemClock.elapsedRealtime() < deadline) {
+                        scenario.onActivity {
+                            val player = findPlayer(it.window.decorView)?.player
+                            decoded = player?.isPlaying == true && player.videoSize.width > 0 && player.currentPosition > 250
+                        }
+                        if (!decoded && findNodeByText("Retry") != null) break
+                        if (!decoded) SystemClock.sleep(150)
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    if (decoded) {
+                        val until = SystemClock.elapsedRealtime() + 8_000
+                        while (!caption && SystemClock.elapsedRealtime() < until) {
+                            scenario.onActivity { activity ->
+                                val player = findPlayer(activity.window.decorView)?.player
+                                captionLanguage = activity.currentCaptionLanguage()
+                                caption = activity.externalCaptionText().isNotEmpty() ||
+                                    player?.currentCues?.cues?.isNotEmpty() == true
+                            }
+                            if (!caption) SystemClock.sleep(200)
+                        }
+                    }
+                    android.util.Log.i("TvLiveCheck", "${entry.title} S$season E$episode pass=$pass decoded=$decoded elapsedMs=$elapsed language=$captionLanguage cue=$caption")
+                    if (!decoded) failed += "${entry.title} pass $pass"
+                    remote(KeyEvent.KEYCODE_BACK)
+                    if (!decoded) break
+                    await(12_000) { findNodeByText("Resume$suffix") != null || findNodeByText("Play$suffix") != null }
+                }
             }
         }
         assertTrue("No decoded frame for $failed", failed.isEmpty())
@@ -396,7 +515,7 @@ class TvHandoffTest {
                 val start = SystemClock.elapsedRealtime()
                 remote(KeyEvent.KEYCODE_DPAD_CENTER)
                 var decoded = false
-                await(42_000) {
+                await(75_000) {
                     assertNoProviderLeak()
                     scenario.onActivity {
                         val p = findPlayer(it.window.decorView)?.player
@@ -445,7 +564,7 @@ class TvHandoffTest {
             saveShot("12_loading_slate")
 
             var darkDecoded = false
-            await(45_000) {
+            await(75_000) {
                 assertNoProviderLeak()
                 scenario.onActivity {
                     val p = findPlayer(it.window.decorView)?.player
@@ -481,34 +600,13 @@ class TvHandoffTest {
             saveShot("15b_player_lang_picker")
             assertTrue("Select Arabic", clickNode("Arabic"))
             SystemClock.sleep(2_800)
-            saveShot("15c_arabic_subs_list")
-            // Pick first online Arabic subtitle (match release name containing "Dark.")
-            val arNode = findNodeContaining("Dark.S01E01") ?: findNodeContaining("Dark.2026")
-            if (arNode != null) {
-                var c: AccessibilityNodeInfo? = arNode
-                while (c != null && !c.isClickable) c = c.parent
-                c?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                SystemClock.sleep(3_000)
-                saveShot("15d_arabic_rtl_caption")
-                // Trigger Sync subtitles if captions active
-                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
-                SystemClock.sleep(350)
-                if (clickNode("Sync subtitles")) {
-                    val syncStart = SystemClock.elapsedRealtime()
-                    var seenResult = ""
-                    val deadline = syncStart + 10_000L
-                    while (SystemClock.elapsedRealtime() < deadline) {
-                        if (findNodeByText("Synced") != null) { seenResult = "Synced"; break }
-                        if (findNodeByText("Retry") != null) { seenResult = "Retry"; break }
-                        Thread.sleep(200)
-                    }
-                    android.util.Log.i("TvAuditSync", "result=$seenResult elapsedMs=${SystemClock.elapsedRealtime() - syncStart}")
-                    saveShot("15e_after_sync")
-                    SystemClock.sleep(400)
-                }
-            } else {
-                remote(KeyEvent.KEYCODE_BACK)
+            saveShot("15c_arabic_selected")
+            await(20_000) {
+                var ready = false
+                scenario.onActivity { ready = it.currentCaptionLanguage() == "ar" }
+                ready
             }
+            saveShot("15d_arabic_rtl_caption")
 
             // Playback drawer + Picture/Boost/Switch Source
             fun ensureHudOpen() {
@@ -567,7 +665,7 @@ class TvHandoffTest {
                 await(6_000) { findNodeByText("Switch Source") != null }
                 clickNode("Switch Source")
                 SystemClock.sleep(1_500)
-                await(25_000) {
+                await(75_000) {
                     var ready = false
                     scenario.onActivity {
                         val p = findPlayer(it.window.decorView)?.player

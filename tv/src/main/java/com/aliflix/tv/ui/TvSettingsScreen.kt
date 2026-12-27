@@ -1,5 +1,6 @@
 package com.aliflix.tv.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -63,14 +64,17 @@ internal val SUBTITLE_SIZES = listOf(
     36f to "Extra Large",
 )
 
-internal val SUBTITLE_OPACITIES = listOf(0f, 0.25f, 0.5f, 0.75f)
+internal val SUBTITLE_OPACITIES = listOf(0f, 0.25f, 0.5f, 0.75f, 1f)
 
 internal val SUBTITLE_POSITIONS = listOf(
     -30 to "Lower",
     0 to "Normal",
     30 to "High",
     60 to "Higher",
-    90 to "Top",
+    90 to "Middle",
+    120 to "Above middle",
+    150 to "Upper",
+    180 to "Top",
 )
 
 internal fun stepFloatOption(options: List<Float>, current: Float, delta: Int): Float {
@@ -261,7 +265,7 @@ internal fun TvSettingsScreen(
                     val idx = SUBTITLE_LANGUAGES.indexOfFirst { it.first.equals(preferences.subtitleLanguage, true) }
                         .coerceAtLeast(0)
                     val next = SUBTITLE_LANGUAGES[(idx + dir + SUBTITLE_LANGUAGES.size) % SUBTITLE_LANGUAGES.size].first
-                    onUpdatePrefs { it.copy(subtitleLanguage = next) }
+                    onUpdatePrefs { it.copy(subtitleLanguage = next, autoSubtitles = true) }
                 },
                 modifier = Modifier.widthIn(max = 780.dp),
             )
@@ -375,12 +379,13 @@ internal fun TvSettingsScreen(
             languages = SUBTITLE_LANGUAGES,
             onSelect = { code ->
                 showLanguagePicker = false
-                onUpdatePrefs { it.copy(subtitleLanguage = code) }
+                onUpdatePrefs { it.copy(subtitleLanguage = code, autoSubtitles = true) }
             },
             onDismiss = { showLanguagePicker = false },
         )
     }
     }
+    BackHandler(enabled = showLanguagePicker) { showLanguagePicker = false }
 }
 
 @Composable

@@ -2,6 +2,7 @@
 
 package com.aliflix.tv.ui
 
+import androidx.activity.compose.BackHandler
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
@@ -167,4 +168,5 @@ fun TvMySpaceScreen(
             )
         }
     }
+    BackHandler(enabled = actionTarget != null) { actionTarget = null }
 }

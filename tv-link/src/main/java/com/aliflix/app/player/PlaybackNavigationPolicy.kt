@@ -106,6 +106,13 @@ object PlaybackNavigationPolicy {
         "clarity.ms",
         "hotjar.com",
         "mc.yandex.ru",
+        "cloud.umami.is",
+        "umommy.cyou",
+        "analytics.vixcloud.cc",
+        "a.wing.st",
+        "stats.bingr.ac",
+        "tagivi.com",
+        "spbgc.com",
     )
 
     private val nativePrepAssetHosts = setOf(
@@ -293,10 +300,17 @@ object PlaybackNavigationPolicy {
         val host = uri.cleanHost() ?: return false
         if (host.matchesAnySuffix(nativePrepTelemetryHosts)) return true
         if (host.matchesAnySuffix(nativePrepAssetHosts)) return true
+        val path = uri.rawPath.orEmpty().lowercase()
+        if (host == "db.hls.lol" && path.startsWith("/t/p/")) return true
+        if (host == "cdnjs.cloudflare.com" && path.contains("font-awesome")) return true
+        // Never block .jpg/.png/.webp by extension — some CDNs disguise HLS segments as images.
+        if (listOf(".css", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".svg", ".ico").any(path::endsWith)) {
+            return true
+        }
         val fetchDest = requestHeaders.entries
             .firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
             ?.value?.trim()?.lowercase()
-        fetchDest in setOf("image", "font", "manifest")
+        fetchDest in setOf("image", "font", "style", "manifest")
     }.getOrDefault(false)
 
     private fun URI.cleanHost(): String? = host?.lowercase()?.removePrefix("www.")

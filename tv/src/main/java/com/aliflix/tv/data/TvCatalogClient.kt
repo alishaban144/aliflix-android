@@ -2,7 +2,6 @@ package com.aliflix.tv.data
 
 import android.content.Context
 import android.util.AtomicFile
-import com.aliflix.app.player.SubtitleCue
 import com.aliflix.tv.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,15 +11,13 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
 
 /** Direct HTTPS client for Aliflix's Cloudflare Worker catalogue, instant search and subtitles. */
 class TvCatalogClient(private val context: Context) {
-    private val baseUrl = BuildConfig.RECOMMENDATION_AI_BASE_URL.trimEnd('/')
+    private val baseUrl = BuildConfig.CATALOG_BASE_URL.trimEnd('/')
     private val snapshotFile = AtomicFile(context.filesDir.resolve("tv-home-snapshot.json"))
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -155,46 +152,37 @@ class TvCatalogClient(private val context: Context) {
         language: String,
     ): List<TvSubtitleOption> = withContext(Dispatchers.IO) {
         if (tmdbId <= 0 || type !in setOf("movie", "tv")) return@withContext emptyList()
-        val langParam = language.trim().lowercase().take(2)
+        val langParam = subtitleLanguage(language)
         val url = buildString {
-            append("$baseUrl/v3/subtitles?mode=phone&type=$type&tmdbId=$tmdbId")
+            append("$baseUrl/v3/subtitles?type=$type&tmdbId=$tmdbId")
             if (type == "tv") append("&season=${season.coerceAtLeast(0)}&episode=${episode.coerceAtLeast(1)}")
             if (langParam.matches(Regex("[a-z]{2}"))) append("&language=${langParam.uppercase()}")
         }
         val json = JSONObject(get(url))
-        json.optJSONArray("tracks").mapObjects { o ->
+        val key = if (type == "tv") "tv:$tmdbId:s$season:e$episode" else "movie:$tmdbId"
+        if (json.optString("mediaKey", key) != key) return@withContext emptyList()
+        val tracks = json.optJSONArray("tracks").mapObjects { o ->
             val token = o.optString("downloadToken").trim()
             if (token.isEmpty()) return@mapObjects null
             TvSubtitleOption(
                 id = o.optString("id", token),
-                languageCode = o.optString("languageCode", "EN").uppercase(),
-                languageName = o.optString("languageName", "English"),
+                languageCode = subtitleLanguage(o.optString("languageCode")),
+                languageName = o.optString("languageName"),
                 releaseName = o.optString("releaseName"),
                 fileName = o.optString("fileName"),
                 hearingImpaired = o.optBoolean("hearingImpaired"),
                 downloadToken = token,
+                hashMatched = o.optBoolean("hashMatched"),
             )
-        }.distinctBy { it.downloadToken }.distinctBy { it.id }.sortedBy { opt ->
-            val name = "${opt.releaseName} ${opt.fileName}".lowercase()
-            val editionPenalty = when {
-                listOf("web-dl", "webdl", "webrip", "amzn", "nf", "dsnp").any { it in name } -> 0
-                listOf("bluray", "bdrip", "remux").any { it in name } -> 1
-                "hdtv" in name -> 3
-                else -> 2
-            }
-            editionPenalty * 2 + if (opt.hearingImpaired) 1 else 0
         }
+        tracks
     }
 
-    suspend fun downloadSubtitleVtt(option: TvSubtitleOption): String = withContext(Dispatchers.IO) {
-        val bytes = getBytes("$baseUrl/v3/subtitles/download/${URLEncoder.encode(option.downloadToken, "UTF-8")}")
-        val text = if (bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
-            extractSubtitleTextFromZip(bytes)
-        } else {
-            bytes.toString(Charsets.UTF_8)
+    suspend fun downloadSubtitleVtt(option: TvSubtitleOption, season: Int, episode: Int): String =
+        withContext(Dispatchers.IO) {
+            val bytes = getBytes("$baseUrl/v3/subtitles/download/${URLEncoder.encode(option.downloadToken, "UTF-8")}")
+            toWebVtt(subtitleText(bytes, option, season, episode))
         }
-        toWebVtt(text)
-    }
 
     suspend fun fetchSkipMarkers(imdbId: String, season: Int, episode: Int): List<TvSkipSegment> =
         withContext(Dispatchers.IO) {
@@ -269,20 +257,6 @@ class TvCatalogClient(private val context: Context) {
         return (0 until length()).mapNotNull { i -> optJSONObject(i)?.let(transform) }
     }
 
-    private fun extractSubtitleTextFromZip(bytes: ByteArray): String {
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-            var remaining = 20
-            while (remaining-- > 0) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.lowercase()
-                if (!entry.isDirectory && (name.endsWith(".srt") || name.endsWith(".vtt"))) {
-                    return zip.readLimited(2 * 1024 * 1024).toString(Charsets.UTF_8)
-                }
-            }
-        }
-        return ""
-    }
-
     companion object {
         fun toWebVtt(raw: String): String {
             val cleaned = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n").trim()
@@ -290,50 +264,6 @@ class TvCatalogClient(private val context: Context) {
             if (cleaned.startsWith("WEBVTT")) return cleaned
             val body = cleaned.replace(Regex("(\\d{2}:\\d{2}:\\d{2}),(\\d{3})"), "$1.$2")
             return "WEBVTT\n\n$body\n"
-        }
-
-        fun parseVttCues(vtt: String): List<SubtitleCue> {
-            val normalized = vtt.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n")
-            val timeRe = Regex("(\\d{2}:\\d{2}:\\d{2}[.,]\\d{3})\\s*-->\\s*(\\d{2}:\\d{2}:\\d{2}[.,]\\d{3})")
-            val cues = mutableListOf<SubtitleCue>()
-            val blocks = normalized.split(Regex("\n{2,}"))
-            for (block in blocks) {
-                val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                val tIdx = lines.indexOfFirst { timeRe.containsMatchIn(it) }
-                if (tIdx < 0) continue
-                val m = timeRe.find(lines[tIdx]) ?: continue
-                val s = parseTimeSec(m.groupValues[1])
-                val e = parseTimeSec(m.groupValues[2])
-                val text = lines.drop(tIdx + 1).joinToString("\n")
-                    .replace(Regex("<[^>]+>"), "").trim()
-                if (e > s && text.isNotEmpty()) cues += SubtitleCue(s, e, text)
-            }
-            return cues
-        }
-
-        fun cuesToVtt(cues: List<SubtitleCue>): String {
-            val sb = StringBuilder("WEBVTT\n\n")
-            for (c in cues) {
-                if (c.endSeconds <= c.startSeconds) continue
-                sb.append(formatTime(c.startSeconds)).append(" --> ").append(formatTime(c.endSeconds)).append('\n')
-                sb.append(c.text).append("\n\n")
-            }
-            return sb.toString()
-        }
-
-        private fun parseTimeSec(s: String): Double {
-            val parts = s.replace(',', '.').split(':')
-            if (parts.size != 3) return 0.0
-            return parts[0].toDouble() * 3600.0 + parts[1].toDouble() * 60.0 + parts[2].toDouble()
-        }
-
-        private fun formatTime(sec: Double): String {
-            val ms = (sec.coerceAtLeast(0.0) * 1000.0).toLong()
-            val h = ms / 3_600_000L
-            val m = (ms % 3_600_000L) / 60_000L
-            val s = (ms % 60_000L) / 1000L
-            val r = ms % 1000L
-            return "%02d:%02d:%02d.%03d".format(java.util.Locale.ROOT, h, m, s, r)
         }
     }
 }

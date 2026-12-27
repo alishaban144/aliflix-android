@@ -17,10 +17,10 @@ android {
         applicationId = "com.aliflix.tv"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "2.2.0"
+        versionCode = 7
+        versionName = "2.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "RECOMMENDATION_AI_BASE_URL", "\"$recommendationBaseUrl\"")
+        buildConfigField("String", "CATALOG_BASE_URL", "\"$recommendationBaseUrl\"")
     }
     buildFeatures {
         compose = true
@@ -76,7 +76,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.0")
     implementation("androidx.webkit:webkit:1.17.0")
     implementation("androidx.activity:activity:1.13.0")
-    listOf("exoplayer", "exoplayer-hls", "session", "ui").forEach {
+    listOf("exoplayer", "exoplayer-hls", "datasource-okhttp", "session", "ui").forEach {
         implementation("androidx.media3:media3-$it:1.11.0")
     }
     testImplementation("junit:junit:4.13.2")

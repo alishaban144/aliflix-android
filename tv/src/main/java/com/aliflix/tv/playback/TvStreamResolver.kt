@@ -9,11 +9,15 @@ import com.aliflix.tv.TvDeviceProfile
 import com.aliflix.tv.data.TvMedia
 import com.aliflix.tv.data.TvMediaType
 import com.aliflix.tv.data.fetch
+import com.aliflix.tv.data.fetchWithFinalUrl
+import com.aliflix.tv.data.readResponse
 import com.aliflix.tvlink.TvStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +28,8 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Base64
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal data class TvProviderCandidate(
     val label: String,
@@ -51,17 +56,29 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
     val moviepire = routes(EmbedFamily.MOVIEPIRE, "Moviepire", "https://moviepire.ru/",
         "https://moviepire.ru/watch/$id" + if (series) "?s=$s&e=$e" else "")
     val sevenRoutes = routes(EmbedFamily.SEVEN, "7Movies", seven, seven + direct)
-    return listOfNotNull(
-        arrowRoutes.firstOrNull { it.label.endsWith("VidCine") },
+    val tail = listOfNotNull(
         arrowRoutes.firstOrNull { it.label.endsWith("VidQueen") },
-        sevenRoutes.firstOrNull { it.label.endsWith("Cinezo") },
         sevenRoutes.firstOrNull { it.label.endsWith("VidQueen") },
-        moviepire.firstOrNull(),
+        sevenRoutes.firstOrNull { it.label.endsWith("Streamrip") },
+        moviepire.firstOrNull { it.label.endsWith("Cine") },
+        TvProviderCandidate("Movy", "https://www.movy.sx/$route?play=true", "https://www.movy.sx/"),
+    )
+    return listOfNotNull(
         TvProviderCandidate("Flixer", "https://flixer.gd/watch/$route", "https://flixer.gd/"),
         TvProviderCandidate("Atlantic", "https://atlantic.bz/embed/$route", "https://atlantic.bz/"),
-        arrowRoutes.firstOrNull(),
-        TvProviderCandidate("Movy", "https://www.movy.sx/$route?play=true", "https://www.movy.sx/"),
-    ).plus(arrowRoutes).plus(sevenRoutes).plus(moviepire).distinctBy { it.embedUrl }
+        moviepire.firstOrNull { it.label.endsWith("Mist") },
+        moviepire.firstOrNull { it.label.endsWith("Peach") },
+        moviepire.firstOrNull { it.label.endsWith("Nero") },
+        moviepire.firstOrNull { it.label.endsWith("Mistify") },
+        arrowRoutes.firstOrNull { it.label.endsWith("Cinezo") },
+        arrowRoutes.firstOrNull { it.label.endsWith("VidCine") },
+        sevenRoutes.firstOrNull { it.label.endsWith("Cinezo") },
+        sevenRoutes.firstOrNull { it.label.endsWith("Atlantic") },
+        moviepire.firstOrNull { it.label.endsWith("Vid") },
+    ).plus(arrowRoutes).plus(sevenRoutes).plus(moviepire)
+        .filterNot { candidate -> tail.any { it.embedUrl == candidate.embedUrl } }
+        .plus(tail)
+        .distinctBy { it.embedUrl }
 }
 
 internal fun isVideoPlaylist(raw: String): Boolean {
@@ -81,84 +98,283 @@ internal suspend fun <T> attemptOrNull(block: suspend () -> T): T? = try {
     null
 }
 
-internal fun firstHlsVariantUrl(masterUrl: String, playlistBody: String): String? {
-    val base = runCatching { URI(masterUrl) }.getOrNull() ?: return null
-    val lines = playlistBody.lineSequence().map { it.trim() }.toList()
+internal fun firstHlsVariantUrl(masterUrl: String, playlistBody: String): String? =
+    hlsVariantUrls(masterUrl, playlistBody).firstOrNull()
+
+private val streamInfBandwidthRegex = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+private val streamInfResolutionRegex = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+private val mediaUriAttrRegex = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+private val mapLineRegex = Regex("""^#EXT-X-MAP:.*URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+private val keyLineRegex = Regex("""^#EXT-X-KEY:.*METHOD=AES-128.*URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+private fun hlsVariantUrls(
+    masterUrl: String,
+    playlistBody: String,
+    preferLowBitrate: Boolean = false,
+): List<String> {
+    val base = runCatching { URI(masterUrl) }.getOrNull() ?: return emptyList()
+    data class Variant(val url: String, val bandwidth: Long, val height: Int)
+    val found = mutableListOf<Variant>()
+    var pendingBandwidth = Long.MAX_VALUE
+    var pendingHeight = 0
     var expectUri = false
-    for (line in lines) {
-        if (line.isEmpty()) continue
+    for (raw in playlistBody.lineSequence()) {
+        val line = raw.trim()
         if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
             expectUri = true
+            pendingBandwidth = streamInfBandwidthRegex.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: Long.MAX_VALUE
+            pendingHeight = streamInfResolutionRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             continue
         }
-        if (expectUri && !line.startsWith("#")) {
-            val resolved = runCatching { base.resolve(line).toString() }.getOrNull()
-            if (resolved != null && (resolved.startsWith("https://") || resolved.startsWith("http://"))) {
-                return resolved
-            }
-            expectUri = false
-        }
+        if (!expectUri || line.isEmpty() || line.startsWith("#")) continue
+        expectUri = false
+        val resolved = runCatching { base.resolve(line) }.getOrNull()
+            ?.takeIf { it.scheme in setOf("https", "http") && it.host != null && it.userInfo == null }
+            ?.toString() ?: continue
+        found += Variant(resolved, pendingBandwidth, pendingHeight)
     }
-    return null
+    val distinct = found.distinctBy { it.url }
+    val ordered = if (preferLowBitrate) {
+        distinct.sortedWith(
+            compareBy<Variant>(
+                { if (it.height in 1..720) 0 else 1 },
+                { it.bandwidth },
+            ),
+        )
+    } else {
+        distinct
+    }
+    return ordered.take(4).map { it.url }
 }
 
-internal suspend fun preProbeStreamWithClient(http: OkHttpClient, stream: TvStream): Boolean =
-    withContext(Dispatchers.IO) {
-        attemptOrNull {
-            val isMp4 = stream.mime == "video/mp4" || stream.url.substringBefore('?').endsWith(".mp4", true)
-            fun buildReq(url: String): Request {
-                val builder = Request.Builder().url(url)
-                    .header("User-Agent", stream.userAgent.ifBlank {
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
-                    })
-                if (stream.referer.isNotBlank()) {
-                    builder.header("Referer", stream.referer)
-                    runCatching { URI(stream.referer) }.getOrNull()?.let { ref ->
-                        if (ref.scheme != null && ref.rawAuthority != null) {
-                            builder.header("Origin", "${ref.scheme}://${ref.rawAuthority}")
+private fun defaultHlsAudioUrl(masterUrl: String, playlistBody: String): String? {
+    val base = runCatching { URI(masterUrl) }.getOrNull() ?: return null
+    val audioLines = playlistBody.lineSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("#EXT-X-MEDIA:", ignoreCase = true) && it.contains("TYPE=AUDIO", ignoreCase = true) }
+        .toList()
+    if (audioLines.isEmpty()) return null
+    val chosen = audioLines.firstOrNull { it.contains("DEFAULT=YES", ignoreCase = true) }
+        ?: audioLines.firstOrNull { it.contains("AUTOSELECT=YES", ignoreCase = true) }
+        ?: audioLines.first()
+    val rawUri = mediaUriAttrRegex.find(chosen)?.groupValues?.get(1) ?: return null
+    return runCatching { base.resolve(rawUri) }.getOrNull()
+        ?.takeIf { it.scheme in setOf("https", "http") && it.host != null && it.userInfo == null }
+        ?.toString()
+}
+
+private fun firstSegmentUrl(playlistUrl: String, playlistBody: String): String? {
+    val base = runCatching { URI(playlistUrl) }.getOrNull() ?: return null
+    val line = playlistBody.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+        ?: return null
+    return runCatching { base.resolve(line) }.getOrNull()
+        ?.takeIf { it.scheme in setOf("https", "http") && it.host != null && it.userInfo == null }
+        ?.toString()
+}
+
+private fun extractInitAndKeyUrls(playlistUrl: String, playlistBody: String): List<String> {
+    val base = runCatching { URI(playlistUrl) }.getOrNull() ?: return emptyList()
+    val out = mutableListOf<String>()
+    for (raw in playlistBody.lineSequence()) {
+        val line = raw.trim()
+        val match = mapLineRegex.find(line) ?: keyLineRegex.find(line) ?: continue
+        val resolved = runCatching { base.resolve(match.groupValues[1]) }.getOrNull()
+            ?.takeIf { it.scheme in setOf("https", "http") && it.host != null && it.userInfo == null }
+            ?.toString() ?: continue
+        out += resolved
+        if (out.size >= 2) break
+    }
+    return out.distinct()
+}
+
+internal suspend fun preProbeStreamWithClient(
+    http: OkHttpClient,
+    stream: TvStream,
+    cache: TvManifestCache? = null,
+    preferLowBitrateVariant: Boolean = false,
+): Boolean = withContext(Dispatchers.IO) {
+    attemptOrNull {
+        val isMp4 = stream.mime == "video/mp4" || stream.url.substringBefore('?').endsWith(".mp4", true)
+        val isCineJoy = stream.referer == CINEJOY_REFERER_URL
+        fun buildReq(url: String, rangeHeader: String? = null): Request {
+            val builder = Request.Builder().url(url)
+                .header("User-Agent", stream.userAgent.ifBlank {
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+                })
+            if (stream.referer.isNotBlank()) {
+                builder.header("Referer", stream.referer)
+                runCatching { URI(stream.referer) }.getOrNull()?.let { ref ->
+                    if (ref.scheme != null && ref.rawAuthority != null) {
+                        builder.header("Origin", "${ref.scheme}://${ref.rawAuthority}")
+                    }
+                }
+            }
+            if (stream.cookie.isNotBlank() && URI(url).host.equals(URI(stream.url).host, true)) {
+                builder.header("Cookie", stream.cookie)
+            }
+            if (rangeHeader != null) builder.header("Range", rangeHeader)
+            return builder.build()
+        }
+
+        suspend fun prefetchAux(playlistUrl: String, playlistBody: String): Boolean {
+            val auxUrls = extractInitAndKeyUrls(playlistUrl, playlistBody)
+            var verifiedInit = false
+            if (cache != null && auxUrls.isNotEmpty()) {
+                withTimeoutOrNull(1_200L) {
+                    coroutineScope {
+                        auxUrls.map { auxUrl ->
+                            async {
+                                attemptOrNull {
+                                    if (cache.get(auxUrl) == null) {
+                                        val (finalAux, auxBytes) = http.fetchWithFinalUrl(
+                                            buildReq(auxUrl),
+                                            limit = 512 * 1024,
+                                        )
+                                        cache.put(auxUrl, finalAux, auxBytes)
+                                    }
+                                    true
+                                } == true
+                            }
+                        }.awaitAll().any { it }
+                    }
+                }?.let { verifiedInit = it }
+            }
+            return verifiedInit
+        }
+
+        suspend fun verifyCineJoyFirstSegment(playlistUrl: String, playlistBody: String): Boolean {
+            if (!isCineJoy) return true
+            val seg = firstSegmentUrl(playlistUrl, playlistBody) ?: return false
+            return attemptOrNull {
+                withTimeoutOrNull(1_500L) {
+                    http.readResponse(buildReq(seg, rangeHeader = "bytes=0-63")) { response ->
+                        val type = response.header("Content-Type").orEmpty().lowercase()
+                        !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+                    }
+                } == true
+            } == true
+        }
+
+        if (isMp4) {
+            http.readResponse(buildReq(stream.url, rangeHeader = "bytes=0-1023")) { response ->
+                val type = response.header("Content-Type").orEmpty().lowercase()
+                !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+            }
+        } else {
+            val cachedMaster = cache?.get(stream.url)
+            val (finalUrl, bytes) = if (cachedMaster != null) {
+                cachedMaster.finalUrl to cachedMaster.bytes
+            } else {
+                val fetched = http.fetchWithFinalUrl(buildReq(stream.url), limit = 512 * 1024)
+                cache?.put(stream.url, fetched.first, fetched.second, "application/vnd.apple.mpegurl")
+                fetched
+            }
+            val trimmed = bytes.toString(Charsets.UTF_8).trimStart()
+            if (!trimmed.startsWith("#EXTM3U")) return@attemptOrNull false
+            if (trimmed.contains("#EXTINF:")) {
+                val verifiedInit = prefetchAux(finalUrl, trimmed)
+                return@attemptOrNull if (isCineJoy && !verifiedInit) {
+                    verifyCineJoyFirstSegment(finalUrl, trimmed)
+                } else {
+                    true
+                }
+            }
+            val variants = hlsVariantUrls(finalUrl, trimmed, preferLowBitrate = preferLowBitrateVariant)
+            if (variants.isEmpty()) return@attemptOrNull false
+            val audioUrl = defaultHlsAudioUrl(finalUrl, trimmed)
+            coroutineScope {
+                val audioJob = if (audioUrl != null && cache != null) {
+                    async {
+                        attemptOrNull {
+                            val (finalAudio, audioBytes) = http.fetchWithFinalUrl(buildReq(audioUrl), limit = 256 * 1024)
+                            val audioText = audioBytes.toString(Charsets.UTF_8).trimStart()
+                            if (audioText.startsWith("#EXTM3U")) {
+                                cache.put(audioUrl, finalAudio, audioBytes, "application/vnd.apple.mpegurl")
+                                prefetchAux(finalAudio, audioText)
+                            }
+                        }
+                    }
+                } else null
+
+                suspend fun probeVariant(variant: String): Boolean {
+                    val fetched = attemptOrNull {
+                        val (finalVar, varBytes) = http.fetchWithFinalUrl(buildReq(variant), limit = 256 * 1024)
+                        val body = varBytes.toString(Charsets.UTF_8).trimStart()
+                        if (!body.startsWith("#EXTM3U") || !body.contains("#EXTINF:")) return@attemptOrNull null
+                        cache?.put(variant, finalVar, varBytes, "application/vnd.apple.mpegurl")
+                        finalVar to body
+                    } ?: return false
+                    val verifiedInit = prefetchAux(fetched.first, fetched.second)
+                    return if (isCineJoy && !verifiedInit) {
+                        verifyCineJoyFirstSegment(fetched.first, fetched.second)
+                    } else {
+                        true
+                    }
+                }
+
+                val checks = variants.take(2).map { variant -> async { probeVariant(variant) } }
+                val remaining = checks.toMutableList()
+                var ok = false
+                while (remaining.isNotEmpty() && !ok) {
+                    val first = remaining.removeAt(0)
+                    if (first.isCompleted) {
+                        ok = first.await()
+                    } else {
+                        ok = kotlinx.coroutines.selects.select {
+                            first.onAwait { it }
+                            remaining.forEach { d -> d.onAwait { it } }
+                        }
+                        if (!ok) {
+                            val done = remaining.filter { it.isCompleted }
+                            remaining.removeAll(done)
+                            if (remaining.isNotEmpty() && !first.isCompleted) remaining.add(first)
                         }
                     }
                 }
-                if (stream.cookie.isNotBlank()) builder.header("Cookie", stream.cookie)
-                if (isMp4) builder.header("Range", "bytes=0-1023")
-                return builder.build()
-            }
-            if (isMp4) {
-                http.newCall(buildReq(stream.url)).execute().use { resp ->
-                    val type = resp.header("Content-Type").orEmpty().lowercase()
-                    resp.code in 200..299 && !type.contains("text/html")
+                if (ok) {
+                    checks.forEach { it.cancel() }
+                    audioJob?.let { withTimeoutOrNull(450L) { it.await() }; it.cancel() }
+                    true
+                } else {
+                    val tailOk = variants.drop(2).any { variant -> probeVariant(variant) }
+                    audioJob?.cancel()
+                    tailOk
                 }
-            } else {
-                val body = http.fetch(buildReq(stream.url), limit = 512 * 1024).toString(Charsets.UTF_8)
-                val trimmed = body.trimStart()
-                if (!trimmed.startsWith("#EXTM3U")) return@attemptOrNull false
-                if (trimmed.contains("#EXTINF:")) return@attemptOrNull true
-                if (!trimmed.contains("#EXT-X-STREAM-INF:")) return@attemptOrNull false
-                val variantUrl = firstHlsVariantUrl(stream.url, trimmed) ?: return@attemptOrNull false
-                val variantBody = http.fetch(buildReq(variantUrl), limit = 256 * 1024).toString(Charsets.UTF_8)
-                val variantTrimmed = variantBody.trimStart()
-                variantTrimmed.startsWith("#EXTM3U") && variantTrimmed.contains("#EXTINF:")
             }
-        } == true
-    }
+        }
+    } == true
+}
+
+private const val CINEJOY_REFERER_URL = "https://cinejoy.pk/"
 
 class TvStreamResolver(private val context: Activity) {
     private val web = TvWebResolver(context)
     private val profile by lazy { TvDeviceProfile.get(context) }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val http = TvPlaybackHttp.client
+    private val cineJoyHttp = TvPlaybackHttp.cineJoyClient
     private val directCatalogs = TvDirectCatalogs(http)
     private val webGate by lazy { Semaphore(profile.webViewConcurrency) }
+    private val preparingState = MutableStateFlow(false)
     @Volatile private var lastSuccess = ""
     @Volatile private var cachedCineJoyServers: Pair<Long, List<String>>? = null
 
     init {
         TvProviderHealth.initialize(context)
+    }
+
+    fun setPreparing(active: Boolean) {
+        preparingState.value = active
+    }
+
+    fun prewarmWebView() {
+        web.prewarm()
+    }
+
+    fun clearCaches() {
+        TvManifestCache.shared.clear()
+        web.clearPrewarmed()
     }
 
     fun record(label: String, success: Boolean, elapsedMs: Long = 1_500L, embedUrl: String = "", titleKey: String = "") {
@@ -173,11 +389,10 @@ class TvStreamResolver(private val context: Activity) {
     private fun rank(label: String, preferred: String?, embedUrl: String = "", titleKey: String = ""): Long =
         TvProviderHealth.store.rankScore(label, preferred, lastSuccess, embedUrl, titleKey)
 
-    /** Fast HTTP pre-probe verifying a candidate stream (and HLS variant playlist) is live before ExoPlayer touches it. */
-    internal suspend fun preProbeStream(stream: TvStream): Boolean = preProbeStreamWithClient(http, stream)
+    internal suspend fun preProbeStream(stream: TvStream, preferLowBitrate: Boolean = false): Boolean =
+        preProbeStreamWithClient(http, stream, cache = TvManifestCache.shared, preferLowBitrateVariant = preferLowBitrate)
 
-    // Race pure-HTTP catalogs immediately alongside bounded WebView embeds.
-    // Every emitted stream has already passed live HTTP pre-probing.
+    // Only the player can establish success. Discovery hits are provisional.
     fun candidates(
         media: TvMedia,
         season: Int,
@@ -187,21 +402,112 @@ class TvStreamResolver(private val context: Activity) {
         excluded: Set<String>,
         enrichMedia: (suspend (TvMedia) -> TvMedia)? = null,
     ): Flow<Pair<String, TvStream>> = channelFlow {
-        val resolvedMedia = if ((media.year.isBlank() || media.imdbId.isBlank()) && enrichMedia != null) {
-            attemptOrNull { withTimeoutOrNull(1_500L) { enrichMedia(media) } } ?: media
-        } else media
-        val titleKey = resolvedMedia.key
-        val extraWebEmbeds = ChannelEmbedsQueue()
+        val titleKey = if (media.type == TvMediaType.TV) "${media.key}:s$season:e$episode" else media.key
+        val preferLow = lowQuality || profile.isConstrainedTv
+        val emittedAny = AtomicBoolean(false)
+        val originalAudioHit = CompletableDeferred<Unit>()
+        val fastPhaseDone = CompletableDeferred<Unit>()
+        val punkflixMissed = AtomicBoolean(false)
+        val fastCount = (if ("Punkflix" !in excluded) 1 else 0) + (if ("VixSrc" !in excluded) 1 else 0)
+        val fastRemaining = AtomicInteger(fastCount)
+        if (fastCount == 0) fastPhaseDone.complete(Unit)
 
-        // 1. Filmo direct HTTP (Movies — zero WebView, fast VOE HLS/MP4!)
-        if (resolvedMedia.type == TvMediaType.MOVIE && "Filmo" !in excluded) {
+        fun finishFastProvider() {
+            if (fastRemaining.decrementAndGet() <= 0) {
+                fastPhaseDone.complete(Unit)
+            }
+        }
+
+        suspend fun awaitWebViewSlotReady() {
+            withTimeoutOrNull(1_400L) { fastPhaseDone.await() }
+            preparingState.first { !it }
+            if (emittedAny.get()) {
+                delay(300L)
+                preparingState.first { !it }
+            }
+        }
+
+        // TMDB routes already have their identity. Only metadata-dependent
+        // lookups should wait for enrichment.
+        val metadata = async(Dispatchers.IO) {
+            if ((media.year.isBlank() || media.imdbId.isBlank()) && enrichMedia != null) {
+                attemptOrNull { withTimeoutOrNull(1_500L) { enrichMedia(media) } } ?: media
+            } else media
+        }
+
+        // PHASE 1A: Punkflix pure-HTTP direct HLS (~100-300ms, zero WebView!)
+        if ("Punkflix" !in excluded) {
+            launch(Dispatchers.IO) {
+                try {
+                    val started = SystemClock.elapsedRealtime()
+                    val hit = attemptOrNull {
+                        withTimeoutOrNull(4_500L) { directCatalogs.resolvePunkflix(media, season, episode) }
+                    }
+                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        if (!hit.matchesOriginalAudio) {
+                            withTimeoutOrNull(650L) { originalAudioHit.await() }
+                        } else {
+                            originalAudioHit.complete(Unit)
+                        }
+                        emittedAny.set(true)
+                        android.util.Log.i("AliflixTvResolve", "Punkflix OK ${elapsed}ms origAudio=${hit.matchesOriginalAudio}")
+                        send("Punkflix" to hit.stream)
+                    } else {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        punkflixMissed.set(true)
+                        android.util.Log.i("AliflixTvResolve", "Punkflix MISS ${elapsed}ms")
+                    }
+                } finally {
+                    finishFastProvider()
+                }
+            }
+        }
+
+        // PHASE 1B: VixSrc pure-HTTP direct HLS (~550-800ms, multi-bitrate 480p/720p + multi-audio!)
+        if ("VixSrc" !in excluded) {
+            launch(Dispatchers.IO) {
+                try {
+                    val started = SystemClock.elapsedRealtime()
+                    val hit = attemptOrNull {
+                        withTimeoutOrNull(5_000L) {
+                            directCatalogs.resolveVixSrc(media, season, episode, TvManifestCache.shared)
+                        }
+                    }
+                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        if (hit.matchesOriginalAudio) {
+                            originalAudioHit.complete(Unit)
+                            emittedAny.set(true)
+                            android.util.Log.i("AliflixTvResolve", "VixSrc OK ${elapsed}ms origAudio=true")
+                            send("VixSrc" to hit.stream)
+                        } else {
+                            delay(2_200L)
+                            if (!emittedAny.get()) {
+                                emittedAny.set(true)
+                                android.util.Log.i("AliflixTvResolve", "VixSrc OK ${elapsed}ms origAudio=false")
+                                send("VixSrc" to hit.stream)
+                            }
+                        }
+                    } else {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        android.util.Log.i("AliflixTvResolve", "VixSrc MISS ${elapsed}ms")
+                    }
+                } finally {
+                    finishFastProvider()
+                }
+            }
+        }
+
+        // PHASE 1C: Filmo direct HTTP (Movies — zero WebView, fast VOE HLS/MP4!)
+        if (media.type == TvMediaType.MOVIE && "Filmo" !in excluded) {
             launch(Dispatchers.IO) {
                 val started = SystemClock.elapsedRealtime()
-                val stream = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveFilmo(resolvedMedia) } }
+                val stream = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveFilmo(metadata.await()) } }
                 val elapsed = SystemClock.elapsedRealtime() - started
-                if (stream != null && preProbeStream(stream)) {
+                if (stream != null && preProbeStream(stream, preferLowBitrate = preferLow)) {
+                    emittedAny.set(true)
                     android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms")
-                    record("Filmo", true, elapsed, titleKey = titleKey)
                     send("Filmo" to stream)
                 } else {
                     android.util.Log.i("AliflixTvResolve", "Filmo MISS ${elapsed}ms")
@@ -210,22 +516,29 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
-        // 2. AniWorld & Miruro direct HTTP (Japanese Anime TV)
-        if (resolvedMedia.isJapaneseAnimeTv()) {
+        // PHASE 1D: AniWorld direct HTTP & Miruro fallback (Japanese Anime TV)
+        if (media.isJapaneseAnimeTv()) {
             if ("AniWorld" !in excluded) {
                 launch(Dispatchers.IO) {
                     val started = SystemClock.elapsedRealtime()
                     val (directStream, fallbackEmbed) = attemptOrNull {
-                        withTimeoutOrNull(10_000L) { directCatalogs.resolveAniWorld(resolvedMedia, season, episode) }
+                        withTimeoutOrNull(10_000L) { directCatalogs.resolveAniWorld(metadata.await(), season, episode) }
                     } ?: (null to null)
                     val elapsed = SystemClock.elapsedRealtime() - started
-                    if (directStream != null && preProbeStream(directStream)) {
+                    if (directStream != null && preProbeStream(directStream, preferLowBitrate = preferLow)) {
+                        emittedAny.set(true)
                         android.util.Log.i("AliflixTvResolve", "AniWorld OK ${elapsed}ms")
-                        record("AniWorld", true, elapsed, titleKey = titleKey)
                         send("AniWorld" to directStream)
                     } else if (fallbackEmbed != null && fallbackEmbed.label !in excluded) {
                         android.util.Log.i("AliflixTvResolve", "AniWorld EMBED ${elapsed}ms")
-                        extraWebEmbeds.enqueue(fallbackEmbed)
+                        awaitWebViewSlotReady()
+                        webGate.withPermit {
+                            val hit = attemptOrNull { web.resolve(listOf(fallbackEmbed), 6_500L) { preProbeStream(it, preferLow) } }
+                            if (hit != null) {
+                                emittedAny.set(true)
+                                send(hit)
+                            }
+                        }
                     } else {
                         android.util.Log.i("AliflixTvResolve", "AniWorld MISS ${elapsed}ms")
                         record("AniWorld", false, titleKey = titleKey)
@@ -234,15 +547,16 @@ class TvStreamResolver(private val context: Activity) {
             }
             if ("Miruro" !in excluded) {
                 launch(Dispatchers.IO) {
-                    val miruro = attemptOrNull { withTimeoutOrNull(7_000L) { directCatalogs.resolveMiruroEmbed(resolvedMedia, episode) } }
+                    val miruro = attemptOrNull { withTimeoutOrNull(7_000L) { directCatalogs.resolveMiruroEmbed(media, episode) } }
                     if (miruro != null && miruro.label !in excluded) {
+                        awaitWebViewSlotReady()
                         webGate.withPermit {
                             val started = SystemClock.elapsedRealtime()
-                            val hit = attemptOrNull { web.resolve(listOf(miruro), 8_500L, ::preProbeStream) }
+                            val hit = attemptOrNull { web.resolve(listOf(miruro), 6_500L) { preProbeStream(it, preferLow) } }
                             val elapsed = SystemClock.elapsedRealtime() - started
                             if (hit != null) {
+                                emittedAny.set(true)
                                 android.util.Log.i("AliflixTvResolve", "${hit.first} OK ${elapsed}ms")
-                                record(hit.first, true, elapsed, miruro.embedUrl, titleKey)
                                 send(hit)
                             } else {
                                 android.util.Log.i("AliflixTvResolve", "Miruro MISS ${elapsed}ms")
@@ -254,20 +568,21 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
-        // 3. HiMovies / CineGo direct HTTP lookup (Indian titles)
-        if (resolvedMedia.isIndianTitle()) {
+        // PHASE 2A: HiMovies / CineGo direct HTTP lookup (Indian titles)
+        if (media.isIndianTitle()) {
             launch(Dispatchers.IO) {
-                val indian = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveIndianEmbeds(resolvedMedia, season, episode) } }
+                val indian = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveIndianEmbeds(metadata.await(), season, episode) } }
                     .orEmpty().filterNot { it.label in excluded }
                 for (cand in indian.take(3)) {
                     launch {
+                        awaitWebViewSlotReady()
                         webGate.withPermit {
                             val started = SystemClock.elapsedRealtime()
-                            val hit = attemptOrNull { web.resolve(listOf(cand), 7_000L, ::preProbeStream) }
+                            val hit = attemptOrNull { web.resolve(listOf(cand), 6_500L) { preProbeStream(it, preferLow) } }
                             val elapsed = SystemClock.elapsedRealtime() - started
                             if (hit != null) {
+                                emittedAny.set(true)
                                 android.util.Log.i("AliflixTvResolve", "${hit.first} OK ${elapsed}ms")
-                                record(hit.first, true, elapsed, cand.embedUrl, titleKey)
                                 send(hit)
                             } else {
                                 android.util.Log.i("AliflixTvResolve", "${cand.label} MISS ${elapsed}ms")
@@ -279,118 +594,118 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
-        // 4. CineJoy pure-HTTP encrypted API (top 6 ranked servers, zero WebView!)
+        // PHASE 1E/2B: CineJoy serialized (Semaphore(1)) so enc-dec.app is never throttled.
         launch(Dispatchers.IO) {
-            val capacity = if (profile.isConstrainedTv) 2 else 3
-            val gate = Semaphore(capacity)
+            withTimeoutOrNull(900L) { fastPhaseDone.await() }
+            if (emittedAny.get()) {
+                preparingState.first { !it }
+                delay(400L)
+            }
+            val gate = Semaphore(1)
             val requested = mutableSetOf<String>()
             fun orderedServers(names: List<String>) = names.distinct()
                 .filterNot { "CineJoy / $it" in excluded }
-                .sortedWith(
-                    compareBy<String>(
-                        { rank("CineJoy / $it", preferredProvider, titleKey = titleKey) },
-                        { if (it == "Lisbon" || it == "Light") 0 else 1 },
-                    ),
-                )
+                .sortedBy { rank("CineJoy / $it", preferredProvider, titleKey = titleKey) }
             fun enqueue(servers: List<String>) {
                 for (server in servers.take(6)) {
                     if (!requested.add(server)) continue
                     val label = "CineJoy / $server"
                     launch {
                         gate.withPermit {
+                            preparingState.first { !it }
                             val started = SystemClock.elapsedRealtime()
                             val stream = attemptOrNull {
-                                withTimeoutOrNull(8_500L) { resolveCineJoyServer(resolvedMedia, season, episode, server, lowQuality) }
+                                withTimeoutOrNull(14_000L) { resolveCineJoyServer(media, season, episode, server, lowQuality) }
                             }
                             val elapsed = SystemClock.elapsedRealtime() - started
-                            if (stream == null) {
+                            if (stream == null || !preProbeStream(stream, preferLowBitrate = preferLow)) {
                                 android.util.Log.i("AliflixTvResolve", "$label MISS ${elapsed}ms")
                                 record(label, false, titleKey = titleKey)
                             } else {
+                                emittedAny.set(true)
                                 android.util.Log.i("AliflixTvResolve", "$label OK ${elapsed}ms")
-                                record(label, true, elapsed, titleKey = titleKey)
                                 send(label to stream)
                             }
                         }
                     }
                 }
             }
-            val known = cachedCineJoyServers?.second.orEmpty() + CINEJOY_FALLBACK_SERVERS
+            val known = CINEJOY_FALLBACK_SERVERS + cachedCineJoyServers?.second.orEmpty()
             enqueue(orderedServers(known))
-            val live = withTimeoutOrNull(1_600L) { fetchCineJoyServers() }.orEmpty()
+            val live = withTimeoutOrNull(2_000L) { fetchCineJoyServers() }.orEmpty()
             if (live.isNotEmpty()) enqueue(orderedServers(live + known))
         }
 
-        // 5. Bounded WebView embeds (2 same-parent iframes share 1 WebView process; 1 active WebView on constrained TVs)
-        val ordered = tvRoutes(resolvedMedia, season, episode)
+        // PHASE 2C: WebView fallback queue — NEVER spawns Chromium while Phase 1 runs or Media3 prepares.
+        val queueLock = Any()
+        val queue = tvRoutes(media, season, episode)
             .filterNot { it.label in excluded }
             .sortedBy { rank(it.label, preferredProvider, it.embedUrl, titleKey) }
-        val queue = ordered.toMutableList()
-        val maxBatch = 2
-        var index = 0
-        while (queue.isNotEmpty()) {
-            val first = queue.removeAt(0)
-            val pair = if (maxBatch >= 2) {
-                first.parentUrl?.let { parent -> queue.firstOrNull { it.parentUrl == parent } }
-            } else null
-            if (pair != null) queue.remove(pair)
-            val batch = listOfNotNull(first, pair)
-            val slot = index++
-            launch {
-                // Tiny staggered head start for pure-HTTP sources while preserving FIFO priority order.
-                delay(150L + slot * 45L)
-                webGate.withPermit {
-                    val started = SystemClock.elapsedRealtime()
-                    val stream = attemptOrNull {
-                        web.resolve(batch, if (slot < 3) 6_000L else 5_000L, ::preProbeStream)
-                    }
-                    val elapsed = SystemClock.elapsedRealtime() - started
-                    if (stream == null) {
-                        android.util.Log.i("AliflixTvResolve", "${batch.joinToString("+") { it.label }} MISS ${elapsed}ms")
-                        batch.forEach { record(it.label, false, embedUrl = it.embedUrl, titleKey = titleKey) }
-                    } else {
-                        android.util.Log.i("AliflixTvResolve", "${stream.first} OK ${elapsed}ms")
-                        val winnerCand = batch.firstOrNull { it.label == stream.first } ?: first
-                        record(stream.first, true, elapsed, winnerCand.embedUrl, titleKey)
-                        send(stream)
-                    }
+            .toMutableList()
+        val discovery = async(Dispatchers.IO) {
+            attemptOrNull {
+                withTimeoutOrNull(8_000L) { directCatalogs.resolveRamoflix(media, season, episode) }
+            }.orEmpty().filterNot { it.label in excluded }
+                .take(3)
+        }
+        var addedMirrors = false
+        var slot = 0
+        fun injectMirrors(mirrors: List<TvProviderCandidate>) = synchronized(queueLock) {
+            if (!addedMirrors) {
+                addedMirrors = true
+                val prioritized = if (punkflixMissed.get()) {
+                    mirrors.sortedBy { if ("embed.vidrift.net" in it.embedUrl) 1 else 0 }
+                } else {
+                    mirrors
                 }
+                queue.addAll(0, prioritized)
             }
         }
-
-        // Drain any late AniWorld embed fallback.
-        launch {
-            for (cand in extraWebEmbeds.receiveAll()) {
-                webGate.withPermit {
+        repeat(profile.webViewConcurrency) { worker ->
+            launch {
+                awaitWebViewSlotReady()
+                if (worker == 1) {
+                    val mirrors = withTimeoutOrNull(1_200L) { discovery.await() }
+                    if (mirrors != null) injectMirrors(mirrors)
+                } else if (worker > 1) {
+                    delay(90L * worker)
+                }
+                while (isActive) {
+                    awaitWebViewSlotReady()
+                    val shouldWaitForDiscovery = synchronized(queueLock) {
+                        !addedMirrors && (discovery.isCompleted || queue.isEmpty())
+                    }
+                    if (shouldWaitForDiscovery) {
+                        injectMirrors(discovery.await())
+                    }
+                    val (first, currentSlot) = synchronized(queueLock) {
+                        val item = queue.removeFirstOrNull() ?: return@synchronized null
+                        item to slot++
+                    } ?: break
+                    val batch = listOf(first)
+                    val timeout = when {
+                        first.label == "Flixer" -> 9_000L
+                        currentSlot < 4 -> 6_500L
+                        else -> 5_000L
+                    }
                     val started = SystemClock.elapsedRealtime()
-                    val hit = attemptOrNull { web.resolve(listOf(cand), 8_500L, ::preProbeStream) }
+                    val hit = webGate.withPermit {
+                        preparingState.first { !it }
+                        attemptOrNull { web.resolve(batch, timeout) { preProbeStream(it, preferLow) } }
+                    }
                     val elapsed = SystemClock.elapsedRealtime() - started
-                    if (hit != null) {
-                        android.util.Log.i("AliflixTvResolve", "${hit.first} OK ${elapsed}ms")
-                        record(hit.first, true, elapsed, cand.embedUrl, titleKey)
-                        send(hit)
+                    if (hit == null) {
+                        android.util.Log.i("AliflixTvResolve", "${first.label} MISS ${elapsed}ms")
+                        record(first.label, false, embedUrl = first.embedUrl, titleKey = titleKey)
                     } else {
-                        android.util.Log.i("AliflixTvResolve", "${cand.label} MISS ${elapsed}ms")
-                        record(cand.label, false, embedUrl = cand.embedUrl, titleKey = titleKey)
+                        emittedAny.set(true)
+                        android.util.Log.i("AliflixTvResolve", "${hit.first} OK ${elapsed}ms")
+                        send(hit)
                     }
                 }
             }
         }
     }.buffer(2)
-
-    private class ChannelEmbedsQueue {
-        private val ch = kotlinx.coroutines.channels.Channel<TvProviderCandidate>(capacity = 4)
-        fun enqueue(c: TvProviderCandidate) { ch.trySend(c) }
-        suspend fun receiveAll(): List<TvProviderCandidate> {
-            delay(4_500L)
-            val list = mutableListOf<TvProviderCandidate>()
-            while (true) {
-                val item = ch.tryReceive().getOrNull() ?: break
-                list += item
-            }
-            return list
-        }
-    }
 
     private suspend fun fetchCineJoyServers(): List<String> {
         cachedCineJoyServers?.takeIf { System.nanoTime() - it.first < 300_000_000_000L }?.let { return it.second }
@@ -434,7 +749,7 @@ class TvStreamResolver(private val context: Activity) {
             .header("Origin", CINEJOY_REFERER.trimEnd('/'))
             .header("User-Agent", CINEJOY_UA)
             .build()
-        val encrypted = http.fetch(gReq)
+        val encrypted = cineJoyHttp.fetch(gReq)
         val decBody = JSONObject().put("text", Base64.getUrlEncoder().withoutPadding().encodeToString(encrypted))
             .put("state", stateObj).toString()
         val decReq = Request.Builder().url(CINEJOY_DEC)
@@ -443,7 +758,7 @@ class TvStreamResolver(private val context: Activity) {
             .header("Origin", CINEJOY_REFERER.trimEnd('/'))
             .header("User-Agent", CINEJOY_UA)
             .build()
-        val decJson = JSONObject(http.fetch(decReq).toString(Charsets.UTF_8))
+        val decJson = JSONObject(cineJoyHttp.fetch(decReq).toString(Charsets.UTF_8))
         if (decJson.optInt("status") != 200) return null
         val streams = decJson.optJSONObject("result")?.optJSONObject("data")?.optJSONArray("stream") ?: return null
         for (i in 0 until streams.length()) {
@@ -454,6 +769,7 @@ class TvStreamResolver(private val context: Activity) {
             if (!playlistUrl.startsWith("https://") && !playlistUrl.startsWith("http://")) continue
             val body = httpGetText(playlistUrl) ?: continue
             if (!body.trimStart().startsWith("#EXTM3U")) continue
+            TvManifestCache.shared.put(playlistUrl, playlistUrl, body.toByteArray(Charsets.UTF_8), "application/vnd.apple.mpegurl")
             val manifest = runCatching { CineJoyHlsProbe.master(playlistUrl, body) }.getOrNull()
             val hasVariants = manifest != null && manifest.video.isNotEmpty()
             val hasSegments = body.lineSequence().any { it.startsWith("#EXTINF:") }
@@ -477,7 +793,7 @@ class TvStreamResolver(private val context: Activity) {
             .header("Origin", CINEJOY_REFERER.trimEnd('/'))
             .header("User-Agent", CINEJOY_UA)
             .build()
-        http.fetch(req).toString(Charsets.UTF_8)
+        cineJoyHttp.fetch(req).toString(Charsets.UTF_8)
     }
 
     private fun base64UrlDecode(raw: String): ByteArray {
@@ -488,12 +804,12 @@ class TvStreamResolver(private val context: Activity) {
     }
 
     private companion object {
-        const val CINEJOY_REFERER = "https://cinejoy.pk/"
+        const val CINEJOY_REFERER = CINEJOY_REFERER_URL
         const val CINEJOY_API = "https://api.wing.st"
         const val CINEJOY_ENC = "https://enc-dec.app/api/enc-cinejoy"
         const val CINEJOY_DEC = "https://enc-dec.app/api/dec-cinejoy"
         const val CINEJOY_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
-        val CINEJOY_FALLBACK_SERVERS = listOf("Light", "Lisbon", "Nebula", "Sirius", "Polaris")
+        val CINEJOY_FALLBACK_SERVERS = listOf("Solara", "Nebula", "Light", "Lisbon", "Sirius", "Polaris")
     }
 }

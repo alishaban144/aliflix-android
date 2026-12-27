@@ -180,6 +180,7 @@ fun TvHomeScreen(
     listState: LazyListState,
     navFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
+    onWarmPlayback: (TvMedia) -> Unit,
     onPlay: (TvMedia) -> Unit,
     onOpenDetail: (TvMedia) -> Unit,
     onToggleMyList: (TvMedia) -> Unit,
@@ -325,6 +326,7 @@ fun TvHomeScreen(
                         navFocusRequester = navFocusRequester,
                         contentFocusRequester = contentFocusRequester,
                         onFilterChange = { filter = it },
+                        onWarmPlayback = onWarmPlayback,
                         onPlay = onPlay,
                         onOpenDetail = onOpenDetail,
                         onToggleMyList = onToggleMyList,
@@ -460,6 +462,7 @@ private fun TvHeroHeader(
     navFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
     onFilterChange: (String) -> Unit,
+    onWarmPlayback: (TvMedia) -> Unit,
     onPlay: (TvMedia) -> Unit,
     onOpenDetail: (TvMedia) -> Unit,
     onToggleMyList: (TvMedia) -> Unit,
@@ -501,12 +504,15 @@ private fun TvHeroHeader(
                 .focusProperties { up = navFocusRequester },
         ) {
             TvActionButton(
-                label = if (hasResume) {
-                    if (hero.type == TvMediaType.TV && prog.season > 0 && prog.episode > 0) "Resume S${prog.season} E${prog.episode}"
-                    else "Resume"
-                } else "Play",
+                label = when {
+                    hero.type == TvMediaType.TV && prog != null && prog.season > 0 && prog.episode > 0 ->
+                        "${if (hasResume) "Resume" else "Play"} S${prog.season} E${prog.episode}"
+                    hasResume -> "Resume"
+                    else -> "Play"
+                },
                 icon = Icons.Rounded.PlayArrow,
                 primary = true,
+                onFocused = { onWarmPlayback(hero) },
                 onClick = { onPlay(hero) },
                 modifier = Modifier.focusRequester(contentFocusRequester),
             )

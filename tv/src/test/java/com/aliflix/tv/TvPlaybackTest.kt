@@ -1,6 +1,9 @@
 package com.aliflix.tv
 
 import com.aliflix.app.player.applyCaptionDirectionText
+import com.aliflix.app.player.SpeechWindow
+import com.aliflix.app.player.SubtitleCue
+import com.aliflix.app.player.SPEECH_HZ
 import com.aliflix.tv.data.*
 import com.aliflix.tv.playback.*
 import com.aliflix.tv.ui.SUBTITLE_OPACITIES
@@ -21,12 +24,187 @@ import org.jsoup.Jsoup
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipOutputStream
+import java.util.zip.ZipEntry
 import java.net.ServerSocket
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class TvPlaybackTest {
+    @Test fun automaticAlignmentUsesIndependentDialogueAndRejectsSilence() {
+        val rng = kotlin.random.Random(93)
+        var time = 0.0
+        val cues = List(280) {
+            time += .45 + rng.nextDouble() * 2.4
+            val start = time
+            time += .5 + rng.nextDouble() * 1.8
+            SubtitleCue(start, time, "مرحبا بالعالم")
+        }
+        fun window(start: Double, shift: Double, rate: Double = 1.0): SpeechWindow =
+            SpeechWindow(start, DoubleArray(20 * SPEECH_HZ) { sample ->
+                val t = (start + sample.toDouble() / SPEECH_HZ - shift) / rate
+                if (cues.any { t >= it.startSeconds && t < it.endSeconds }) 1.0 else 0.0
+            })
+        val starts = listOf(50.0, 100.0, 180.0, 240.0, 320.0, 420.0)
+        val windows = starts.map { window(it, 4.2) }
+        val correction = requireNotNull(TvStandaloneSubtitleSync.match(cues, windows, 900_000L))
+        assertEquals(4.2, correction.offset, .20)
+        assertEquals(1.0, correction.rate, .0001)
+        val drift = requireNotNull(TvStandaloneSubtitleSync.match(cues, starts.map { window(it, -2.0, 25.0 / 24.0) }, 900_000L))
+        assertEquals(25.0 / 24.0, drift.rate, .001)
+        assertNull(TvStandaloneSubtitleSync.match(cues, listOf(SpeechWindow(0.0, DoubleArray(3000))), 900_000L))
+        assertNull(TvStandaloneSubtitleSync.match(cues, listOf(SpeechWindow(20.0, window(20.0, 5.0).speech.copyOf(300))), 900_000L))
+    }
+
+    @Test fun replayIsSingleUseAndScopedToExactEpisodeQualityAndExpiry() {
+        var time = 0L
+        val cache = TvReplayCache { time }
+        val key = TvPlaybackKey("tv:224377", 1, 2, false)
+        val source = "Server" to TvStream("https://cdn.test/episode.m3u8")
+        cache.remember(key, source)
+        assertFalse(cache.contains(key.copy(episode = 1)))
+        assertFalse(cache.contains(key.copy(lowQuality = true)))
+        assertEquals(source, cache.take(key))
+        assertNull(cache.take(key))
+        cache.remember(key, source)
+        time = 120_000L
+        assertNull(cache.take(key))
+    }
+
+    @Test fun preferredLanguageAndArchiveSelectionRejectOtherEpisodesAndForcedTracks() {
+        fun option(id: String, code: String, name: String, hash: Boolean = false) =
+            TvSubtitleOption(id, code, code, name, name, false, id, hash)
+        val expected = option("full", "ara", "Show.S01E02.srt", true)
+        val choices = listOf(
+            option("wrong", "AR", "Show.S01E01.srt"),
+            option("forced", "ar", "Show.S01E02.forced.srt"),
+            option("english", "en", "Show.S01E02.srt"),
+            option("alternate", "ar", "Show.1x02.vtt"),
+            expected,
+        )
+        assertEquals(listOf("full", "alternate"), rankSubtitles(choices, "ar-EG", 1, 2).map { it.id })
+        assertEquals("ko", subtitleLanguage("kor"))
+        assertEquals("en", subtitleLanguage("ENG"))
+        val archive = ByteArrayOutputStream()
+        ZipOutputStream(archive).use { zip ->
+            for (episode in 1..2) {
+                zip.putNextEntry(ZipEntry("Show.S01E0$episode.srt"))
+                zip.write("مرحبا $episode".toByteArray(charset("windows-1256")))
+                zip.closeEntry()
+            }
+        }
+        assertEquals("مرحبا 2", subtitleText(archive.toByteArray(), expected, 1, 2))
+        assertEquals("", subtitleText(archive.toByteArray(), expected, 1, 3))
+    }
+
+    @Test fun subtitlePositionClearsControlsAndUsesTheFullScreen() {
+        assertTrue(subtitleBottomPadding(-30, false) < subtitleBottomPadding(0, false))
+        assertTrue(subtitleBottomPadding(180, false) > .70f)
+        assertTrue(subtitleBottomPadding(0, true) >= .35f)
+        assertEquals(subtitleBottomPadding(180, false), subtitleBottomPadding(180, true), .001f)
+    }
+
+    @Test fun ramoflixLookupKeepsExactEpisodeAndRejectsDifferentTitles() {
+        val page = Jsoup.parse("""
+            <script id="episodes-js-extra">var Episodes = {"tvid":"224377","post_id":"45"};</script>
+            <div id="servers">
+              <button class="server" data-load-embed-host="Openvid">Cinesrc</button>
+              <button class="server" data-load-embed-host="vidlink">Videasy</button>
+              <button class="server" data-load-embed-host="movieclub">111movies</button>
+            </div>
+        """.trimIndent(), "https://ramoflix.org/show/")
+        val title = TvMedia(224377, TvMediaType.TV, "Harry Potter")
+        val matches = tvRamoflixEmbeds(page, title, 1, 2)
+        assertEquals(listOf("Ramoflix / 111movies", "Ramoflix / Videasy", "Ramoflix / Cinesrc"), matches.map { it.label })
+        assertTrue(matches.all { it.embedUrl.contains("s=1&e=2") })
+        assertTrue(tvRamoflixEmbeds(page, title.copy(id = 123), 1, 2).isEmpty())
+        assertTrue(tvRamoflixEmbeds(page, title.copy(type = TvMediaType.MOVIE), 1, 2).isEmpty())
+
+        val moviePage = Jsoup.parse("""
+            <script id="servers-js-extra">var Servers = {"id":"129","dead":"https://cinesrc.st/embed/movie/129","vidlink":"https://www.vidy.st/movie/129","movieclub":"https://embed.vidrift.net/embed/movie/129"};</script>
+            <div id="servers">
+              <button class="server" onclick="loadServer(dead)">Cinesrc</button>
+              <button class="server" onclick="loadServer(vidlink)">Videasy</button>
+              <button class="server" onclick="loadServer(movieclub)">111movies</button>
+            </div>
+        """.trimIndent(), "https://ramoflix.org/spirited-away/")
+        val movieMatches = tvRamoflixEmbeds(moviePage, TvMedia(129, TvMediaType.MOVIE, "Spirited Away"), 0, 0)
+        assertEquals(listOf("Ramoflix / 111movies", "Ramoflix / Videasy"), movieMatches.map { it.label })
+    }
+
+    @Test fun multiFileZipArchivePrefersExactOrNonHiAndRejectsUntaggedSeasonPack() {
+        val movieOpt = TvSubtitleOption("m1", "en", "en", "Parasite", "other.srt", false, "tok1")
+        val multiMovie = ByteArrayOutputStream()
+        ZipOutputStream(multiMovie).use { zip ->
+            zip.putNextEntry(ZipEntry("Parasite.2019.HI.srt"))
+            zip.write("hi track".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("Parasite.2019.srt"))
+            zip.write("clean track".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        assertEquals("clean track", subtitleText(multiMovie.toByteArray(), movieOpt, 0, 0))
+        assertEquals("hi track", subtitleText(multiMovie.toByteArray(), movieOpt.copy(fileName = "Parasite.2019.HI.srt"), 0, 0))
+
+        val multiEpisode = ByteArrayOutputStream()
+        ZipOutputStream(multiEpisode).use { zip ->
+            zip.putNextEntry(ZipEntry("Show.S01E02.SDH.srt"))
+            zip.write("sdh ep2".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("Show.S01E02.srt"))
+            zip.write("clean ep2".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        assertEquals("clean ep2", subtitleText(multiEpisode.toByteArray(), movieOpt.copy(fileName = "ep.srt"), 1, 2))
+
+        val untaggedPack = ByteArrayOutputStream()
+        ZipOutputStream(untaggedPack).use { zip ->
+            zip.putNextEntry(ZipEntry("part1.srt"))
+            zip.write("one".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("part2.srt"))
+            zip.write("two".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        assertEquals("", subtitleText(untaggedPack.toByteArray(), movieOpt.copy(fileName = "pack.srt"), 1, 2))
+    }
+
+    @Test fun largeOffsetSyncUsesHoldoutVerificationAndLocalSceneHandlesEdits() {
+        val rng = kotlin.random.Random(127)
+        var time = 0.0
+        val cues = List(320) {
+            time += 0.4 + rng.nextDouble() * 2.2
+            val start = time
+            time += 0.5 + rng.nextDouble() * 1.6
+            SubtitleCue(start, time, "Dialogue line $it")
+        }
+        fun window(start: Double, shift: Double): SpeechWindow =
+            SpeechWindow(start, DoubleArray(20 * SPEECH_HZ) { sample ->
+                val t = start + sample.toDouble() / SPEECH_HZ - shift
+                if (cues.any { t >= it.startSeconds && t < it.endSeconds }) 1.0 else 0.0
+            })
+        val starts = listOf(80.0, 140.0, 210.0, 290.0, 360.0, 440.0)
+        val largeShift = requireNotNull(
+            TvStandaloneSubtitleSync.match(cues, starts.map { window(it, 45.0) }, 1_200_000L, 450.0),
+        )
+        assertEquals(45.0, largeShift.offset, 0.25)
+        assertEquals(1.0, largeShift.rate, 0.0001)
+
+        // Commercial-break edit: first two windows shifted +2.5s, playhead windows shifted +11.5s.
+        val editedWindows = listOf(
+            window(80.0, 2.5),
+            window(140.0, 2.5),
+            window(320.0, 11.5),
+            window(350.0, 11.5),
+        )
+        val local = requireNotNull(
+            TvStandaloneSubtitleSync.match(cues, editedWindows, 1_200_000L, currentPositionSeconds = 360.0),
+        )
+        assertEquals(11.5, local.offset, 0.30)
+    }
+
     @Test fun everySeriesRouteRetainsIdentityAndEpisode() {
         val routes = tvRoutes(TvMedia(1396, TvMediaType.TV, "Breaking Bad"), 2, 3)
         assertTrue(routes.size >= 12)
@@ -192,6 +370,9 @@ class TvPlaybackTest {
             firstHlsVariantUrl("https://cdn.example.test/hls/master.m3u8", master),
         )
         assertNull(firstHlsVariantUrl("https://cdn.example.test/hls/master.m3u8", "#EXTM3U\n#EXT-X-ENDLIST"))
+        assertEquals("https://cdn.example.test/path/video/index.m3u8",
+            firstHlsVariantUrl("https://cdn.example.test/path/master.m3u8",
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\nvideo/index.m3u8"))
 
         ServerSocket(0).use { server ->
             val port = server.localPort
@@ -267,5 +448,156 @@ class TvPlaybackTest {
             server.close()
             worker.join(1_000)
         }
+    }
+
+    @Test fun punkflixParserValidatesHttpsAndMatchesOriginalAudio() {
+        val enJson = """
+            {"stream":{"hls":"https://media.punkflix.net/s/abc/index.m3u8?t=1&s=2"},"audio":[{"language":"eng"}]}
+        """.trimIndent()
+        val enHit = requireNotNull(parsePunkflixResponse(enJson, "en"))
+        assertEquals("Punkflix", enHit.label)
+        assertTrue(enHit.matchesOriginalAudio)
+        assertEquals("https://player.vidcine.net/", enHit.stream.referer)
+
+        val deDubHit = requireNotNull(parsePunkflixResponse(enJson, "de"))
+        assertFalse(deDubHit.matchesOriginalAudio)
+
+        val undJson = """
+            {"stream":{"original":"https://media.punkflix.net/s/xyz/index.m3u8"},"audio":[{"language":"und"}]}
+        """.trimIndent()
+        assertTrue(requireNotNull(parsePunkflixResponse(undJson, "ko")).matchesOriginalAudio)
+
+        val httpJson = """
+            {"stream":{"hls":"http://media.punkflix.net/s/bad/index.m3u8"}}
+        """.trimIndent()
+        assertNull(parsePunkflixResponse(httpJson, "en"))
+    }
+
+    @Test fun vixSrcParserAndAudioRewriterSelectOriginalLanguage() {
+        val htmlFhd = """
+            <script>
+              window.masterPlaylist = {
+                params: { 'token': 'abc123', 'expires': '999999' },
+                url: 'https://vixsrc.to/playlist/320362',
+              }
+              window.canPlayFHD = true
+            </script>
+        """.trimIndent()
+        assertEquals(
+            "https://vixsrc.to/playlist/320362?token=abc123&expires=999999&h=1",
+            parseVixSrcMasterUrl(htmlFhd),
+        )
+        val htmlSd = htmlFhd.replace("true", "false")
+        assertEquals(
+            "https://vixsrc.to/playlist/320362?token=abc123&expires=999999",
+            parseVixSrcMasterUrl(htmlSd),
+        )
+
+        val darkMaster = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Italian",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ita",URI="https://vixsrc.to/a/ita"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="German",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="ger",URI="https://vixsrc.to/a/ger"
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480,AUDIO="audio"
+            https://vixsrc.to/v/480p
+        """.trimIndent()
+        val (rewritten, matchesDe) = rewriteVixSrcMasterAudio(darkMaster, "de")
+        assertTrue(matchesDe)
+        assertTrue(rewritten.contains("NAME=\"Italian\",DEFAULT=NO"))
+        assertTrue(rewritten.contains("NAME=\"German\",DEFAULT=YES,AUTOSELECT=YES"))
+
+        val (keptIt, matchesIt) = rewriteVixSrcMasterAudio(darkMaster, "it")
+        assertTrue(matchesIt)
+        assertEquals(darkMaster, keptIt)
+
+        val (_, matchesJa) = rewriteVixSrcMasterAudio(darkMaster, "ja")
+        assertFalse(matchesJa)
+    }
+
+    @Test fun manifestCacheTtlEvictionAndPreProbePopulation() {
+        var now = 1_000L
+        val cache = TvManifestCache(maxEntries = 2, maxTotalBytes = 64, ttlMs = 5_000L, nowMs = { now })
+        cache.put("https://a.test/1", "https://a.test/1-final", ByteArray(24), "application/vnd.apple.mpegurl")
+        cache.put("https://a.test/2", "https://a.test/2", ByteArray(24))
+        assertEquals("https://a.test/1-final", cache.get("https://a.test/1")?.finalUrl)
+        // Inserting 3rd evicts LRU ("2" since "1" was just read)
+        cache.put("https://a.test/3", "https://a.test/3", ByteArray(24))
+        assertNotNull(cache.get("https://a.test/1"))
+        assertNull(cache.get("https://a.test/2"))
+        assertNotNull(cache.get("https://a.test/3"))
+        now += 5_000L
+        assertNull(cache.get("https://a.test/1"))
+
+        ServerSocket(0).use { server ->
+            val port = server.localPort
+            val worker = thread(isDaemon = true) {
+                while (!server.isClosed) {
+                    val sock = runCatching { server.accept() }.getOrNull() ?: break
+                    runCatching {
+                        sock.use { s ->
+                            val reqLine = s.getInputStream().bufferedReader().readLine().orEmpty()
+                            val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                            val (type, body) = when (path) {
+                                "/master.m3u8" -> "application/vnd.apple.mpegurl" to """
+                                    #EXTM3U
+                                    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Eng",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="en",URI="/audio.m3u8"
+                                    #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,AUDIO="a"
+                                    /v1080.m3u8
+                                    #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480,AUDIO="a"
+                                    /v480.m3u8
+                                """.trimIndent().toByteArray(Charsets.UTF_8)
+                                "/v480.m3u8" -> "application/vnd.apple.mpegurl" to """
+                                    #EXTM3U
+                                    #EXT-X-KEY:METHOD=AES-128,URI="/enc.key"
+                                    #EXT-X-MAP:URI="/init.mp4"
+                                    #EXTINF:4.0,
+                                    /seg0.ts
+                                    #EXT-X-ENDLIST
+                                """.trimIndent().toByteArray(Charsets.UTF_8)
+                                "/audio.m3u8" -> "application/vnd.apple.mpegurl" to "#EXTM3U\n#EXTINF:4.0,\n/a0.ts\n#EXT-X-ENDLIST".toByteArray(Charsets.UTF_8)
+                                "/init.mp4" -> "video/mp4" to byteArrayOf(0, 0, 0, 24, 102, 116, 121, 112)
+                                "/enc.key" -> "application/octet-stream" to ByteArray(16) { it.toByte() }
+                                else -> "text/plain" to "missing".toByteArray(Charsets.UTF_8)
+                            }
+                            val status = if (body.contentEquals("missing".toByteArray(Charsets.UTF_8))) "404 Not Found" else "200 OK"
+                            val hdr = "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            s.getOutputStream().write(hdr.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().write(body)
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }
+            }
+            val probeCache = TvManifestCache()
+            val stream = TvStream("http://127.0.0.1:$port/master.m3u8", "application/x-mpegURL")
+            assertTrue(runBlocking { preProbeStreamWithClient(OkHttpClient(), stream, probeCache, preferLowBitrateVariant = true) })
+            assertNotNull(probeCache.get("http://127.0.0.1:$port/master.m3u8"))
+            assertNotNull(probeCache.get("http://127.0.0.1:$port/v480.m3u8"))
+            assertNotNull(probeCache.get("http://127.0.0.1:$port/audio.m3u8"))
+            assertNotNull(probeCache.get("http://127.0.0.1:$port/init.mp4"))
+            assertNotNull(probeCache.get("http://127.0.0.1:$port/enc.key"))
+            server.close()
+            worker.join(1_000)
+        }
+    }
+
+    @Test fun nativePrepBlocksStylesFontsAndTrackersButAllowsDisguisedSegments() {
+        val policy = com.aliflix.app.player.PlaybackNavigationPolicy
+        assertTrue(policy.isNonEssentialNativePreparationRequest("https://cdn.example.test/app.css"))
+        assertTrue(policy.isNonEssentialNativePreparationRequest("https://cdn.example.test/font.woff2"))
+        assertTrue(policy.isNonEssentialNativePreparationRequest("https://cloud.umami.is/script.js"))
+        assertTrue(policy.isNonEssentialNativePreparationRequest("https://umommy.cyou/api/script.js"))
+        assertTrue(
+            policy.isNonEssentialNativePreparationRequest(
+                "https://cdn.example.test/theme",
+                mapOf("Sec-Fetch-Dest" to "style"),
+            ),
+        )
+        assertFalse(
+            policy.isNonEssentialNativePreparationRequest(
+                "https://media.punkflix.net/s/abc/f9fabf_00001.jpg",
+                mapOf("Sec-Fetch-Dest" to "empty"),
+            ),
+        )
+        assertFalse(policy.isNonEssentialNativePreparationRequest("https://media.punkflix.net/s/abc/index.m3u8"))
     }
 }

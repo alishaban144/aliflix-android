@@ -9,14 +9,18 @@ import androidx.compose.runtime.*
 import androidx.media3.common.*
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.aliflix.app.player.LightweightSpeechBuffer
 import com.aliflix.app.player.LightweightSpeechRenderersFactory
+import com.aliflix.tv.playback.languageMatches
 import com.aliflix.tvlink.TvPlayback
 import com.aliflix.tvlink.TvTrack
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
@@ -119,9 +123,10 @@ internal class TvPlayerEngine(
     private val constrained: Boolean,
     private val onFailure: () -> Unit,
 ) {
-    // Bounded PCM16 ring (~30s = 0.96 MB on constrained TVs, ~60s = 1.9 MB on modern TVs)
-    // enables full Whisper ASR + cross-lingual reference sync directly on TV.
-    val speech = LightweightSpeechBuffer(maxPcmFrames = if (constrained) 1_500 else 3_000)
+    // Only speech probabilities are needed for local alignment.
+    var speech = LightweightSpeechBuffer(maxPcmFrames = 0)
+        private set
+    private var generation = 0L
     var player: ExoPlayer? = null
         private set
     var tracks by mutableStateOf(Tracks.EMPTY)
@@ -134,9 +139,15 @@ internal class TvPlayerEngine(
     private var session: MediaSession? = null
     private var boost = false
 
-    suspend fun prepare(payload: TvPlayback, expectedMinutes: Int, timeoutMs: Long): Boolean {
+    suspend fun prepare(
+        payload: TvPlayback,
+        expectedMinutes: Int,
+        timeoutMs: Long,
+        autoPlay: Boolean = false,
+    ): Boolean {
         release()
-        speech.reset()
+        val owner = generation
+        speech = LightweightSpeechBuffer(maxPcmFrames = 0)
         selectedVideoHeight = null
         // Wait briefly for SurfaceView attachment before calling prepare so API 30 MediaCodec binds cleanly.
         var attachWait = 0L
@@ -144,22 +155,23 @@ internal class TvPlayerEngine(
             delay(16L)
             attachWait += 16L
         }
+        currentCoroutineContext().ensureActive()
+        if (generation != owner) return false
         val load = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(6_000, if (constrained) 18_000 else 40_000, 350, 1_000)
+            .setBufferDurationsMs(6_000, if (constrained) 18_000 else 40_000, 250, 1_000)
             .setTargetBufferBytes((if (constrained) 14 else 38) * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
         val p = ExoPlayer.Builder(context, LightweightSpeechRenderersFactory(context, speech).setEnableDecoderFallback(true))
             .setLoadControl(load)
+            .setBandwidthMeter(sharedBandwidthMeter(context, constrained))
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
         player = p
         val prepared = CompletableDeferred<Boolean>()
         var frame = false
-        var decodedSize = false
         var restored = false
-        var gracePosted = false
         fun checkReady() {
             if (prepared.isCompleted || p !== player || p.playbackState != Player.STATE_READY) return
             val expected = expectedMinutes * 60_000L
@@ -171,14 +183,8 @@ internal class TvPlayerEngine(
             if (wrongDuration || noVideo || noAudio) {
                 prepared.complete(false)
             } else if (frame) {
+                if (autoPlay) p.playWhenReady = true
                 prepared.complete(true)
-            } else if (decodedSize && !gracePosted) {
-                gracePosted = true
-                view.postDelayed({
-                    if (!prepared.isCompleted && p === player && p.playbackState == Player.STATE_READY && p.playerError == null) {
-                        prepared.complete(true)
-                    }
-                }, 1_200L)
             }
         }
         try {
@@ -187,13 +193,6 @@ internal class TvPlayerEngine(
                     if (p !== player) return
                     frame = true
                     checkReady()
-                }
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (p !== player) return
-                    if (videoSize.width > 0 && videoSize.height > 0) {
-                        decodedSize = true
-                        checkReady()
-                    }
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (p !== player) return
@@ -205,7 +204,19 @@ internal class TvPlayerEngine(
                     tracks = value
                     if (!restored && value.groups.isNotEmpty()) {
                         restored = true
-                        p.restoreTrack(C.TRACK_TYPE_AUDIO, payload.audio)
+                        if (payload.audio != null) {
+                            p.restoreTrack(C.TRACK_TYPE_AUDIO, payload.audio)
+                        } else if (payload.originalLanguage.isNotBlank()) {
+                            val audioOpts = value.options(C.TRACK_TYPE_AUDIO)
+                            val alreadyOriginal = audioOpts.any {
+                                it.selected && languageMatches(it.format.language.orEmpty(), payload.originalLanguage)
+                            }
+                            if (!alreadyOriginal) {
+                                audioOpts.firstOrNull {
+                                    languageMatches(it.format.language.orEmpty(), payload.originalLanguage)
+                                }?.let { p.chooseTrack(C.TRACK_TYPE_AUDIO, it) }
+                            }
+                        }
                         p.restoreTrack(C.TRACK_TYPE_TEXT, payload.embeddedSubtitle)
                     }
                 }
@@ -219,18 +230,29 @@ internal class TvPlayerEngine(
                 }
             })
             view.resizeMode = if (payload.zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+            if (android.os.Build.VERSION.SDK_INT == 34) {
+                view.setEnableComposeSurfaceSyncWorkaround(true)
+            }
             view.player = p
             p.setTvQuality(payload.lowQuality, constrained)
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                .setPreferredAudioLanguage(payload.audio?.language?.ifBlank { null })
+                .setPreferredAudioLanguage(payload.audio?.language?.ifBlank { null } ?: payload.originalLanguage.ifBlank { null })
                 .setPreferredTextLanguage(payload.embeddedSubtitle?.language?.ifBlank { null })
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, payload.embeddedSubtitle == null)
                 .build()
             p.setPlaybackSpeed(payload.speed)
             p.setMediaSource(payload.mediaSource(context), payload.positionMs)
             p.prepare()
-            val ok = withTimeoutOrNull(timeoutMs) { prepared.await() } == true && p.playerError == null
-            if (!ok) {
+            val result = withTimeoutOrNull(timeoutMs) { prepared.await() }
+            // On slow decoders, a populated buffer or an active video track
+            // distinguishes a slow first frame from a dead connection.
+            val ok = result == true || (result == null && p === player &&
+                (p.totalBufferedDuration > 0L || p.videoSize.width > 0) &&
+                withTimeoutOrNull(3_500L) { prepared.await() } == true)
+            currentCoroutineContext().ensureActive()
+            if (p !== player) return false
+            if (!ok || p.playerError != null) {
+                android.util.Log.i("AliflixTV", "Preparation stopped state=${p.playbackState} bufferedMs=${p.totalBufferedDuration} frame=$frame")
                 release()
                 return false
             }
@@ -241,7 +263,7 @@ internal class TvPlayerEngine(
             }.getOrNull()
             return true
         } catch (t: Throwable) {
-            release()
+            if (p === player) release()
             throw t
         }
     }
@@ -278,6 +300,7 @@ internal class TvPlayerEngine(
     }
 
     fun release() {
+        generation++
         ready = false
         selectedVideoHeight = null
         val previous = player
@@ -293,5 +316,14 @@ internal class TvPlayerEngine(
     private companion object {
         const val TARGET_GAIN_MB = 954
         val sessionSeq = AtomicInteger(0)
+        @Volatile private var bandwidthMeter: DefaultBandwidthMeter? = null
+
+        fun sharedBandwidthMeter(context: Context, constrained: Boolean): DefaultBandwidthMeter =
+            bandwidthMeter ?: synchronized(this) {
+                bandwidthMeter ?: DefaultBandwidthMeter.Builder(context.applicationContext)
+                    .setInitialBitrateEstimate(if (constrained) 450_000L else 1_500_000L)
+                    .build()
+                    .also { bandwidthMeter = it }
+            }
     }
 }
