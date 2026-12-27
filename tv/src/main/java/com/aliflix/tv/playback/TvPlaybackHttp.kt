@@ -13,6 +13,15 @@ import java.util.concurrent.TimeUnit
 internal object TvPlaybackHttp {
     val pool = ConnectionPool(16, 5, TimeUnit.MINUTES)
 
+    // Evict idle streaming sockets after 25s so stale CDN keep-alive connections never cause EOF stalls.
+    private val streamingPool = ConnectionPool(8, 25, TimeUnit.SECONDS)
+
+    fun evictStreamingConnections() {
+        dispatcher.executorService.execute {
+            runCatching { streamingPool.evictAll() }
+        }
+    }
+
     val dispatcher = Dispatcher().apply {
         maxRequests = 48
         maxRequestsPerHost = 12
@@ -30,9 +39,11 @@ internal object TvPlaybackHttp {
         .build()
 
     val streamingClient: OkHttpClient = client.newBuilder()
+        .connectionPool(streamingPool)
         .callTimeout(0, TimeUnit.MILLISECONDS)
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     val cineJoyClient: OkHttpClient = client.newBuilder()

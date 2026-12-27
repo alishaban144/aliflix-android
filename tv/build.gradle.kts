@@ -17,8 +17,8 @@ android {
         applicationId = "com.aliflix.tv"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "2.3.0"
+        versionCode = 8
+        versionName = "2.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "CATALOG_BASE_URL", "\"$recommendationBaseUrl\"")
     }
@@ -40,6 +40,9 @@ android {
         keyPassword = signingValues[3]
     } else null
     buildTypes {
+        getByName("debug") {
+            providers.gradleProperty("aliflix.testApplicationIdSuffix").orNull?.let { applicationIdSuffix = it }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

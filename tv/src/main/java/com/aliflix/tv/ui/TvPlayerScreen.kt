@@ -671,6 +671,17 @@ internal fun TvPlayerScreen(
                                     },
                                 )
                             }
+                            if (captionsEnabled) {
+                                item(key = "sub_sync_audio", contentType = "drawer_row") {
+                                    TvSettingRow(
+                                        label = "Sync with Audio",
+                                        value = syncStatus?.takeIf { it.isNotBlank() } ?: "Sync",
+                                        icon = Icons.Rounded.Sync,
+                                        accentValue = syncBusy || syncStatus?.startsWith("Synced") == true,
+                                        onClick = { if (!syncBusy) onSyncSubtitles() },
+                                    )
+                                }
+                            }
                             if (loadingSubtitles) item(key = "sub_loading", contentType = "drawer_loading") {
                                 LinearProgressIndicator(Modifier.fillMaxWidth(), color = TvPalette.AccentFocus)
                             }

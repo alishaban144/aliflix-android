@@ -136,4 +136,13 @@ internal class TvExternalCaptions(private val view: SubtitleView) {
     }
 
     fun visibleText(): List<String> = active.mapNotNull { it.text?.toString() }
+
+    /** Returns the active (post-correction) external cues for ground-truth sync verification. */
+    fun snapshotCues(): List<SubtitleCue> = timeline.map { group ->
+        SubtitleCue(
+            group.startTimeUs / 1_000_000.0,
+            group.endTimeUs / 1_000_000.0,
+            group.cues.joinToString("\n") { it.text?.toString().orEmpty() },
+        )
+    }
 }

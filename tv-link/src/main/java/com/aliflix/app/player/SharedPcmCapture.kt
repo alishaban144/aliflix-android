@@ -363,13 +363,18 @@ class LightweightSpeechCaptureSink(
 class LightweightSpeechRenderersFactory(
     context: Context,
     private val speechBuffer: LightweightSpeechBuffer,
+    private val disableAudioTrackPlaybackParams: Boolean = false,
 ) : DefaultRenderersFactory(context) {
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
     ): AudioSink = LightweightSpeechCaptureSink(
-        super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)!!,
+        super.buildAudioSink(
+            context,
+            enableFloatOutput,
+            enableAudioTrackPlaybackParams && !disableAudioTrackPlaybackParams,
+        )!!,
         speechBuffer,
     )
 

@@ -127,6 +127,8 @@ class NativePlaybackService : MediaSessionService() {
     private lateinit var player: Player
     private val httpFactory = DefaultHttpDataSource.Factory()
         .setAllowCrossProtocolRedirects(true)
+        .setConnectTimeoutMs(8_000)
+        .setReadTimeoutMs(15_000)
         .setTransferListener(NetworkPlaybackProfile.transferListener())
     private var relay: CastStreamRelay? = null
     private var request: NativePlaybackRequest? = null
@@ -220,7 +222,7 @@ class NativePlaybackService : MediaSessionService() {
         localPlayer = ExoPlayer.Builder(this)
             .setBandwidthMeter(bandwidthMeter)
             .setRenderersFactory(SpeechCaptureRenderers(this, speechCapture).setEnableDecoderFallback(true))
-            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(30_000, 60_000, 250, 1_000).build())
+            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(30_000, 60_000, 500, 2_500).build())
             .setMediaSourceFactory(DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory {
                 when {
                     request?.isLocalMedia == true -> DefaultDataSource.Factory(this).createDataSource()

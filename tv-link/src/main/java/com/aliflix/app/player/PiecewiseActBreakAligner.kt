@@ -31,20 +31,24 @@ object PiecewiseActBreakAligner {
         anchors: List<SyncAnchor>,
         minJumpSeconds: Double = 0.75,
         minSpanSeconds: Double = 25.0,
+        baseRate: Double = 1.0,
     ): Boolean {
-        val sorted = collapseNearbyAnchors(anchors)
+        val sorted = collapseNearbyAnchors(anchors, baseRate)
         if (sorted.size < 2) return false
         val span = sorted.last().audioTime - sorted.first().audioTime
         if (span < minSpanSeconds) return false
-        val minOff = sorted.minOf { it.offset }
-        val maxOff = sorted.maxOf { it.offset }
+        val minOff = sorted.minOf { offsetFor(it, baseRate) }
+        val maxOff = sorted.maxOf { offsetFor(it, baseRate) }
         return maxOff - minOff >= minJumpSeconds
     }
 
+    private fun offsetFor(anchor: SyncAnchor, baseRate: Double): Double =
+        anchor.audioTime - anchor.subTime * baseRate
+
     /**
-     * Solves a piecewise-constant offset model across [anchors] and maps each
-     * regime onto cue indexes in [cues]. Returns null if fewer than 2 distinct
-     * regimes are justified over a single constant offset.
+     * Solves a piecewise-constant offset model across [anchors] (optionally relative to
+     * [baseRate] for PAL/NTSC + cut rips) and maps each regime onto cue indexes in [cues].
+     * Returns null if fewer than 2 distinct regimes are justified over a single constant offset.
      */
     fun solve(
         cues: List<SubtitleCue>,
@@ -52,16 +56,17 @@ object PiecewiseActBreakAligner {
         speechWindows: List<SpeechWindow> = emptyList(),
         splitPenalty: Double = 16.0,
         minGapSeconds: Double = 2.5,
+        baseRate: Double = 1.0,
     ): AudioSubtitleCorrection? {
         if (cues.isEmpty()) return null
-        val sorted = collapseNearbyAnchors(anchors)
+        val sorted = collapseNearbyAnchors(anchors, baseRate)
         if (sorted.size < 2) return null
-        if (!hasActBreakDivergence(sorted)) return null
+        if (!hasActBreakDivergence(sorted, baseRate = baseRate)) return null
 
         val n = sorted.size
         // Candidate discrete offsets: each anchor offset (merged if within 0.35 s).
         val levels = buildList<Double> {
-            for (o in sorted.map { it.offset }.sorted()) {
+            for (o in sorted.map { offsetFor(it, baseRate) }.sorted()) {
                 if (isEmpty() || o - last() > 0.35) add(o)
                 else set(lastIndex, (last() + o) * 0.5)
             }
@@ -71,7 +76,7 @@ object PiecewiseActBreakAligner {
 
         // Cost(i, k): robust Huber-like mismatch penalty assigning anchor i to offset level k.
         fun fitCost(anchor: SyncAnchor, level: Double): Double {
-            val err = kotlin.math.abs(anchor.offset - level)
+            val err = kotlin.math.abs(offsetFor(anchor, baseRate) - level)
             val scaled = err / 0.55
             return anchor.weight * if (scaled <= 1.0) scaled * scaled else 2.0 * scaled - 1.0
         }
@@ -123,7 +128,7 @@ object PiecewiseActBreakAligner {
             var segEnd = segStart
             while (segEnd + 1 < n && chosen[segEnd + 1] == chosen[segStart]) segEnd++
             val group = sorted.subList(segStart, segEnd + 1)
-            val offset = weightedMedian(group)
+            val offset = weightedMedian(group, baseRate)
             val weight = group.sumOf { it.weight }
             rawSegments += Segment(segStart, segEnd, offset, weight)
             segStart = segEnd + 1
@@ -134,7 +139,7 @@ object PiecewiseActBreakAligner {
             val last = segments.lastOrNull()
             if (last != null && kotlin.math.abs(seg.offset - last.offset) < 0.55) {
                 val combined = sorted.subList(last.startAnchor, seg.endAnchor + 1)
-                segments[segments.lastIndex] = Segment(last.startAnchor, seg.endAnchor, weightedMedian(combined), combined.sumOf { it.weight })
+                segments[segments.lastIndex] = Segment(last.startAnchor, seg.endAnchor, weightedMedian(combined, baseRate), combined.sumOf { it.weight })
             } else {
                 segments += seg
             }
@@ -152,6 +157,7 @@ object PiecewiseActBreakAligner {
                 leftSubTime = leftAnchor.subTime,
                 rightSubTime = rightAnchor.subTime,
                 leftOffset = segments[idx - 1].offset,
+                baseRate = baseRate,
                 speechWindows = speechWindows,
                 minGapSeconds = minGapSeconds,
             )
@@ -163,15 +169,15 @@ object PiecewiseActBreakAligner {
 
         val maxResidual = sorted.indices.maxOf { i ->
             val seg = segments.first { i in it.startAnchor..it.endAnchor }
-            kotlin.math.abs(sorted[i].offset - seg.offset)
+            kotlin.math.abs(offsetFor(sorted[i], baseRate) - seg.offset)
         }
         val confidence = (0.76 + (0.20 * (1.0 - (maxResidual / 1.5).coerceIn(0.0, 1.0)))).coerceIn(0.76, 0.96)
         return AudioSubtitleCorrection(
             offset = regions.first().offset,
-            rate = 1.0,
+            rate = baseRate,
             confidence = confidence,
             regions = regions,
-            model = "piecewise_act_breaks",
+            model = if (kotlin.math.abs(baseRate - 1.0) < 0.0002) "piecewise_act_breaks" else "piecewise_rate_breaks",
         )
     }
 
@@ -181,6 +187,7 @@ object PiecewiseActBreakAligner {
         leftSubTime: Double,
         rightSubTime: Double,
         leftOffset: Double,
+        baseRate: Double,
         speechWindows: List<SpeechWindow>,
         minGapSeconds: Double,
     ): Int {
@@ -206,7 +213,7 @@ object PiecewiseActBreakAligner {
             }
 
             val gap = (nextStart - prevEnd).coerceAtLeast(0.0)
-            val silenceBonus = speechSilenceScore(boundary + leftOffset, speechWindows)
+            val silenceBonus = speechSilenceScore(boundary * baseRate + leftOffset, speechWindows)
             val gapScore = if (gap >= minGapSeconds) {
                 minOf(gap, 25.0) * 1.4
             } else {
@@ -242,7 +249,7 @@ object PiecewiseActBreakAligner {
         return 0.0
     }
 
-    private fun collapseNearbyAnchors(anchors: List<SyncAnchor>): List<SyncAnchor> {
+    private fun collapseNearbyAnchors(anchors: List<SyncAnchor>, baseRate: Double = 1.0): List<SyncAnchor> {
         val valid = anchors
             .filter { it.audioTime.isFinite() && it.subTime.isFinite() && it.weight > 0.0 }
             .sortedBy { it.audioTime }
@@ -256,8 +263,8 @@ object PiecewiseActBreakAligner {
             } else {
                 val totalW = bucket.sumOf { it.weight }
                 val audio = bucket.sumOf { it.audioTime * it.weight } / totalW
-                val offset = weightedMedian(bucket)
-                out += SyncAnchor(audio, audio - offset, totalW, bucket.first().source)
+                val offset = weightedMedian(bucket, baseRate)
+                out += SyncAnchor(audio, (audio - offset) / baseRate, totalW, bucket.first().source)
             }
             bucket.clear()
         }
@@ -273,15 +280,15 @@ object PiecewiseActBreakAligner {
         return out
     }
 
-    private fun weightedMedian(items: List<SyncAnchor>): Double {
-        if (items.size == 1) return items[0].offset
-        val sorted = items.sortedBy { it.offset }
+    private fun weightedMedian(items: List<SyncAnchor>, baseRate: Double = 1.0): Double {
+        if (items.size == 1) return offsetFor(items[0], baseRate)
+        val sorted = items.sortedBy { offsetFor(it, baseRate) }
         val half = sorted.sumOf { it.weight } * 0.5
         var acc = 0.0
         for (item in sorted) {
             acc += item.weight
-            if (acc >= half) return item.offset
+            if (acc >= half) return offsetFor(item, baseRate)
         }
-        return sorted.last().offset
+        return offsetFor(sorted.last(), baseRate)
     }
 }

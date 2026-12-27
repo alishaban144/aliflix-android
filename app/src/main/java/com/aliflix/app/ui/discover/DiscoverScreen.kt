@@ -519,6 +519,13 @@ internal fun DiscoverScreen(
                         onPerson = onPerson, onCategory = onCategory,
                         modifier = Modifier.fillMaxSize(), header = catalogueHeader,
                         showMoodPills = aiEnabled, submitNonce = searchSubmitNonce,
+                        onSelectSuggestion = { suggestion ->
+                            keyboard?.hide()
+                            fieldValue = TextFieldValue(suggestion, TextRange(suggestion.length))
+                            onQueryChange(suggestion)
+                            onSubmitSearch(suggestion)
+                            searchSubmitNonce++
+                        },
                     ) else catalogueHeader()
 
                 }

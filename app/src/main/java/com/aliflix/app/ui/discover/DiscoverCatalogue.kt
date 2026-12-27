@@ -53,6 +53,7 @@ internal val discoveryCategories = linkedMapOf(
 
 internal class CatalogueSession {
     var correctedTitle by mutableStateOf<String?>(null)
+    var suggestions by mutableStateOf<List<String>>(emptyList())
     var personFirst by mutableStateOf(false)
     var items by mutableStateOf<List<Media>>(emptyList())
     var people by mutableStateOf<List<MediaCreator>>(emptyList())
@@ -85,6 +86,12 @@ internal class DiscoverCatalogueStore(
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             val home = homeContent()?.let { listOf(it.hero) + it.rails.flatMap { rail -> rail.items } }.orEmpty()
             instantIndex.search(query, filter, home + libraryTitles())
+        }
+
+    suspend fun instantSuggestions(query: String, filter: String): List<String> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val home = homeContent()?.let { listOf(it.hero) + it.rails.flatMap { rail -> rail.items } }.orEmpty()
+            instantIndex.suggest(query, filter, home + libraryTitles())
         }
 
     fun session(category: String?, query: String, filter: String): CatalogueSession {
@@ -147,6 +154,10 @@ internal class DiscoverCatalogueStore(
                 (session.items + visible).distinctBy(Media::key) else visible
             if (!more) {
                 session.correctedTitle = json.optString("correctedQuery").takeIf { it.isNotBlank() && visible.isNotEmpty() }
+                val rawSuggestions = json.optJSONArray("suggestions")
+                session.suggestions = (0 until (rawSuggestions?.length() ?: 0)).mapNotNull { i ->
+                    rawSuggestions?.optString(i)?.trim()?.takeIf { it.isNotBlank() }
+                }.distinct().take(6)
                 session.personFirst = json.optBoolean("personFirst", false)
             }
             session.people = if (more)
@@ -229,6 +240,7 @@ internal fun DiscoverCatalogueContent(
     header: @Composable () -> Unit = {},
     showMoodPills: Boolean = true,
     submitNonce: Int = 0,
+    onSelectSuggestion: (String) -> Unit = {},
 ) {
     val category = if (query.isBlank()) "trending" else null
     val session = store.session(category, query, filter)
@@ -236,12 +248,14 @@ internal fun DiscoverCatalogueContent(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var consumedSubmit by remember(store) { mutableIntStateOf(0) }
     var instantItems by remember(store) { mutableStateOf<List<Media>>(emptyList()) }
+    var instantSuggestions by remember(store) { mutableStateOf<List<String>>(emptyList()) }
     var lastVisibleItems by remember(store) { mutableStateOf<List<Media>>(emptyList()) }
     var lastVisiblePeople by remember(store) { mutableStateOf<List<MediaCreator>>(emptyList()) }
 
     LaunchedEffect(session.items, session.people, session.updatedAt, query) {
         if (query.isBlank()) {
             instantItems = emptyList()
+            instantSuggestions = emptyList()
             lastVisibleItems = emptyList()
             lastVisiblePeople = emptyList()
         } else if (session.updatedAt > 0L) {
@@ -251,27 +265,35 @@ internal fun DiscoverCatalogueContent(
     }
 
     LaunchedEffect(store, query, filter) {
-        if (query.length >= 2 && session.updatedAt == 0L) {
+        if (query.isNotEmpty() && session.updatedAt == 0L) {
             val hits = store.instantMatches(query, filter)
+            val sugg = store.instantSuggestions(query, filter)
             if (hits.isNotEmpty()) instantItems = hits
+            instantSuggestions = sugg
         } else if (query.isBlank()) {
             instantItems = emptyList()
+            instantSuggestions = emptyList()
         }
     }
 
     LaunchedEffect(store, lifecycle, query, filter, submitNonce) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            // A submit forces one refresh. Later keystrokes use a snappy 140 ms
-            // debounce; skip 1-char noise unless explicitly submitted.
+            // A submit forces one refresh. Later keystrokes use a snappy 110 ms
+            // debounce; skip 1-char remote noise unless explicitly submitted.
             val submitted = submitNonce != consumedSubmit
             consumedSubmit = submitNonce
             if (query.length == 1 && !submitted) return@repeatOnLifecycle
-            if (query.isNotBlank() && !submitted) delay(140)
+            if (query.isNotBlank() && !submitted) delay(110)
             store.loadVisibleSearch(category, query, filter, force = submitted)
         }
     }
 
     val showingFresh = session.updatedAt > 0L
+    val displaySuggestions = when {
+        query.isBlank() -> emptyList()
+        showingFresh && session.suggestions.isNotEmpty() -> session.suggestions
+        else -> instantSuggestions
+    }
     val displayItems = when {
         query.isBlank() -> session.items
         showingFresh -> session.items
@@ -297,6 +319,32 @@ internal fun DiscoverCatalogueContent(
                     color = AliflixAccentSecondary,
                     trackColor = AliflixSurfaceSecondary,
                 )
+            }
+        }
+        if (displaySuggestions.isNotEmpty()) {
+            item("suggestions", span = { GridItemSpan(maxLineSpan) }) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("discover-predictive-suggestions"),
+                ) {
+                    items(displaySuggestions, key = { "sug:$it" }) { suggestion ->
+                        AliflixChip(
+                            selected = false,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                            modifier = Modifier.clickable { onSelectSuggestion(suggestion) },
+                        ) {
+                            Text(
+                                text = suggestion,
+                                color = AliflixContentPrimary,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         }
         session.correctedTitle?.takeIf { showingFresh }?.let { title ->

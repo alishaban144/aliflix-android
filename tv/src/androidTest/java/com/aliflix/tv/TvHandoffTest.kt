@@ -346,6 +346,9 @@ class TvHandoffTest {
                 }
                 for (setting in listOf("Text Size", "Background", "Position")) {
                     remote(KeyEvent.KEYCODE_DPAD_DOWN)
+                    if (setting == "Text Size" && findNodeByText("Sync with Audio") != null) {
+                        remote(KeyEvent.KEYCODE_DPAD_DOWN)
+                    }
                     await { findNodeByText(setting) != null }
                     remote(KeyEvent.KEYCODE_DPAD_RIGHT)
                 }

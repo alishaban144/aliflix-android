@@ -22,5 +22,7 @@ class LocalInstantSearchIndexTest {
         assertTrue(index.search("interstllar", "Series").isEmpty())
         assertEquals(71446, index.search("la casa de papel", "All").firstOrNull()?.id)
         assertEquals(1100, index.search("himym", "Series").firstOrNull()?.id)
+        assertTrue(index.search("i", "Movies").any { it.id == 157336 })
+        assertTrue(index.suggest("da", "Movies").contains("The Dark Knight"))
     }
 }

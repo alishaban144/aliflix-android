@@ -154,6 +154,18 @@ data class TvSubtitleOption(
     val hearingImpaired: Boolean,
     val downloadToken: String,
     val hashMatched: Boolean = false,
+    val directUrl: String = "",
+    val referer: String = "",
+    val exactMuxed: Boolean = false,
+    val source: String = "",
+)
+
+@Immutable
+data class TvSearchResponse(
+    val items: List<TvMedia>,
+    val people: List<TvPerson>,
+    val correctedQuery: String? = null,
+    val suggestions: List<String> = emptyList(),
 )
 
 @Immutable

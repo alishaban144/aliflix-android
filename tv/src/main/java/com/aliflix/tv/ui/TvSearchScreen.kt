@@ -46,9 +46,15 @@ import androidx.compose.ui.unit.sp
 import com.aliflix.tv.TvDeviceProfile
 import com.aliflix.tv.data.TvCatalogClient
 import com.aliflix.tv.data.TvHomeFeed
+import com.aliflix.tv.data.TvLibraryState
+import com.aliflix.tv.data.TvLocalSearchIndex
 import com.aliflix.tv.data.TvMedia
+import com.aliflix.tv.data.TvMediaType
 import com.aliflix.tv.data.TvPerson
+import com.aliflix.tv.data.TvSearchResponse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 private val TV_KEY_CHARS = listOf(
     "A", "B", "C", "D", "E", "F",
@@ -59,7 +65,7 @@ private val TV_KEY_CHARS = listOf(
     "4", "5", "6", "7", "8", "9",
 )
 
-/** Hoisted across Detail/Person overlays so Back restores exact query, results, and scroll position. */
+/** Hoisted across Detail/Person overlays so Back restores exact query, results, suggestions, and scroll position. */
 class TvSearchState {
     var query by mutableStateOf("")
     var typeFilter by mutableStateOf("all")
@@ -68,19 +74,39 @@ class TvSearchState {
     var items by mutableStateOf<List<TvMedia>>(emptyList())
     var people by mutableStateOf<List<TvPerson>>(emptyList())
     var corrected by mutableStateOf<String?>(null)
+    var suggestions by mutableStateOf<List<String>>(emptyList())
+    val localIndex = TvLocalSearchIndex()
     val gridState = LazyGridState()
+    private val cacheLock = Any()
+    private val responseCache = object : LinkedHashMap<String, TvSearchResponse>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TvSearchResponse>?): Boolean = size > 64
+    }
+
+    fun cached(query: String, type: String): TvSearchResponse? = synchronized(cacheLock) {
+        responseCache["${query.lowercase()}|$type"]
+    }
+
+    fun putCached(query: String, type: String, response: TvSearchResponse) {
+        synchronized(cacheLock) {
+            responseCache["${query.lowercase()}|$type"] = response
+        }
+        localIndex.record(response.items)
+    }
 }
 
 /**
  * Instant two-pane 10-foot TV Search:
- * Left pane: instant D-pad on-screen keyboard (zero IME trap!) + hardware key passthrough.
- * Right pane: live typo-tolerant Worker search results, clickable people, and Trending grid when idle.
+ * Left pane: instant D-pad on-screen keyboard + hardware key passthrough.
+ * Right pane: predictive suggestion pills from 1 character, sub-2ms local poster hits,
+ * live typo-tolerant Worker search from 2 characters (110 ms debounce), clickable people,
+ * and Trending grid when idle. Zero blank-screen flicker while typing.
  */
 @Composable
 fun TvSearchScreen(
     state: TvSearchState,
     catalog: TvCatalogClient,
     homeFeed: TvHomeFeed?,
+    library: TvLibraryState,
     profile: TvDeviceProfile,
     navFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
@@ -90,13 +116,25 @@ fun TvSearchScreen(
     var loading by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
+    var instantItems by remember { mutableStateOf<List<TvMedia>>(emptyList()) }
+    var instantSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val localCorpus = remember(homeFeed, library) {
+        buildList {
+            homeFeed?.hero?.let(::addAll)
+            homeFeed?.rails?.forEach { addAll(it.items) }
+            addAll(library.recent)
+            addAll(library.myList)
+            addAll(library.favorites)
+        }.distinctBy(TvMedia::key)
+    }
 
     val trendingFallback = remember(homeFeed, state.typeFilter) {
         homeFeed?.rails?.flatMap { it.items }?.distinctBy(TvMedia::key)
             ?.filter { m ->
                 when (state.typeFilter) {
-                    "movie" -> m.type == com.aliflix.tv.data.TvMediaType.MOVIE
-                    "tv" -> m.type == com.aliflix.tv.data.TvMediaType.TV
+                    "movie" -> m.type == TvMediaType.MOVIE
+                    "tv" -> m.type == TvMediaType.TV
                     else -> true
                 }
             }
@@ -110,6 +148,22 @@ fun TvSearchScreen(
         }
     }
 
+    // Sub-2ms local prefix/alias/acronym predictions from the very first character.
+    LaunchedEffect(state.query, state.typeFilter, localCorpus) {
+        val trimmed = state.query.trim()
+        if (trimmed.isEmpty()) {
+            instantItems = emptyList()
+            instantSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        val (hits, suggs) = withContext(Dispatchers.Default) {
+            state.localIndex.search(trimmed, state.typeFilter, localCorpus) to
+                state.localIndex.suggest(trimmed, state.typeFilter, localCorpus)
+        }
+        instantItems = hits
+        instantSuggestions = suggs
+    }
+
     LaunchedEffect(state.query, state.typeFilter, retry) {
         val trimmed = state.query.trim()
         failed = false
@@ -117,27 +171,43 @@ fun TvSearchScreen(
             state.items = emptyList()
             state.people = emptyList()
             state.corrected = null
+            state.suggestions = emptyList()
             state.lastExecutedQuery = ""
             state.lastExecutedType = state.typeFilter
             loading = false
             return@LaunchedEffect
         }
-        // Skip redundant network refetch when returning from Detail/Person overlay.
         if (retry == 0 && trimmed == state.lastExecutedQuery && state.typeFilter == state.lastExecutedType &&
             (state.items.isNotEmpty() || state.people.isNotEmpty())
         ) {
             loading = false
             return@LaunchedEffect
         }
+        if (retry == 0) {
+            val cached = state.cached(trimmed, state.typeFilter)
+            if (cached != null) {
+                state.items = cached.items
+                state.people = cached.people
+                state.corrected = cached.correctedQuery
+                state.suggestions = cached.suggestions
+                state.lastExecutedQuery = trimmed
+                state.lastExecutedType = state.typeFilter
+                loading = false
+                return@LaunchedEffect
+            }
+        }
+        // Keep previous visible results while loading the new prefix so the grid never flashes blank.
         loading = true
-        delay(180)
+        delay(110)
         val results = com.aliflix.tv.playback.attemptOrNull { catalog.search(trimmed, state.typeFilter) }
         if (results == null) {
-            failed = true
+            if (state.items.isEmpty() && instantItems.isEmpty()) failed = true
         } else {
-            state.items = results.first
-            state.people = results.second
-            state.corrected = results.third
+            state.putCached(trimmed, state.typeFilter, results)
+            state.items = results.items
+            state.people = results.people
+            state.corrected = results.correctedQuery
+            state.suggestions = results.suggestions
             state.lastExecutedQuery = trimmed
             state.lastExecutedType = state.typeFilter
         }
@@ -263,8 +333,21 @@ fun TvSearchScreen(
             }
         }
 
-        val showingSearch = state.query.trim().length >= 2
-        val gridItems = if (showingSearch) state.items else trendingFallback
+        val trimmed = state.query.trim()
+        val hasQuery = trimmed.isNotEmpty()
+        val freshMatchesQuery = trimmed.length >= 2 && trimmed == state.lastExecutedQuery && state.typeFilter == state.lastExecutedType
+        val displaySuggestions = when {
+            !hasQuery -> emptyList()
+            freshMatchesQuery && state.suggestions.isNotEmpty() -> state.suggestions
+            else -> instantSuggestions
+        }
+        val gridItems = when {
+            !hasQuery -> trendingFallback
+            freshMatchesQuery -> state.items
+            instantItems.isNotEmpty() -> instantItems
+            state.items.isNotEmpty() -> state.items
+            else -> emptyList()
+        }
 
         Column(
             modifier = Modifier
@@ -279,7 +362,7 @@ fun TvSearchScreen(
                 modifier = Modifier.fillMaxWidth().focusGroup(),
             ) {
                 Text(
-                    text = if (showingSearch) "Results" else "Trending",
+                    text = if (hasQuery) "Results" else "Trending",
                     color = TvPalette.ContentPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
@@ -294,7 +377,21 @@ fun TvSearchScreen(
                 }
             }
 
-            if (showingSearch && state.people.isNotEmpty()) {
+            if (displaySuggestions.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().focusRestorer().focusGroup(),
+                ) {
+                    items(displaySuggestions, key = { "sug:$it" }, contentType = { "suggestion_pill" }) { suggestion ->
+                        TvSuggestionPill(
+                            label = suggestion,
+                            onClick = { state.query = suggestion },
+                        )
+                    }
+                }
+            }
+
+            if (hasQuery && freshMatchesQuery && state.people.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.focusRestorer().focusGroup(),
@@ -322,13 +419,56 @@ fun TvSearchScreen(
                         )
                     }
                 }
-            } else if (showingSearch && !loading) {
+            } else if (hasQuery && trimmed.length >= 2 && !loading) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (failed) TvActionButton("Retry", { retry++ })
                     else Text("No results", color = TvPalette.ContentTertiary, fontSize = 18.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TvSuggestionPill(
+    label: String,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val bg = when {
+        pressed -> TvPalette.AccentPrimary
+        focused -> TvPalette.ContentPrimary
+        else -> TvPalette.SurfaceSecondary
+    }
+    val fg = when {
+        pressed -> Color.White
+        focused -> TvPalette.Background
+        else -> TvPalette.ContentPrimary
+    }
+    Box(
+        modifier = Modifier
+            .height(38.dp)
+            .graphicsLayer {
+                val s = if (focused) 1.05f else 1f
+                scaleX = s
+                scaleY = s
+            }
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

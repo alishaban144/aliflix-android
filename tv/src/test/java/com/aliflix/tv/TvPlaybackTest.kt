@@ -600,4 +600,498 @@ class TvPlaybackTest {
         )
         assertFalse(policy.isNonEssentialNativePreparationRequest("https://media.punkflix.net/s/abc/index.m3u8"))
     }
+
+    @Test fun punkflixSubtitlesParseAndBrokenMasterSubtitleEntriesAreStripped() {
+        val json = """
+            {
+              "stream": {"hls": "https://media.punkflix.net/s/abc/index.m3u8?k=1"},
+              "audio": [{"language": "eng"}],
+              "subtitles": [
+                {"url": "https://media.punkflix.net/s/abc/en.vtt?k=1", "language": "eng", "label": "English"},
+                {"url": "https://media.punkflix.net/s/abc/ar.vtt?k=1", "language": "ara", "label": "Arabic"},
+                {"url": "https://media.punkflix.net/s/abc/en_forced.vtt?k=1", "language": "eng", "label": "English Forced"}
+              ]
+            }
+        """.trimIndent()
+        val hit = requireNotNull(parsePunkflixResponse(json, "en"))
+        assertEquals(2, hit.subtitles.size)
+        assertTrue(hit.subtitles.all { it.exactMuxed && it.hashMatched && it.source == "punkflix" })
+        assertEquals(listOf("en", "ar"), hit.subtitles.map { it.languageCode })
+
+        val master = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",URI="audio_eng/index.m3u8"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="subtitles_english/index.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="audio",SUBTITLES="subs"
+            video_1080/index.m3u8
+        """.trimIndent()
+        val stripped = stripPunkflixBrokenSubtitles(master)
+        assertFalse(stripped.contains("TYPE=SUBTITLES"))
+        assertFalse(stripped.contains("SUBTITLES=\"subs\""))
+        assertTrue(stripped.contains("TYPE=AUDIO"))
+        assertTrue(stripped.contains("video_1080/index.m3u8"))
+    }
+
+    @Test fun toWebVttNormalizesTimestampsAndStripsSrtCoordinates() {
+        val raw = """
+            1
+            0:01:02,5 --> 0:01:05,75 X1:10 Y1:20 X2:30 Y2:40
+            Hello world
+
+            2
+            02:15,3 --> 02:18,450
+            Short line
+        """.trimIndent()
+        val vtt = TvCatalogClient.toWebVtt(raw)
+        assertTrue(vtt.startsWith("WEBVTT"))
+        assertTrue(vtt.contains("00:01:02.500 --> 00:01:05.750\n"))
+        assertFalse(vtt.contains("X1:10"))
+        assertTrue(vtt.contains("00:02:15.300 --> 00:02:18.450\n"))
+    }
+
+    @Test fun subtitleRankingInterleavesEditionsAndChecksCoverageAndScript() {
+        fun opt(id: String, lang: String, rel: String, exact: Boolean = false, hi: Boolean = false) =
+            TvSubtitleOption(id, lang, lang, rel, "$rel.srt", hi, "tok_$id", hashMatched = exact, exactMuxed = exact, source = "worker")
+        val ranked = rankSubtitles(
+            listOf(
+                opt("hdtv1", "en", "Show.S01E01.HDTV.x264"),
+                opt("web1", "en", "Show.S01E01.WEB-DL.DDP5.1"),
+                opt("web2", "en", "Show.S01E01.WEB-DL.H264"),
+                opt("bluray", "en", "Show.S01E01.BluRay.1080p"),
+                opt("dvd", "en", "Show.S01E01.DVDRip.XviD"),
+                opt("muxed", "en", "Show.S01E01.Muxed", exact = true),
+            ),
+            "en", 1, 1,
+        )
+        assertEquals("muxed", ranked.first().id)
+        // Diverse buckets appear ahead of duplicate WEB-DL.
+        val firstFour = ranked.take(4).map { subtitleEditionBucket(it) }.toSet()
+        assertTrue(firstFour.size >= 3)
+
+        val shortTrailer = buildString {
+            append("WEBVTT\n\n")
+            repeat(6) { i -> append("00:00:${(i * 5).toString().padStart(2, '0')}.000 --> 00:00:${(i * 5 + 3).toString().padStart(2, '0')}.000\nLine $i\n\n") }
+        }
+        assertFalse(subtitleCoversMedia(shortTrailer, 3_600_000L))
+        assertTrue(subtitleCoversMedia(shortTrailer, 60_000L))
+
+        val arabicVtt = "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nمرحبا بالعالم هذا اختبار حقيقي للترجمة العربية\n"
+        assertTrue(subtitleLanguageIsPlausible(arabicVtt, "ar"))
+        assertFalse(subtitleLanguageIsPlausible(arabicVtt, "en"))
+        assertTrue(isPartialSubtitleName("English · English [Forced]"))
+        assertTrue(isPartialSubtitleName("en_forced.vtt"))
+        assertTrue(isHearingImpairedName("English · English [CC]"))
+        assertFalse(isPartialSubtitleName("English · English [CC]"))
+        // HIMYM S1E2 regression: "HDTV.ReEnc-Max" must classify as HDTV (tier 1), NEVER HBO Max ("STREAM", tier 5).
+        val hdtvMax = opt("himym_hdtv", "en", "How.I.Met.Your.Mother.S01E02.720p.HDTV.ReEnc-Max-Eng")
+        val amznWeb = opt("himym_amzn", "en", "How.I.Met.Your.Mother.S01E02.AMZN.WEBRip.DDP5.1")
+        assertEquals("HDTV", subtitleEditionBucket(hdtvMax))
+        assertEquals("AMZN", subtitleEditionBucket(amznWeb))
+        assertEquals("himym_amzn", rankSubtitles(listOf(hdtvMax, amznWeb), "en", 1, 2).first().id)
+        // Fantastic Beasts regression: CAM / HD-TS / TeleSync must be filtered when clean tracks exist.
+        val camTs = opt("fb_ts", "en", "Fantastic.Beasts.2016.HD-TS.CLEAN.avi.mp4")
+        val cleanWeb = opt("fb_web", "en", "Fantastic.Beasts.2016.WEBDL-1080p")
+        assertTrue(isCamSubtitleName(camTs.releaseName))
+        assertFalse(isCamSubtitleName(cleanWeb.releaseName))
+        assertEquals(listOf("fb_web"), rankSubtitles(listOf(camTs, cleanWeb), "en", 0, 0).map { it.id })
+    }
+
+    @Test fun tvLocalSearchIndexPredictsFromOneCharWithoutNoise() {
+        val index = TvLocalSearchIndex()
+        val sample = TvMedia(617126, TvMediaType.MOVIE, "The Fantastic 4: First Steps", year = "2025", rating = 7.4)
+        index.record(listOf(sample))
+        assertTrue(index.suggest("f", "all").any { it.contains("Fantastic") })
+        assertEquals(617126, index.search("fanta", "movie").firstOrNull()?.id)
+        assertTrue(index.suggest("eben", "all").any { it.equals("Ebenezer", ignoreCase = true) })
+        assertTrue(index.suggest("dun", "all").any { it.contains("Dune") })
+    }
+
+    @Test fun whisperSyncAlignsDirectSwitchesEditionAndBridgesArabicViaEnglishReference() = runBlocking {
+        val dialogueLines = listOf(
+            "We need to protect the vault before sunrise arrives",
+            "Nobody else knows about the hidden tunnel underneath",
+            "Take the blue suitcase and meet me near the harbor",
+            "Doctor Vance left three encrypted drives in Berlin",
+            "Remember the lighthouse signal flashes twice every minute",
+            "Captain Morales ordered everyone back to the deck",
+            "Silver keys open the eastern archive room quietly",
+            "Wait until the freight train crosses the bridge",
+        )
+        fun makeTrack(shiftSec: Double, lang: String, texts: List<String> = dialogueLines): TvCaptionTrack {
+            val sb = StringBuilder("WEBVTT\n\n")
+            val vttLines = texts.mapIndexed { idx, line ->
+                val s = 60.0 + idx * 40.0 + shiftSec
+                val e = s + 4.0
+                val fmt = { sec: Double ->
+                    val tot = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                    "%02d:%02d:%02d.%03d".format(java.util.Locale.ROOT, tot / 3_600_000, (tot / 60_000) % 60, (tot / 1000) % 60, tot % 1000)
+                }
+                "${fmt(s)} --> ${fmt(e)}\n$line\n"
+            }
+            sb.append(vttLines.joinToString("\n"))
+            val cues = texts.mapIndexed { idx, line ->
+                val s = 60.0 + idx * 40.0 + shiftSec
+                SubtitleCue(s, s + 4.0, line)
+            }
+            val parsed = cues.map {
+                androidx.media3.extractor.text.CuesWithTiming(
+                    listOf(androidx.media3.common.text.Cue.Builder().setText(it.text).build()),
+                    (it.startSeconds * 1_000_000.0).toLong(),
+                    ((it.endSeconds - it.startSeconds) * 1_000_000.0).toLong(),
+                )
+            }
+            return TvCaptionTrack(com.aliflix.tvlink.TvCaptions(sb.toString(), lang, 24f, 0f, 0), parsed)
+        }
+        val words = TvStandaloneSubtitleSync.parseWhisperWords(
+            JSONObject("""
+                {"words":[
+                  {"text":"We","start":0.5,"end":0.7},
+                  {"text":"need","start":0.7,"end":0.9},
+                  {"text":"to","start":0.9,"end":1.0},
+                  {"text":"protect","start":1.0,"end":1.4},
+                  {"text":"the","start":1.4,"end":1.6},
+                  {"text":"vault","start":1.6,"end":2.0},
+                  {"text":"before","start":2.0,"end":2.4},
+                  {"text":"sunrise","start":2.4,"end":2.9}
+                ]}
+            """.trimIndent()),
+            clipStartSec = 60.0,
+            clipDurationSec = 10.0,
+        )
+        assertEquals(8, words.size)
+        val anchors = TvAudioSyncProbe.planDialogueAnchors(makeTrack(0.0, "en").cues, 400.0, 0.0, maxAnchors = 2)
+        assertTrue(anchors.isNotEmpty() && anchors.first() >= 15.0)
+        val win = TvStandaloneSubtitleSync.buildWhisperWindows(
+            listOf(TvStandaloneSubtitleSync.WhisperClipResult(60.0, 10.0, "en", words)),
+        )
+        assertEquals(1, win.size)
+    }
+
+    @Test fun crossLingualBridgeCorrectsPalArabicAndFallsBackToWorkerSearchAndPropagatesCancellation() = runBlocking {
+        // Build a synthetic 23.976fps English reference episode with realistic irregular cadence
+        // and a 25fps PAL Arabic target track (time scaled by 24/25 = 0.96).
+        val rng = kotlin.random.Random(2026)
+        var t = 18.0
+        val enLines = listOf(
+            "Okay where was I telling you about purple giraffe",
+            "You were telling us how you met mom in detail",
+            "So back in two thousand five when I lived downtown",
+            "We decided to throw three separate rooftop parties",
+            "Nobody else knew about the secret hallway door",
+            "Take the blue jacket and meet near the harbor",
+        )
+        val enTimes = mutableListOf<Pair<Double, Double>>()
+        for (i in 0 until 80) {
+            t += 0.6 + rng.nextDouble() * 3.8
+            val start = t
+            t += 1.2 + rng.nextDouble() * 2.5
+            enTimes += start to t
+        }
+        fun makeTrackFromTimes(times: List<Pair<Double, Double>>, lang: String, texts: (Int) -> String): TvCaptionTrack {
+            val cues = times.mapIndexed { idx, (s, e) -> SubtitleCue(s, e, texts(idx)) }
+            val parsed = cues.map {
+                androidx.media3.extractor.text.CuesWithTiming(
+                    listOf(androidx.media3.common.text.Cue.Builder().setText(it.text).build()),
+                    (it.startSeconds * 1_000_000.0).toLong(),
+                    ((it.endSeconds - it.startSeconds) * 1_000_000.0).toLong(),
+                )
+            }
+            return TvCaptionTrack(com.aliflix.tvlink.TvCaptions("WEBVTT\n\n", lang, 24f, 0f, 0), parsed)
+        }
+        val refShift = 1.5
+        val vocab = listOf("amber", "bridge", "candle", "desert", "engine", "forest", "garden", "harbor", "island", "jacket", "kernel", "lantern", "meadow", "needle", "orange", "pepper", "quartz", "ribbon", "silver", "tunnel", "umbrella", "velvet", "window", "yellow", "zephyr", "anchor", "bottle", "castle", "dragon", "emerald", "falcon", "glacier", "helmet", "icicle", "jungle", "kettle", "lizard", "magnet", "nectar", "orchid")
+        val enTrack = makeTrackFromTimes(enTimes, "en") { idx ->
+            if (idx in 2..3) enLines[idx]
+            else "${vocab[idx % vocab.size]} ${vocab[(idx * 7 + 3) % vocab.size]} ${vocab[(idx * 13 + 5) % vocab.size]} ${vocab[(idx * 17 + 11) % vocab.size]} ${vocab[(idx * 19 + 2) % vocab.size]}"
+        }
+        val arPalScale = 24.0 / 25.0
+        val arPalTrack = makeTrackFromTimes(enTimes.map { (s, e) -> (s * arPalScale) to (e * arPalScale) }, "ar") { "مرحبا بالعالم هذا اختبار عربي" }
+        val arCleanTrack = makeTrackFromTimes(enTimes, "ar") { "مرحبا بالعالم هذا اختبار عربي نظيف" }
+
+        // Build 10s of non-silent 16kHz PCM starting 0.6s before cue 2 so Whisper words have start >= 0.6s.
+        val clipOrigin = enTimes[2].first + refShift - 0.6
+        val speech = com.aliflix.app.player.LightweightSpeechBuffer(maxPcmFrames = 600)
+        val fmt = androidx.media3.common.Format.Builder()
+            .setSampleRate(16_000)
+            .setChannelCount(1)
+            .setPcmEncoding(androidx.media3.common.C.ENCODING_PCM_16BIT)
+            .build()
+        speech.configure(fmt)
+        val pcmBuf = java.nio.ByteBuffer.allocate(16_000 * 10 * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 16_000 * 10) {
+            val s = (kotlin.math.sin(i * 0.08) * 6000.0).toInt().toShort()
+            pcmBuf.putShort(s)
+        }
+        pcmBuf.flip()
+        speech.onPcm(pcmBuf, (clipOrigin * 1_000_000.0).toLong())
+
+        val spokenWordsJson = JSONObject().apply {
+            put("language", "english")
+            val arr = org.json.JSONArray()
+            val toks = enLines[2].split(' ')
+            val cueDur = enTimes[2].second - enTimes[2].first
+            toks.forEachIndexed { idx, word ->
+                val ws = 0.6 + cueDur * idx / toks.size
+                val we = 0.6 + cueDur * (idx + 0.85) / toks.size
+                arr.put(JSONObject().put("text", word).put("start", ws).put("end", we))
+            }
+            val nextGap = enTimes[3].first - enTimes[2].first
+            if (0.6 + nextGap < 8.5) {
+                val nextToks = enLines[3].split(' ')
+                val nextDur = (enTimes[3].second - enTimes[3].first).coerceAtMost(9.2 - nextGap)
+                nextToks.forEachIndexed { idx, word ->
+                    val ws = 0.6 + nextGap + nextDur * idx / nextToks.size
+                    val we = 0.6 + nextGap + nextDur * (idx + 0.85) / nextToks.size
+                    if (we < 9.95 && we > ws) {
+                        arr.put(JSONObject().put("text", word).put("start", ws).put("end", we))
+                    }
+                }
+            }
+            put("words", arr)
+        }
+
+        val payload = com.aliflix.tvlink.TvPlayback(
+            stream = TvStream("https://example.test/ep.m3u8", "application/x-mpegurl"),
+            title = "HIMYM S1E2",
+            positionMs = 20_000L,
+            originalLanguage = "en",
+        )
+        val arPalOpt = TvSubtitleOption("ar_pal", "ar", "Arabic", "Show.S01E02.WEBRIP-StarzPlay", "Show.S01E02.WEBRIP-StarzPlay.vtt", false, "t_ar_pal", source = "worker")
+        val arCleanOpt = TvSubtitleOption("ar_web", "ar", "Arabic", "Show.S01E02.1080p.WEB-DL", "Show.S01E02.1080p.WEB-DL.vtt", false, "t_ar_web", source = "worker")
+        val flixerForcedEn = TvSubtitleOption("fl_en", "en", "English", "Flixer · English Forced", "English Forced.vtt", false, "", directUrl = "https://sub.vdrk.site/en_forced.vtt", source = "flixer")
+        val workerEn = TvSubtitleOption("wk_en", "en", "English", "Show.S01E02.AMZN.WEBRip", "Show.S01E02.AMZN.WEBRip.srt", false, "t_en", source = "worker")
+
+        // 1. Only Flixer EN exists initially -> must call searchLanguage("en"), rank worker AMZN ref,
+        //    and switch from 25fps PAL Arabic to clean 23.976fps Arabic!
+        var searchedLang = ""
+        val switchedOutcome = requireNotNull(
+            TvStandaloneSubtitleSync.sync(
+                context = null,
+                payload = payload,
+                activeTrack = arPalTrack,
+                activeOptionId = arPalOpt.id,
+                speech = speech,
+                durationMs = 1_320_000L,
+                currentPositionSeconds = enTimes[2].first + refShift,
+                audioLanguage = "en",
+                captionLanguage = "ar",
+                allCandidates = listOf(arPalOpt, arCleanOpt, flixerForcedEn),
+                downloadOption = { opt ->
+                    when (opt.id) {
+                        workerEn.id -> enTrack
+                        arCleanOpt.id -> arCleanTrack
+                        else -> null
+                    }
+                },
+                transcribeWav = { _, _ -> spokenWordsJson },
+                store = null,
+                mediaKey = "tv:1100",
+                season = 1,
+                episode = 2,
+                allowProbe = false,
+                allowCached = false,
+                searchLanguage = { lang ->
+                    searchedLang = lang
+                    listOf(workerEn)
+                },
+            ),
+        )
+        assertEquals("en", searchedLang)
+        assertEquals("asr_ref_bridge_switched", switchedOutcome.mode)
+        assertTrue(switchedOutcome.switched)
+        assertEquals(arCleanOpt.id, switchedOutcome.optionId)
+        assertEquals(refShift, switchedOutcome.correction.offset, 0.7)
+        assertEquals(1.0, switchedOutcome.correction.rate, 0.001)
+
+        // 2. When no 1.0x Arabic alternative exists, keep the PAL track with 25/24 rate correction.
+        val palOutcome = requireNotNull(
+            TvStandaloneSubtitleSync.sync(
+                context = null,
+                payload = payload,
+                activeTrack = arPalTrack,
+                activeOptionId = arPalOpt.id,
+                speech = speech,
+                durationMs = 1_320_000L,
+                currentPositionSeconds = enTimes[2].first + refShift,
+                audioLanguage = "en",
+                captionLanguage = "ar",
+                allCandidates = listOf(arPalOpt, workerEn),
+                downloadOption = { opt -> if (opt.id == workerEn.id) enTrack else null },
+                transcribeWav = { _, _ -> spokenWordsJson },
+                store = null,
+                mediaKey = "tv:1100",
+                season = 1,
+                episode = 2,
+                allowProbe = false,
+                allowCached = false,
+            ),
+        )
+        assertEquals("asr_ref_bridge", palOutcome.mode)
+        assertFalse(palOutcome.switched)
+        assertEquals(25.0 / 24.0, palOutcome.correction.rate, 0.003)
+
+        // 3. CancellationException inside downloadOption must propagate instead of being swallowed.
+        var cancelled = false
+        try {
+            TvStandaloneSubtitleSync.sync(
+                context = null,
+                payload = payload,
+                activeTrack = arPalTrack,
+                activeOptionId = arPalOpt.id,
+                speech = speech,
+                durationMs = 1_320_000L,
+                currentPositionSeconds = enTimes[2].first + refShift,
+                audioLanguage = "en",
+                captionLanguage = "ar",
+                allCandidates = listOf(arPalOpt, workerEn),
+                downloadOption = { throw kotlinx.coroutines.CancellationException("cancelled") },
+                transcribeWav = { _, _ -> spokenWordsJson },
+                store = null,
+                mediaKey = "tv:1100",
+                season = 1,
+                episode = 2,
+                allowProbe = false,
+                allowCached = false,
+            )
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+        }
+        assertTrue("CancellationException from downloadOption must propagate", cancelled)
+    }
+
+    @Test fun fuzzyTranscriptAlignerLocksNonStandardThreeClipFeatureSlope() {
+        // Regression for Fantastic Beasts (2016) Punkflix encode: rate = 0.95364, offset = +7.2 s
+        // across 3 widely separated clips (span = 4320 s) matching within < 0.25 s residual.
+        val rate = 0.95364
+        val offset = 7.2
+        val vocab = listOf("amber", "bridge", "candle", "desert", "engine", "forest", "garden", "harbor", "island", "jacket", "kernel", "lantern", "meadow", "needle", "orange", "pepper", "quartz", "ribbon", "silver", "tunnel", "umbrella", "velvet", "window", "yellow")
+        val anchors = listOf(1256.0, 3601.8, 5786.0)
+        val anchorLines = listOf(
+            "collect your leaflets before you get food children",
+            "our american friends have permitted a breach secrecy",
+            "you can control it credence listen carefully now",
+        )
+        val cues = mutableListOf<SubtitleCue>()
+        for (i in 0 until 20) {
+            val s = 100.0 + i * 35.0
+            cues += SubtitleCue(s, s + 3.0, "${vocab[i % vocab.size]} ${vocab[(i + 5) % vocab.size]} ${vocab[(i + 11) % vocab.size]} ${vocab[(i + 17) % vocab.size]}")
+        }
+        anchors.forEachIndexed { idx, s ->
+            cues += SubtitleCue(s, s + 3.6, anchorLines[idx])
+        }
+        val clips = anchors.mapIndexed { idx, subStart ->
+            val words = anchorLines[idx].split(' ')
+            val dur = 3.6 * rate
+            val audioStart = subStart * rate + offset
+            words.mapIndexed { wIdx, word ->
+                val ws = audioStart + dur * (wIdx + 0.5) / words.size
+                com.aliflix.app.player.HeardWord(word, ws - 0.1, ws + 0.1)
+            }
+        }
+        val res = requireNotNull(com.aliflix.app.player.FuzzyTranscriptAligner.alignWordsToCues(cues, clips))
+        assertEquals(com.aliflix.app.player.SyncStatus.SYNCED, res.status)
+        val corr = requireNotNull(res.correction)
+        assertEquals(rate, corr.rate, 0.0005)
+        assertEquals(offset, corr.offset, 0.8)
+        assertEquals(3, res.agreeingWindows)
+
+        // Also verify noisy cue-midpoint jitter (+/- 0.45s) across the same 3 clips locks onto 0.9539 via OLS.
+        val jitter = listOf(-0.42, 0.45, -0.30)
+        val noisyClips = clips.mapIndexed { idx, clip ->
+            clip.map { hw -> hw.copy(start = hw.start + jitter[idx], end = hw.end + jitter[idx]) }
+        }
+        val noisyRes = requireNotNull(com.aliflix.app.player.FuzzyTranscriptAligner.alignWordsToCues(cues, noisyClips))
+        assertEquals(com.aliflix.app.player.SyncStatus.SYNCED, noisyRes.status)
+        val noisyCorr = requireNotNull(noisyRes.correction)
+        assertEquals(rate, noisyCorr.rate, 0.0008)
+        assertEquals(3, noisyRes.agreeingWindows)
+    }
+
+    @Test fun fantasticBeastsPalPlusSceneCutsAndPunkflixDurationMs() {
+        // Exact real-TV measurements from Punkflix movie/259316 (121.4 min PAL + scene cuts vs 133 min 23.976fps WEB-DL).
+        val json = """
+            {
+              "duration_ms": 7284000,
+              "stream": {"hls": "https://media.punkflix.net/s/fb/index.m3u8?k=1"},
+              "audio": [{"language": "eng"}],
+              "subtitles": []
+            }
+        """.trimIndent()
+        val hit = requireNotNull(parsePunkflixResponse(json, "en"))
+        assertEquals(7_284_000L, hit.durationMs)
+
+        val points = listOf(
+            Triple(1257.7, 1202.2, "collect your leaflets before you get food children"),
+            Triple(3607.1, 3436.4, "our american friends have permitted a breach of secrecy"),
+            Triple(5795.2, 5529.7, "you can control it credence listen carefully now"),
+        )
+        val vocab = listOf("amber", "bridge", "candle", "desert", "engine", "forest", "garden", "harbor", "island", "jacket", "kernel", "lantern", "meadow", "needle", "orange", "pepper", "quartz", "ribbon", "silver", "tunnel")
+        val cues = mutableListOf<SubtitleCue>()
+        for (i in 0 until 24) {
+            val s = 80.0 + i * 32.0
+            cues += SubtitleCue(s, s + 3.0, "${vocab[i % vocab.size]} ${vocab[(i + 5) % vocab.size]} ${vocab[(i + 11) % vocab.size]} ${vocab[(i + 13) % vocab.size]}")
+        }
+        for ((subMid, _, line) in points) {
+            cues += SubtitleCue(subMid - 1.8, subMid + 1.8, line)
+        }
+        val clips = points.map { (_, audioMid, line) ->
+            val words = line.split(' ')
+            words.mapIndexed { idx, word ->
+                val ws = audioMid - 1.8 + 3.6 * (idx + 0.5) / words.size
+                com.aliflix.app.player.HeardWord(word, ws - 0.08, ws + 0.08)
+            }
+        }
+        val result = requireNotNull(com.aliflix.app.player.FuzzyTranscriptAligner.alignWordsToCues(cues, clips))
+        assertEquals(com.aliflix.app.player.SyncStatus.SYNCED, result.status)
+        val corr = requireNotNull(result.correction)
+        assertEquals("piecewise_rate_breaks", corr.model)
+        // Exact OLS rate across the 3 real Punkflix Fantastic Beasts anchors (~0.95364, not 0.95904).
+        assertEquals(0.95364, corr.rate, 0.002)
+        assertTrue("Expected >= 2 act-break regions for PAL+cut stream, got ${corr.regions}", corr.regions.size >= 2)
+    }
+
+    @Test fun alignSubtitleToReferenceComposesPiecewiseRateBreaksAcrossAllThreeActs() {
+        val rate = 0.9536
+        val refCues = (0 until 60).map { i ->
+            val start = 300.0 + i * 95.0
+            SubtitleCue(start, start + 3.2, "Reference dialogue cue number $i")
+        }
+        // Arabic target track has identical cadence with a constant +2.0s offset relative to the English reference.
+        val targetShiftVsRef = 2.0
+        val targetCues = refCues.mapIndexed { i, c ->
+            SubtitleCue(c.startSeconds - targetShiftVsRef, c.endSeconds - targetShiftVsRef, "ترجمة عربية رقم $i")
+        }
+        val act1Off = 3.0
+        val act2Off = -3.5
+        val act3Off = 3.2
+        val refToAudio = com.aliflix.app.player.AudioSubtitleCorrection(
+            offset = act1Off,
+            rate = rate,
+            confidence = 0.92,
+            regions = listOf(
+                com.aliflix.app.player.TimingRegion(firstCue = 0, offset = act1Off),
+                com.aliflix.app.player.TimingRegion(firstCue = 20, offset = act2Off),
+                com.aliflix.app.player.TimingRegion(firstCue = 40, offset = act3Off),
+            ),
+            model = "piecewise_rate_breaks",
+        )
+        val res = requireNotNull(
+            com.aliflix.app.player.FuzzyTranscriptAligner.alignSubtitleToReference(
+                targetCues = targetCues,
+                referenceCues = refCues,
+                refToAudio = refToAudio,
+            ),
+        )
+        assertEquals(com.aliflix.app.player.SyncStatus.SYNCED, res.status)
+        val corr = requireNotNull(res.correction)
+        assertEquals("verified_translation_piecewise", corr.model)
+        assertEquals(rate, corr.rate, 0.0005)
+        assertEquals(3, corr.regions.size)
+        for ((idx, expectedOff) in listOf(5 to act1Off, 25 to act2Off, 45 to act3Off)) {
+            val offsetAtIdx = corr.regions.lastOrNull { it.firstCue <= idx }?.offset ?: corr.offset
+            val mappedStart = targetCues[idx].startSeconds * corr.rate + offsetAtIdx
+            val expectedAudio = refCues[idx].startSeconds * rate + expectedOff
+            assertEquals("Act cue $idx mismatch", expectedAudio, mappedStart, 0.15)
+        }
+    }
 }

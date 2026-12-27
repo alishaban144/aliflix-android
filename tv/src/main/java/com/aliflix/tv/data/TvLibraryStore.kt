@@ -145,7 +145,10 @@ class TvLibraryStore(private val storageFile: File) {
         }
     }
 
-    fun close() = writer.shutdown()
+    fun close() {
+        writer.shutdown()
+        runCatching { writer.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) }
+    }
 
     private fun writePayload(payload: TvSyncPayload) {
         val out = file.startWrite()

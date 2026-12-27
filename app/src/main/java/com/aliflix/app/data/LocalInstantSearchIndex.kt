@@ -31,7 +31,7 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
 
     fun search(query: String, filter: String, extraCorpus: List<Media> = emptyList(), limit: Int = 24): List<Media> {
         val normQ = normalize(query)
-        if (normQ.length < 2) return emptyList()
+        if (normQ.isEmpty()) return emptyList()
         val strippedQ = stripArticle(normQ)
         val compactQ = strippedQ.replace(" ", "")
         val aliasTarget = ALIASES[normQ] ?: ALIASES[compactQ]
@@ -49,6 +49,7 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
             }
         }
 
+        val minThreshold = if (normQ.length == 1) 0.90 else 0.68
         val scored = ArrayList<Pair<Media, Double>>()
         for (item in snapshot) {
             if (!matchesFilter(item, filter)) continue
@@ -59,7 +60,7 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
                 scoreTitle(normQ, strippedQ, compactQ, aliasTarget, qTokens, oNorm)
             } else 0.0
             val best = maxOf(primaryScore, origScore)
-            if (best >= 0.68) {
+            if (best >= minThreshold) {
                 scored += item to best
             }
         }
@@ -68,7 +69,44 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
             .sortedWith(compareByDescending<Pair<Media, Double>> { it.second }.thenByDescending { it.first.tmdbVoteCount ?: 0 })
             .take(limit)
             .map { it.first }
-        return SearchRanker.rank(aliasTarget ?: query, preRanked)
+        return if (normQ.length == 1) preRanked else SearchRanker.rank(aliasTarget ?: query, preRanked)
+    }
+
+    fun suggest(query: String, filter: String, extraCorpus: List<Media> = emptyList(), limit: Int = 6): List<String> {
+        val normQ = normalize(query)
+        if (normQ.isEmpty()) return emptyList()
+        val strippedQ = stripArticle(normQ)
+        val compactQ = strippedQ.replace(" ", "")
+        val aliasTarget = ALIASES[normQ] ?: ALIASES[compactQ]
+        val qTokens = strippedQ.split(' ').filter { it.isNotEmpty() }
+        val minThreshold = if (normQ.length == 1) 0.90 else 0.70
+
+        val snapshot = synchronized(lock) {
+            val merged = LinkedHashMap<String, Media>(learned.size + extraCorpus.size)
+            for (item in extraCorpus) if (item.id > 0 && item.title.isNotBlank()) merged[item.key] = item
+            for (item in learned.values) if (item.id > 0 && item.title.isNotBlank()) merged[item.key] = item
+            merged.values.toList()
+        }
+
+        val candidates = LinkedHashMap<String, Pair<String, Double>>()
+        for (item in snapshot) {
+            if (!matchesFilter(item, filter)) continue
+            val tNorm = normalize(item.title)
+            val key = stripArticle(tNorm)
+            if (key.isEmpty() || key == strippedQ) continue
+            val score = scoreTitle(normQ, strippedQ, compactQ, aliasTarget, qTokens, tNorm)
+            if (score < minThreshold) continue
+            val popBoost = kotlin.math.log10(((item.tmdbVoteCount ?: 0) + 10).toDouble()) * 3.0
+            val total = score * 100.0 + popBoost
+            val prev = candidates[key]
+            if (prev == null || total > prev.second) {
+                candidates[key] = item.title to total
+            }
+        }
+        return candidates.values
+            .sortedByDescending { it.second }
+            .take(limit)
+            .map { it.first }
     }
 
     private fun matchesFilter(item: Media, filter: String): Boolean = when (filter) {
@@ -92,6 +130,7 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
         if (qNorm == tNorm || qStripped == tStripped || qCompact == tCompact) return 1.0
         if (aliasTarget != null && (tStripped == aliasTarget || tStripped.startsWith(aliasTarget))) return 0.96
         if (tStripped.startsWith(qStripped) || tNorm.startsWith(qNorm)) return 0.92
+        if (qStripped.length == 1) return 0.0
         if (tCompact.startsWith(qCompact) && qCompact.length >= 3) return 0.89
         if (qStripped.length >= 3 && tStripped.contains(" $qStripped")) return 0.84
 
@@ -187,6 +226,7 @@ class LocalInstantSearchIndex(private val maxCachedItems: Int = 400) {
             "tdk" to "dark knight",
             "mib" to "men in black",
             "spiderman" to "spider man",
+            "fantastic" to "fantastic",
             "spideman" to "spider man",
             "xmen" to "x men",
         )

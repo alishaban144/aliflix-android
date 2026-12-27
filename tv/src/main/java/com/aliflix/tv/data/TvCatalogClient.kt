@@ -47,7 +47,7 @@ class TvCatalogClient(private val context: Context) {
         parsed
     }
 
-    suspend fun search(query: String, type: String = "all"): Triple<List<TvMedia>, List<TvPerson>, String?> =
+    suspend fun search(query: String, type: String = "all"): TvSearchResponse =
         withContext(Dispatchers.IO) {
             val encoded = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.name())
             val json = JSONObject(get("$baseUrl/v3/search/catalogue?query=$encoded&type=$type&page=1"))
@@ -58,7 +58,11 @@ class TvCatalogClient(private val context: Context) {
                 if (id > 0 && name.isNotEmpty()) TvPerson(id, name, o.optString("profilePath")) else null
             }
             val corrected = json.optString("correctedQuery").takeIf { it.isNotBlank() }
-            Triple(items, people.distinctBy(TvPerson::id), corrected)
+            val sugArr = json.optJSONArray("suggestions")
+            val suggestions = (0 until (sugArr?.length() ?: 0)).mapNotNull { i ->
+                sugArr?.optString(i)?.trim()?.takeIf { it.isNotBlank() }
+            }.distinct().take(6)
+            TvSearchResponse(items, people.distinctBy(TvPerson::id), corrected, suggestions)
         }
 
     suspend fun details(media: TvMedia, includeSeasons: Boolean = true): TvTitleDetail = withContext(Dispatchers.IO) {
@@ -154,7 +158,7 @@ class TvCatalogClient(private val context: Context) {
         if (tmdbId <= 0 || type !in setOf("movie", "tv")) return@withContext emptyList()
         val langParam = subtitleLanguage(language)
         val url = buildString {
-            append("$baseUrl/v3/subtitles?type=$type&tmdbId=$tmdbId")
+            append("$baseUrl/v3/subtitles?type=$type&tmdbId=$tmdbId&mode=phone")
             if (type == "tv") append("&season=${season.coerceAtLeast(0)}&episode=${episode.coerceAtLeast(1)}")
             if (langParam.matches(Regex("[a-z]{2}"))) append("&language=${langParam.uppercase()}")
         }
@@ -173,15 +177,96 @@ class TvCatalogClient(private val context: Context) {
                 hearingImpaired = o.optBoolean("hearingImpaired"),
                 downloadToken = token,
                 hashMatched = o.optBoolean("hashMatched"),
+                source = "worker",
             )
         }
         tracks
     }
 
+    suspend fun searchFlixerSubtitles(
+        type: String,
+        tmdbId: Int,
+        season: Int,
+        episode: Int,
+    ): List<TvSubtitleOption> = withContext(Dispatchers.IO) {
+        if (tmdbId <= 0 || type !in setOf("movie", "tv")) return@withContext emptyList()
+        val route = if (type == "tv") "tv/$tmdbId/${season.coerceAtLeast(1)}/${episode.coerceAtLeast(1)}" else "movie/$tmdbId"
+        val out = mutableListOf<TvSubtitleOption>()
+        for (version in listOf("v1", "v2")) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("https://sub.vdrk.site/$version/$route")
+                    .header("Accept", "application/json")
+                    .header("User-Agent", TV_SUB_BROWSER_UA)
+                    .build()
+                val raw = http.newBuilder()
+                    .connectTimeout(4, TimeUnit.SECONDS)
+                    .readTimeout(4, TimeUnit.SECONDS)
+                    .callTimeout(5, TimeUnit.SECONDS)
+                    .build()
+                    .fetch(req, 512 * 1024).toString(Charsets.UTF_8)
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val label = o.optString("label").trim()
+                    val fileUrl = o.optString("file").trim().replace(" ", "%20")
+                    if (!fileUrl.startsWith("https://") || label.isEmpty()) continue
+                    val langCode = flixerLabelToCode(label) ?: continue
+                    out += TvSubtitleOption(
+                        id = "flixer:$fileUrl",
+                        languageCode = langCode,
+                        languageName = label,
+                        releaseName = "Flixer · $label",
+                        fileName = "$label.vtt",
+                        hearingImpaired = Regex("""\sHi\d*$""", RegexOption.IGNORE_CASE).containsMatchIn(label),
+                        downloadToken = "",
+                        hashMatched = false,
+                        directUrl = fileUrl,
+                        referer = "https://flixer.gd/",
+                        source = "flixer",
+                    )
+                }
+            }
+        }
+        out.distinctBy { it.directUrl }
+    }
+
     suspend fun downloadSubtitleVtt(option: TvSubtitleOption, season: Int, episode: Int): String =
         withContext(Dispatchers.IO) {
-            val bytes = getBytes("$baseUrl/v3/subtitles/download/${URLEncoder.encode(option.downloadToken, "UTF-8")}")
+            val bytes = if (option.directUrl.startsWith("https://")) {
+                val req = Request.Builder()
+                    .url(option.directUrl)
+                    .header("User-Agent", TV_SUB_BROWSER_UA)
+                    .apply { if (option.referer.isNotBlank()) header("Referer", option.referer) }
+                    .build()
+                http.fetch(req, 4 * 1024 * 1024)
+            } else {
+                getBytes("$baseUrl/v3/subtitles/download/${URLEncoder.encode(option.downloadToken, "UTF-8")}")
+            }
             toWebVtt(subtitleText(bytes, option, season, episode))
+        }
+
+    suspend fun transcribeAudioTiming(wavBytes: ByteArray, languageHint: String? = null): JSONObject? =
+        withContext(Dispatchers.IO) {
+            if (wavBytes.size !in 128_044..640_044) return@withContext null
+            val hint = languageHint?.let(::subtitleLanguage)?.takeIf { it.length == 2 && it.all { c -> c in 'a'..'z' } }
+            val url = "$baseUrl/v3/subtitles/audio-timing" + if (hint != null) "?language=$hint" else ""
+            val req = Request.Builder()
+                .url(url)
+                .post(wavBytes.toRequestBody("audio/wav".toMediaType()))
+                .header("Accept", "application/json")
+                .build()
+            runCatching {
+                val client = http.newBuilder()
+                    .connectTimeout(4, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .callTimeout(22, TimeUnit.SECONDS)
+                    .build()
+                val text = client.fetch(req, 131_072).toString(Charsets.UTF_8)
+                JSONObject(text)
+            }.onFailure { err ->
+                android.util.Log.w("AliflixTvSync", "whisper_err=${err.javaClass.simpleName}:${err.message}")
+            }.getOrNull()
         }
 
     suspend fun fetchSkipMarkers(imdbId: String, season: Int, episode: Int): List<TvSkipSegment> =
@@ -258,12 +343,69 @@ class TvCatalogClient(private val context: Context) {
     }
 
     companion object {
+        private const val TV_SUB_BROWSER_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+        private val FLIXER_LANG_MAP = mapOf(
+            "english" to "en", "arabic" to "ar", "german" to "de", "spanish" to "es", "spanish (la)" to "es",
+            "french" to "fr", "italian" to "it", "portuguese" to "pt", "portuguese (br)" to "pt",
+            "turkish" to "tr", "dutch" to "nl", "polish" to "pl", "russian" to "ru", "ukrainian" to "uk",
+            "persian" to "fa", "farsi" to "fa", "hindi" to "hi", "indonesian" to "id",
+            "chinese" to "zh", "chinese (simplified)" to "zh", "chinese (traditional)" to "zh",
+            "japanese" to "ja", "korean" to "ko", "greek" to "el", "swedish" to "sv",
+            "danish" to "da", "norwegian" to "no", "finnish" to "fi", "romanian" to "ro",
+            "czech" to "cs", "hungarian" to "hu", "hebrew" to "he", "vietnamese" to "vi",
+            "thai" to "th", "bengali" to "bn", "urdu" to "ur",
+        )
+        private val TIMING_LINE_RE = Regex(
+            """^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})[.,](\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2})[.,](\d{1,3})(.*)$""",
+        )
+
+        private fun flixerLabelToCode(label: String): String? {
+            val cleaned = label.replace(Regex("\\d+$"), "")
+                .replace(Regex("\\s*Hi\\d*$", RegexOption.IGNORE_CASE), "")
+                .trim().lowercase(java.util.Locale.ROOT)
+            return FLIXER_LANG_MAP[cleaned]
+        }
+
+        private fun normalizeStamp(timePart: String, msPart: String): String {
+            val ms = msPart.padEnd(3, '0').take(3)
+            val segments = timePart.split(':')
+            return if (segments.size == 2) {
+                "00:%02d:%02d.%s".format(java.util.Locale.ROOT, segments[0].toIntOrNull() ?: 0, segments[1].toIntOrNull() ?: 0, ms)
+            } else {
+                "%02d:%02d:%02d.%s".format(
+                    java.util.Locale.ROOT,
+                    segments[0].toIntOrNull() ?: 0,
+                    segments[1].toIntOrNull() ?: 0,
+                    segments[2].toIntOrNull() ?: 0,
+                    ms,
+                )
+            }
+        }
+
         fun toWebVtt(raw: String): String {
             val cleaned = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n").trim()
             if ("-->" !in cleaned) return ""
-            if (cleaned.startsWith("WEBVTT")) return cleaned
-            val body = cleaned.replace(Regex("(\\d{2}:\\d{2}:\\d{2}),(\\d{3})"), "$1.$2")
-            return "WEBVTT\n\n$body\n"
+            val isVtt = cleaned.startsWith("WEBVTT")
+            val lines = cleaned.lines()
+            val out = StringBuilder(cleaned.length + 32)
+            if (!isVtt) out.append("WEBVTT\n\n")
+            for (i in lines.indices) {
+                val line = lines[i]
+                val m = TIMING_LINE_RE.matchEntire(line)
+                if (m != null) {
+                    val start = normalizeStamp(m.groupValues[1], m.groupValues[2])
+                    val end = normalizeStamp(m.groupValues[3], m.groupValues[4])
+                    val rawTail = m.groupValues[5].trim()
+                    val tail = if (Regex("""\b[XY][12]:\d+""").containsMatchIn(rawTail)) "" else rawTail
+                    out.append(start).append(" --> ").append(end)
+                    if (tail.isNotEmpty() && isVtt) out.append(' ').append(tail)
+                    out.append('\n')
+                } else {
+                    out.append(line).append('\n')
+                }
+            }
+            return out.toString()
         }
     }
 }

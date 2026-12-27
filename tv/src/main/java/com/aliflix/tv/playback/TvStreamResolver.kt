@@ -357,8 +357,12 @@ class TvStreamResolver(private val context: Activity) {
     private val directCatalogs = TvDirectCatalogs(http)
     private val webGate by lazy { Semaphore(profile.webViewConcurrency) }
     private val preparingState = MutableStateFlow(false)
+    private val streamSubtitles = java.util.concurrent.ConcurrentHashMap<String, List<com.aliflix.tv.data.TvSubtitleOption>>()
     @Volatile private var lastSuccess = ""
     @Volatile private var cachedCineJoyServers: Pair<Long, List<String>>? = null
+
+    fun streamSubtitlesFor(streamUrl: String): List<com.aliflix.tv.data.TvSubtitleOption> =
+        if (streamUrl.isBlank()) emptyList() else streamSubtitles[streamUrl].orEmpty()
 
     init {
         TvProviderHealth.initialize(context)
@@ -374,6 +378,7 @@ class TvStreamResolver(private val context: Activity) {
 
     fun clearCaches() {
         TvManifestCache.shared.clear()
+        streamSubtitles.clear()
         web.clearPrewarmed()
     }
 
@@ -419,10 +424,10 @@ class TvStreamResolver(private val context: Activity) {
         }
 
         suspend fun awaitWebViewSlotReady() {
-            withTimeoutOrNull(1_400L) { fastPhaseDone.await() }
+            withTimeoutOrNull(if (profile.isConstrainedTv) 5_500L else 1_400L) { fastPhaseDone.await() }
             preparingState.first { !it }
             if (emittedAny.get()) {
-                delay(300L)
+                delay(if (profile.isConstrainedTv) 2_500L else 300L)
                 preparingState.first { !it }
             }
         }
@@ -438,6 +443,13 @@ class TvStreamResolver(private val context: Activity) {
         // PHASE 1A: Punkflix pure-HTTP direct HLS (~100-300ms, zero WebView!)
         if ("Punkflix" !in excluded) {
             launch(Dispatchers.IO) {
+                var fastReleased = false
+                fun releaseFast() {
+                    if (!fastReleased) {
+                        fastReleased = true
+                        finishFastProvider()
+                    }
+                }
                 try {
                     val started = SystemClock.elapsedRealtime()
                     val hit = attemptOrNull {
@@ -445,13 +457,35 @@ class TvStreamResolver(private val context: Activity) {
                     }
                     if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
                         val elapsed = SystemClock.elapsedRealtime() - started
+                        val expectedMin = media.runtimeMinutes.takeIf { it > 0 }
+                            ?: if (media.type == TvMediaType.MOVIE) {
+                                attemptOrNull { withTimeoutOrNull(800L) { metadata.await().runtimeMinutes } } ?: 0
+                            } else 0
+                        val expectedMs = expectedMin * 60_000L
+                        val durationMismatch = expectedMin >= 60 && hit.durationMs > 0L &&
+                            kotlin.math.abs(hit.durationMs - expectedMs) > maxOf(360_000L, expectedMs * 6L / 100L)
+                        if (durationMismatch) {
+                            android.util.Log.i(
+                                "AliflixTvResolve",
+                                "Punkflix duration_mismatch actualMs=${hit.durationMs} expectedMs=$expectedMs — preferring uncut copy",
+                            )
+                            if (!profile.isConstrainedTv) releaseFast()
+                            val waitUntil = SystemClock.elapsedRealtime() + if (profile.isConstrainedTv) 5_000L else 8_000L
+                            while (!emittedAny.get() && SystemClock.elapsedRealtime() < waitUntil) {
+                                delay(200L)
+                            }
+                            if (emittedAny.get()) return@launch
+                        }
                         if (!hit.matchesOriginalAudio) {
                             withTimeoutOrNull(650L) { originalAudioHit.await() }
                         } else {
                             originalAudioHit.complete(Unit)
                         }
                         emittedAny.set(true)
-                        android.util.Log.i("AliflixTvResolve", "Punkflix OK ${elapsed}ms origAudio=${hit.matchesOriginalAudio}")
+                        if (hit.subtitles.isNotEmpty()) {
+                            streamSubtitles[hit.stream.url] = hit.subtitles
+                        }
+                        android.util.Log.i("AliflixTvResolve", "Punkflix OK ${elapsed}ms origAudio=${hit.matchesOriginalAudio} subs=${hit.subtitles.size} durMs=${hit.durationMs}")
                         send("Punkflix" to hit.stream)
                     } else {
                         val elapsed = SystemClock.elapsedRealtime() - started
@@ -459,7 +493,7 @@ class TvStreamResolver(private val context: Activity) {
                         android.util.Log.i("AliflixTvResolve", "Punkflix MISS ${elapsed}ms")
                     }
                 } finally {
-                    finishFastProvider()
+                    releaseFast()
                 }
             }
         }

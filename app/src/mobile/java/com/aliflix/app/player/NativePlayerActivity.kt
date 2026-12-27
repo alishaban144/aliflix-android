@@ -1110,14 +1110,59 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             }
         }
         lifecycleScope.launch {
+            var lastReadyPos = -1L
+            var readyFrozenSince = 0L
+            var prematureEndedRecoveries = 0
             while (isActive) {
                 updateOutput()
                 val current = controller
-                if (preparation?.isActive != true && current?.playWhenReady == true && current.playbackState == Player.STATE_BUFFERING) {
-                    if (NativePlaybackService.handlesCineJoyRecovery) { stalledSince = 0; delay(300); continue }
-                    if (stalledSince == 0L) stalledSince = android.os.SystemClock.elapsedRealtime()
-                    if (android.os.SystemClock.elapsedRealtime() - stalledSince > 30_000) recover()
-                } else stalledSince = 0
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (preparation?.isActive != true && current != null) {
+                    if (NativePlaybackService.handlesCineJoyRecovery) {
+                        stalledSince = 0
+                        readyFrozenSince = 0
+                    } else when {
+                        current.playWhenReady && current.playbackState == Player.STATE_BUFFERING -> {
+                            readyFrozenSince = 0
+                            if (stalledSince == 0L) stalledSince = now
+                            if (now - stalledSince > 30_000) recover()
+                        }
+                        current.playWhenReady && current.isPlaying && current.playbackState == Player.STATE_READY -> {
+                            stalledSince = 0
+                            val pos = current.currentPosition.coerceAtLeast(0L)
+                            if (lastReadyPos >= 0L && kotlin.math.abs(pos - lastReadyPos) < 100L) {
+                                if (readyFrozenSince == 0L) readyFrozenSince = now
+                                if (now - readyFrozenSince > 12_000L) {
+                                    readyFrozenSince = 0L
+                                    lastReadyPos = -1L
+                                    recover()
+                                }
+                            } else {
+                                lastReadyPos = pos
+                                readyFrozenSince = 0L
+                            }
+                        }
+                        current.playbackState == Player.STATE_ENDED &&
+                            current.duration > 120_000L &&
+                            current.currentPosition < current.duration - 25_000L &&
+                            prematureEndedRecoveries < 2 -> {
+                            stalledSince = 0
+                            readyFrozenSince = 0
+                            prematureEndedRecoveries++
+                            recover()
+                        }
+                        else -> {
+                            stalledSince = 0
+                            readyFrozenSince = 0
+                            if (current.playbackState == Player.STATE_READY && current.currentPosition < 5_000L) {
+                                prematureEndedRecoveries = 0
+                            }
+                        }
+                    }
+                } else {
+                    stalledSince = 0
+                    readyFrozenSince = 0
+                }
                 delay(300)
             }
         }

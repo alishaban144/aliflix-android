@@ -7,6 +7,7 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
 import androidx.compose.runtime.*
 import androidx.media3.common.*
+import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
@@ -15,6 +16,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.aliflix.app.player.LightweightSpeechBuffer
 import com.aliflix.app.player.LightweightSpeechRenderersFactory
+import com.aliflix.app.player.SubtitleCue
 import com.aliflix.tv.playback.languageMatches
 import com.aliflix.tvlink.TvPlayback
 import com.aliflix.tvlink.TvTrack
@@ -78,6 +80,21 @@ internal fun Player.chooseTrack(type: Int, choice: TvTrackOption?) {
     trackSelectionParameters = params.build()
 }
 
+internal fun audioCodecScore(format: Format, constrained: Boolean): Int {
+    val mime = format.sampleMimeType.orEmpty().lowercase(Locale.ROOT)
+    val codecScore = when {
+        mime == MimeTypes.AUDIO_AAC || mime.startsWith("mp4a") -> 40
+        mime == MimeTypes.AUDIO_OPUS || mime == MimeTypes.AUDIO_VORBIS ||
+            mime == MimeTypes.AUDIO_FLAC || mime == MimeTypes.AUDIO_MPEG -> 35
+        mime == MimeTypes.AUDIO_AC3 || mime == MimeTypes.AUDIO_E_AC3 || mime == MimeTypes.AUDIO_E_AC3_JOC -> 25
+        mime == MimeTypes.AUDIO_DTS || mime == MimeTypes.AUDIO_DTS_HD || mime == MimeTypes.AUDIO_DTS_EXPRESS -> 10
+        mime == MimeTypes.AUDIO_TRUEHD -> -100
+        else -> 15
+    }
+    val channelScore = if (constrained && format.channelCount in 1..2) 8 else if (format.channelCount in 1..2) 3 else 0
+    return codecScore + channelScore
+}
+
 private fun Player.restoreTrack(type: Int, preferred: TvTrack?) {
     if (preferred == null) return
     val options = currentTracks.options(type)
@@ -121,12 +138,14 @@ internal class TvPlayerEngine(
     private val context: Context,
     private val view: PlayerView,
     private val constrained: Boolean,
-    private val onFailure: () -> Unit,
+    private val onFailure: (PlaybackException) -> Unit,
+    private val onEmbeddedCues: (Boolean) -> Unit = {},
 ) {
-    // Only speech probabilities are needed for local alignment.
-    var speech = LightweightSpeechBuffer(maxPcmFrames = 0)
+    // Keep ~30 s of compact 16 kHz mono PCM16 (~960 KB) for live Whisper Sync With Audio.
+    var speech = LightweightSpeechBuffer(maxPcmFrames = 1_500)
         private set
     private var generation = 0L
+    private var activePayload: TvPlayback? = null
     var player: ExoPlayer? = null
         private set
     var tracks by mutableStateOf(Tracks.EMPTY)
@@ -135,7 +154,21 @@ internal class TvPlayerEngine(
         private set
     var selectedVideoHeight by mutableStateOf<Int?>(null)
         private set
+    @Volatile var lastEmbeddedCueText: String = ""
+        private set
+    @Volatile var lastVideoFrameAtMs: Long = 0L
+        private set
+    private val embeddedCueLock = Any()
+    private val embeddedCueHistory = ArrayDeque<SubtitleCue>(64)
     private var enhancer: LoudnessEnhancer? = null
+
+    fun clearEmbeddedCueHistory() {
+        synchronized(embeddedCueLock) { embeddedCueHistory.clear() }
+    }
+
+    fun snapshotEmbeddedCues(): List<SubtitleCue> = synchronized(embeddedCueLock) {
+        embeddedCueHistory.toList()
+    }
     private var session: MediaSession? = null
     private var boost = false
 
@@ -147,7 +180,8 @@ internal class TvPlayerEngine(
     ): Boolean {
         release()
         val owner = generation
-        speech = LightweightSpeechBuffer(maxPcmFrames = 0)
+        activePayload = payload
+        speech = LightweightSpeechBuffer(maxPcmFrames = 1_500)
         selectedVideoHeight = null
         // Wait briefly for SurfaceView attachment before calling prepare so API 30 MediaCodec binds cleanly.
         var attachWait = 0L
@@ -158,16 +192,38 @@ internal class TvPlayerEngine(
         currentCoroutineContext().ensureActive()
         if (generation != owner) return false
         val load = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(6_000, if (constrained) 18_000 else 40_000, 250, 1_000)
-            .setTargetBufferBytes((if (constrained) 14 else 38) * 1024 * 1024)
+            .setBufferDurationsMs(
+                if (constrained) 15_000 else 20_000,
+                if (constrained) 28_000 else 50_000,
+                1_500,
+                3_500,
+            )
+            .setTargetBufferBytes((if (constrained) 20 else 42) * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
-        val p = ExoPlayer.Builder(context, LightweightSpeechRenderersFactory(context, speech).setEnableDecoderFallback(true))
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        val p = ExoPlayer.Builder(
+            context,
+            LightweightSpeechRenderersFactory(
+                context,
+                speech,
+                disableAudioTrackPlaybackParams = constrained,
+            ).setEnableDecoderFallback(true),
+        )
             .setLoadControl(load)
             .setBandwidthMeter(sharedBandwidthMeter(context, constrained))
-            .setAudioAttributes(AudioAttributes.DEFAULT, true)
-            .setHandleAudioBecomingNoisy(true)
+            .setAudioAttributes(audioAttrs, true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            // HDMI-CEC/EDID micro-blips can broadcast AUDIO_BECOMING_NOISY and pause TV playback abruptly.
+            .setHandleAudioBecomingNoisy(false)
             .build()
+        lastVideoFrameAtMs = android.os.SystemClock.elapsedRealtime()
+        p.setVideoFrameMetadataListener { _, _, _, _ ->
+            lastVideoFrameAtMs = android.os.SystemClock.elapsedRealtime()
+        }
         player = p
         val prepared = CompletableDeferred<Boolean>()
         var frame = false
@@ -199,6 +255,39 @@ internal class TvPlayerEngine(
                     if (playbackState == Player.STATE_ENDED) prepared.complete(false)
                     checkReady()
                 }
+                override fun onCues(cueGroup: CueGroup) {
+                    if (p !== player) return
+                    val posSec = p.currentPosition.coerceAtLeast(0L) / 1000.0
+                    val text = cueGroup.cues.mapNotNull { it.text?.toString()?.trim()?.takeIf(String::isNotEmpty) }.joinToString(" / ")
+                    synchronized(embeddedCueLock) {
+                        val last = embeddedCueHistory.lastOrNull()
+                        if (last != null && kotlin.math.abs(posSec - last.startSeconds) > 20.0) {
+                            embeddedCueHistory.clear()
+                        }
+                        if (text.isEmpty()) {
+                            val prev = embeddedCueHistory.removeLastOrNull()
+                            if (prev != null) {
+                                val clampedEnd = posSec.coerceIn(prev.startSeconds + 0.3, prev.startSeconds + 6.0)
+                                embeddedCueHistory.addLast(prev.copy(endSeconds = clampedEnd))
+                            }
+                        } else {
+                            val prev = embeddedCueHistory.lastOrNull()
+                            if (prev != null && prev.text != text) {
+                                embeddedCueHistory.removeLast()
+                                val clampedEnd = posSec.coerceIn(prev.startSeconds + 0.3, prev.startSeconds + 6.0)
+                                embeddedCueHistory.addLast(prev.copy(endSeconds = clampedEnd))
+                            }
+                            if (prev?.text != text) {
+                                embeddedCueHistory.addLast(SubtitleCue(posSec, posSec + 3.0, text))
+                                while (embeddedCueHistory.size > 60) embeddedCueHistory.removeFirst()
+                            }
+                        }
+                    }
+                    if (text.isNotEmpty()) {
+                        lastEmbeddedCueText = text.take(120)
+                        onEmbeddedCues(true)
+                    }
+                }
                 override fun onTracksChanged(value: Tracks) {
                     if (p !== player) return
                     tracks = value
@@ -206,15 +295,17 @@ internal class TvPlayerEngine(
                         restored = true
                         if (payload.audio != null) {
                             p.restoreTrack(C.TRACK_TYPE_AUDIO, payload.audio)
-                        } else if (payload.originalLanguage.isNotBlank()) {
+                        } else {
                             val audioOpts = value.options(C.TRACK_TYPE_AUDIO)
-                            val alreadyOriginal = audioOpts.any {
-                                it.selected && languageMatches(it.format.language.orEmpty(), payload.originalLanguage)
-                            }
-                            if (!alreadyOriginal) {
-                                audioOpts.firstOrNull {
-                                    languageMatches(it.format.language.orEmpty(), payload.originalLanguage)
-                                }?.let { p.chooseTrack(C.TRACK_TYPE_AUDIO, it) }
+                            val targetLang = payload.originalLanguage.takeIf { it.isNotBlank() }
+                            val matchingLang = if (targetLang != null) {
+                                audioOpts.filter { languageMatches(it.format.language.orEmpty(), targetLang) }
+                            } else emptyList()
+                            val pool = matchingLang.ifEmpty { audioOpts }
+                            // Always prefer PCM-decodable codecs (AAC > AC3/EAC3 > DTS), never TrueHD on TV.
+                            val best = pool.maxByOrNull { audioCodecScore(it.format, constrained) }
+                            if (best != null && !best.selected) {
+                                p.chooseTrack(C.TRACK_TYPE_AUDIO, best)
                             }
                         }
                         p.restoreTrack(C.TRACK_TYPE_TEXT, payload.embeddedSubtitle)
@@ -225,8 +316,8 @@ internal class TvPlayerEngine(
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     if (p !== player) return
-                    android.util.Log.w("AliflixTV", error.errorCodeName)
-                    if (!prepared.complete(false) && ready) view.post { if (p === player) onFailure() }
+                    android.util.Log.w("AliflixTV", "player_error=${error.errorCodeName} http=${error.errorCode}")
+                    if (!prepared.complete(false) && ready) view.post { if (p === player) onFailure(error) }
                 }
             })
             view.resizeMode = if (payload.zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -268,6 +359,31 @@ internal class TvPlayerEngine(
         }
     }
 
+    /** Full codec teardown + socket-pool eviction after a stall, frozen frame, decoder glitch, or premature EOF. */
+    fun softRestart(positionMs: Long, stepDownQuality: Boolean): Boolean {
+        val p = player ?: return false
+        val payload = activePayload ?: return false
+        com.aliflix.tv.playback.TvPlaybackHttp.evictStreamingConnections()
+        if (stepDownQuality) {
+            val currentMax = selectedVideoHeight
+            val targetMax = when {
+                currentMax == null || currentMax > 720 -> 720
+                currentMax > 480 -> 480
+                else -> currentMax
+            }
+            selectVideoResolution(targetMax, targetMax <= 480)
+        }
+        return runCatching {
+            lastVideoFrameAtMs = android.os.SystemClock.elapsedRealtime()
+            p.stop()
+            p.clearMediaItems()
+            p.setMediaSource(payload.mediaSource(context), positionMs.coerceAtLeast(0L))
+            p.prepare()
+            p.playWhenReady = true
+            true
+        }.getOrDefault(false)
+    }
+
     fun selectVideoResolution(height: Int?, lowQuality: Boolean) {
         selectedVideoHeight = height
         player?.setTvQuality(lowQuality && height == null, constrained, exactHeight = height)
@@ -302,7 +418,11 @@ internal class TvPlayerEngine(
     fun release() {
         generation++
         ready = false
+        activePayload = null
         selectedVideoHeight = null
+        lastEmbeddedCueText = ""
+        lastVideoFrameAtMs = 0L
+        clearEmbeddedCueHistory()
         val previous = player
         player = null
         tracks = Tracks.EMPTY

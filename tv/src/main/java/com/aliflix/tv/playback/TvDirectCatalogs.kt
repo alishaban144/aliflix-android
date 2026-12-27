@@ -2,8 +2,12 @@ package com.aliflix.tv.playback
 
 import com.aliflix.tv.data.TvMedia
 import com.aliflix.tv.data.TvMediaType
+import com.aliflix.tv.data.TvSubtitleOption
 import com.aliflix.tv.data.fetch
 import com.aliflix.tv.data.fetchWithFinalUrl
+import com.aliflix.tv.data.isHearingImpairedName
+import com.aliflix.tv.data.isPartialSubtitleName
+import com.aliflix.tv.data.subtitleLanguage
 import com.aliflix.tvlink.TvStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -44,6 +48,8 @@ internal data class TvDirectStreamHit(
     val label: String,
     val stream: TvStream,
     val matchesOriginalAudio: Boolean = true,
+    val subtitles: List<TvSubtitleOption> = emptyList(),
+    val durationMs: Long = 0L,
 )
 
 private val ISO_LANG_GROUPS: List<Set<String>> = listOf(
@@ -97,6 +103,35 @@ internal fun parsePunkflixResponse(jsonText: String, originalLanguage: String): 
     val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
     val matchesOriginal = normOrig.isBlank() || normOrig == "und" || langs.isEmpty() ||
         langs.any { it == "und" || languageMatches(it, normOrig) }
+    val subArr = root.optJSONArray("subtitles")
+    val subtitles = if (subArr != null) {
+        (0 until subArr.length()).mapNotNull { i ->
+            val sub = subArr.optJSONObject(i) ?: return@mapNotNull null
+            val subUrl = sub.optString("url").trim()
+            val subUri = runCatching { URI(subUrl) }.getOrNull() ?: return@mapNotNull null
+            if (subUri.scheme != "https" || subUri.host.isNullOrBlank() || subUri.userInfo != null) return@mapNotNull null
+            val rawLang = sub.optString("language").trim()
+            val langCode = subtitleLanguage(rawLang)
+            if (langCode.length !in 2..3) return@mapNotNull null
+            val title = sub.optString("title").ifBlank { sub.optString("label") }.trim()
+            if (isPartialSubtitleName(title) || isPartialSubtitleName(subUrl)) return@mapNotNull null
+            val hi = isHearingImpairedName(title)
+            TvSubtitleOption(
+                id = "punkflix:$subUrl",
+                languageCode = langCode,
+                languageName = title.ifBlank { langCode.uppercase(Locale.ROOT) },
+                releaseName = "Stream · ${title.ifBlank { langCode.uppercase(Locale.ROOT) }}",
+                fileName = subUri.path.substringAfterLast('/').ifBlank { "$langCode.vtt" },
+                hearingImpaired = hi,
+                downloadToken = "",
+                hashMatched = true,
+                directUrl = subUrl,
+                referer = "https://player.vidcine.net/",
+                exactMuxed = true,
+                source = "punkflix",
+            )
+        }.distinctBy { it.directUrl }
+    } else emptyList()
     return TvDirectStreamHit(
         label = "Punkflix",
         stream = TvStream(
@@ -106,6 +141,8 @@ internal fun parsePunkflixResponse(jsonText: String, originalLanguage: String): 
             userAgent = TV_DIRECT_BROWSER_UA,
         ),
         matchesOriginalAudio = matchesOriginal,
+        subtitles = subtitles,
+        durationMs = root.optLong("duration_ms", 0L).coerceAtLeast(0L),
     )
 }
 
