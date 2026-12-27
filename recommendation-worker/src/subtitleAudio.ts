@@ -1,6 +1,8 @@
-import { RecommendationEnv, ServiceError } from './types';
+import { RecommendationEnv, ServiceError, type WorkersAiBinding } from './types';
 
 const MAX_WAV_BYTES = 640_044; // At most 20 seconds of 16 kHz, mono, PCM16 audio.
+const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const WORKERS_AI_WHISPER_MODEL = '@cf/openai/whisper-large-v3-turbo';
 
 export async function boundedBytes(body: ReadableStream<Uint8Array> | null, maximum: number): Promise<Uint8Array> {
   if (!body) throw new ServiceError('INVALID_AUDIO', 'Missing audio sample', 400, false);
@@ -64,9 +66,140 @@ export function speechTimingWords(raw: unknown, duration: number): { language: s
   return { language: typeof value.language === 'string' ? value.language.slice(0, 30) : '', words };
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function transcribeViaGroq(
+  bytes: Uint8Array,
+  languageHint: string,
+  model: string,
+  apiKey: string,
+): Promise<{ ok: boolean; status: number; json: unknown | null }> {
+  const form = new FormData();
+  form.set('file', new Blob([bytes], { type: 'audio/wav' }), 'sample.wav');
+  form.set('model', model);
+  if (languageHint) form.set('language', languageHint);
+  form.set('response_format', 'verbose_json');
+  form.set('temperature', '0');
+  form.append('timestamp_granularities[]', 'word');
+  form.append('timestamp_granularities[]', 'segment');
+  let upstream: Response;
+  try {
+    upstream = await fetch(GROQ_TRANSCRIPTION_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(18_000),
+    });
+  } catch {
+    return { ok: false, status: 504, json: null };
+  }
+  if (!upstream.ok) {
+    await upstream.body?.cancel();
+    return { ok: false, status: upstream.status, json: null };
+  }
+  const raw = await boundedBytes(upstream.body, 65_536);
+  try {
+    return { ok: true, status: 200, json: JSON.parse(new TextDecoder().decode(raw)) };
+  } catch {
+    return { ok: false, status: 502, json: null };
+  }
+}
+
+async function transcribeViaWorkersAi(
+  bytes: Uint8Array,
+  languageHint: string,
+  ai: WorkersAiBinding,
+  duration: number,
+): Promise<{ language: string; words: { text: string; start: number; end: number }[] } | null> {
+  const input: Record<string, unknown> = {
+    audio: uint8ToBase64(bytes),
+    task: 'transcribe',
+    vad_filter: true,
+  };
+  if (languageHint) input.language = languageHint;
+  let result: unknown;
+  try {
+    result = await ai.run(WORKERS_AI_WHISPER_MODEL, input);
+  } catch {
+    return null;
+  }
+  if (!result || typeof result !== 'object') return null;
+  const payload = result as {
+    language?: unknown;
+    transcription_info?: { language?: unknown };
+    words?: unknown;
+    segments?: unknown;
+  };
+  const langRaw = typeof payload.language === 'string'
+    ? payload.language
+    : typeof payload.transcription_info?.language === 'string'
+      ? payload.transcription_info.language
+      : languageHint;
+  const language = langRaw.slice(0, 30);
+
+  if (Array.isArray(payload.words) && Array.isArray(payload.segments)) {
+    try {
+      return speechTimingWords({ language, words: payload.words, segments: payload.segments }, duration);
+    } catch {
+      // Fall through to segment synthesis.
+    }
+  }
+
+  if (!Array.isArray(payload.segments)) return null;
+  const words: { text: string; start: number; end: number }[] = [];
+  for (const segItem of payload.segments) {
+    if (words.length >= 240) break;
+    if (!segItem || typeof segItem !== 'object') continue;
+    const s = segItem as Record<string, unknown>;
+    const start = s.start;
+    const end = s.end;
+    const text = typeof s.text === 'string' ? s.text.trim() : '';
+    if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (start < 0 || end <= start || end > duration + 0.5 || text.length === 0) continue;
+    const hasQuality = typeof s.no_speech_prob === 'number' && typeof s.avg_logprob === 'number';
+    if (hasQuality && ((s.no_speech_prob as number) >= 0.65 || (s.avg_logprob as number) <= -1.25)) continue;
+
+    // If Workers AI returns word timestamps inside a segment, use them directly.
+    if (Array.isArray(s.words) && s.words.length > 0) {
+      for (const wItem of s.words) {
+        if (words.length >= 240) break;
+        if (!wItem || typeof wItem !== 'object') continue;
+        const w = wItem as Record<string, unknown>;
+        const wt = typeof w.word === 'string' ? w.word.trim() : '';
+        if (wt && typeof w.start === 'number' && typeof w.end === 'number' &&
+            Number.isFinite(w.start) && Number.isFinite(w.end) && w.start >= 0 && w.end > w.start && w.end <= duration + 0.5) {
+          words.push({ text: wt, start: w.start, end: w.end });
+        }
+      }
+      continue;
+    }
+
+    const tokens = text.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const segDur = end - start;
+    const step = segDur / tokens.length;
+    for (let i = 0; i < tokens.length && words.length < 240; i++) {
+      words.push({
+        text: tokens[i].slice(0, 120),
+        start: start + i * step,
+        end: start + (i + 1) * step,
+      });
+    }
+  }
+  return { language, words };
+}
+
 /** Only bounded PCM samples are accepted; this endpoint never fetches a client-supplied URL. */
 export async function subtitleAudioTiming(request: Request, env: RecommendationEnv): Promise<Response> {
-  if (!env.GROQ_API_KEY) throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is unavailable', 503, true);
+  if (!env.GROQ_API_KEY && !env.AI) throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is unavailable', 503, true);
   if (!request.headers.get('content-type')?.startsWith('audio/wav')) throw new ServiceError('INVALID_AUDIO', 'Expected WAV audio', 415, false);
   const rawLang = new URL(request.url).searchParams.get('language')?.trim().toLowerCase() ?? '';
   const languageHint = /^[a-z]{2}$/.test(rawLang) ? rawLang : '';
@@ -76,25 +209,28 @@ export async function subtitleAudioTiming(request: Request, env: RecommendationE
   const cacheKey = new Request(`https://subtitle-timing.aliflix.invalid/v3/${languageHint || 'auto'}/${hash}`);
   const cached = await caches.default.match(cacheKey);
   if (cached) return cached;
-  const form = new FormData();
-  form.set('file', new Blob([bytes], { type: 'audio/wav' }), 'sample.wav');
-  form.set('model', 'whisper-large-v3');
-  if (languageHint) form.set('language', languageHint);
-  form.set('response_format', 'verbose_json');
-  form.set('temperature', '0');
-  form.append('timestamp_granularities[]', 'word');
-  form.append('timestamp_granularities[]', 'segment');
-  let upstream: Response;
-  try {
-    upstream = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST', headers: { Authorization: `Bearer ${env.GROQ_API_KEY}` }, body: form, signal: AbortSignal.timeout(25_000),
-    });
-  } catch { throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching timed out', 503, true); }
-  if (!upstream.ok) { await upstream.body?.cancel(); throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is temporarily unavailable', 503, true); }
-  const raw = await boundedBytes(upstream.body, 65_536);
-  let json: unknown;
-  try { json = JSON.parse(new TextDecoder().decode(raw)); } catch { throw new ServiceError('INVALID_SPEECH_RESPONSE', 'Speech timing was unavailable', 502, true); }
-  const response = Response.json(speechTimingWords(json, duration), { headers: { 'Cache-Control': 'public, max-age=86400' } });
+
+  let timing: { language: string; words: { text: string; start: number; end: number }[] } | null = null;
+
+  if (env.GROQ_API_KEY) {
+    for (const model of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
+      const attempt = await transcribeViaGroq(bytes, languageHint, model, env.GROQ_API_KEY);
+      if (attempt.ok && attempt.json != null) {
+        timing = speechTimingWords(attempt.json, duration);
+        break;
+      }
+    }
+  }
+
+  if (!timing && env.AI) {
+    timing = await transcribeViaWorkersAi(bytes, languageHint, env.AI, duration);
+  }
+
+  if (!timing) {
+    throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is temporarily unavailable', 503, true);
+  }
+
+  const response = Response.json(timing, { headers: { 'Cache-Control': 'public, max-age=86400' } });
   await caches.default.put(cacheKey, response.clone());
   return response;
 }

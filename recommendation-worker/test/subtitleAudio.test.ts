@@ -86,3 +86,63 @@ it('ignores invalid language hints cleanly and rate limits before processing aud
   const response = await worker.fetch(new Request('https://test/v3/subtitles/audio-timing', { method: 'POST' }), { RECOMMENDATION_RATE_LIMITER: { limit: async () => ({ success: false }) } } as any);
   expect(response.status).toBe(429); expect(fetchSpy).not.toHaveBeenCalled();
 });
+
+it('falls back from Groq whisper-large-v3 429 to whisper-large-v3-turbo', async () => {
+  vi.spyOn(caches.default, 'match').mockResolvedValue(undefined);
+  vi.spyOn(caches.default, 'put').mockResolvedValue(undefined);
+  const models: string[] = [];
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    const model = String((init?.body as FormData).get('model'));
+    models.push(model);
+    if (model === 'whisper-large-v3') {
+      return new Response('rate limited', { status: 429 });
+    }
+    return Response.json({
+      language: 'english',
+      words: [{ word: 'Fallback', start: 0.5, end: 1.0 }, { word: 'worked', start: 1.0, end: 1.5 }],
+      segments: [{ start: 0.4, end: 1.6, no_speech_prob: 0.1, avg_logprob: -0.2 }],
+    });
+  });
+  const response = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=en', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav(),
+    }),
+    { GROQ_API_KEY: 'test' } as any,
+  );
+  expect(response.status).toBe(200);
+  expect(models).toEqual(['whisper-large-v3', 'whisper-large-v3-turbo']);
+  const json = await response.json() as { language: string; words: Array<{ text: string }> };
+  expect(json.words.map(w => w.text)).toEqual(['Fallback', 'worked']);
+  expect(fetchSpy).toHaveBeenCalledTimes(2);
+});
+
+it('falls back to Workers AI @cf/openai/whisper-large-v3-turbo when both Groq models fail', async () => {
+  vi.spyOn(caches.default, 'match').mockResolvedValue(undefined);
+  vi.spyOn(caches.default, 'put').mockResolvedValue(undefined);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('quota exhausted', { status: 429 }));
+  const aiRun = vi.fn(async (model: string, input: Record<string, unknown>) => {
+    expect(model).toBe('@cf/openai/whisper-large-v3-turbo');
+    expect(typeof input.audio).toBe('string');
+    expect(input.language).toBe('en');
+    return {
+      transcription_info: { language: 'english' },
+      segments: [
+        { start: 0.5, end: 2.5, text: 'Our American friends', no_speech_prob: 0.05, avg_logprob: -0.3 },
+        { start: 2.6, end: 3.6, text: 'hallucination', no_speech_prob: 0.9, avg_logprob: -0.3 },
+      ],
+    };
+  });
+  const response = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=en', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav(),
+    }),
+    { GROQ_API_KEY: 'test', AI: { run: aiRun } } as any,
+  );
+  expect(response.status).toBe(200);
+  expect(aiRun).toHaveBeenCalledTimes(1);
+  const json = await response.json() as { language: string; words: Array<{ text: string; start: number; end: number }> };
+  expect(json.language).toBe('english');
+  expect(json.words.map(w => w.text)).toEqual(['Our', 'American', 'friends']);
+  expect(json.words[0].start).toBeCloseTo(0.5, 3);
+  expect(json.words[2].end).toBeCloseTo(2.5, 3);
+});
