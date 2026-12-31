@@ -45,13 +45,12 @@ internal object StartupStreamCache {
     fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         if (request.isLocalMedia) return DefaultDataSource.Factory(context)
         val config = NetworkPlaybackProfile.current(context)
-        val headers = PlaybackNavigationPolicy.streamRequestHeaders(request.url, request.referer)
         val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
             .setConnectTimeoutMs(config.httpConnectTimeoutMs).setReadTimeoutMs(config.httpReadTimeoutMs)
             .setAllowCrossProtocolRedirects(true)
             .setTransferListener(NetworkPlaybackProfile.transferListener())
-            .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
-        val scoped = ResolvingDataSource.Factory(http) { spec ->
+        val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(http) { request.referer }
+        val scoped = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
             request.resolveStreamSpec(spec)
         }
         val fragments = androidx.media3.datasource.DataSource.Factory {
@@ -134,6 +133,14 @@ internal object StartupStreamCache {
                     }
                     val groups = player.currentTracks.groups
                     check(groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }) { "No playable video" }
+                    val maxObservedHeight = groups.asSequence()
+                        .filter { it.type == C.TRACK_TYPE_VIDEO }
+                        .flatMap { group -> (0 until group.length).asSequence().map { group.getTrackFormat(it).height } }
+                        .filter { it > 0 }
+                        .maxOrNull() ?: 0
+                    if (maxObservedHeight > 0) {
+                        rememberObservedStreamHeight(request.url, maxObservedHeight)
+                    }
                     val audioGroups = groups.filter { it.type == C.TRACK_TYPE_AUDIO }
                     check(audioGroups.any { it.isSelected } || !expectsAudio && audioGroups.isEmpty()) { "No playable audio" }
                     if (requireAudioLanguage) {

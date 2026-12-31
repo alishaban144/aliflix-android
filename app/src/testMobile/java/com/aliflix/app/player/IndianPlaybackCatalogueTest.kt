@@ -38,7 +38,7 @@ class IndianPlaybackCatalogueTest {
         )
     }
 
-    @Test fun prioritizesMegacloudAndSelectsExactEpisodeNumber() {
+    @Test fun prioritizesAkCloudUpCloudThenMegaCloudAndSelectsExactEpisodeNumber() {
         val servers = Jsoup.parse("""
             <a class="link-item" data-id="first">UpCloud</a>
             <a class="link-item" data-id="backup">AKCloud</a>
@@ -47,7 +47,7 @@ class IndianPlaybackCatalogueTest {
             <a class="eps-item" data-id="episode1" title="Eps 1: Pilot"></a>
         """.trimIndent())
         val links = IndianPlaybackCatalogue.parseHiMoviesServers(servers, "https://himovies.bz", "https://himovies.bz/movie/test")
-        assertEquals(listOf("MegaCloud", "UpCloud", "AKCloud"), links.map { it.server })
+        assertEquals(listOf("AKCloud", "UpCloud", "MegaCloud"), links.map { it.server })
         assertEquals("episode1", IndianPlaybackCatalogue.hiMoviesNumberedId(servers, ".eps-item", "Eps", 1))
         assertNull(IndianPlaybackCatalogue.hiMoviesNumberedId(servers, ".eps-item", "Eps", 2))
     }
@@ -88,15 +88,25 @@ class IndianPlaybackCatalogueTest {
         assertEquals(MobilePlaybackProvider.PUNKFLIX, winner.source.identity)
     }
 
-    @Test fun cinegoAcceptsVidsrcShAndRejectsUnapprovedEmbeds() {
+    @Test fun cinegoPrioritizesVidfastThenVixSrcBeforeVidsrcShAndRejectsUnapprovedEmbeds() {
         val doc = Jsoup.parse(
-            """<div class="sv-item" data-id="https://vidsrc.sh/embed/movie/123" data-srv="Vidsrc"></div>
-               <div class="sv-item" data-id="https://megacloudx.net/e/456" data-srv="MegaCloud"></div>
+            """<div class="sv-item" data-id="https://megacloudx.net/e/456" data-srv="MegaCloud"></div>
+               <div class="sv-item" data-id="https://vidsrc.sh/embed/movie/123" data-srv="Vidsrc"></div>
+               <div class="sv-item" data-id="https://vixsrc.to/movie/123" data-srv="VixSrc"></div>
+               <div class="sv-item" data-id="https://vidfast.pro/movie/123" data-srv="VidFast"></div>
                <div class="sv-item" data-id="https://untrusted.example/e/789" data-srv="Bad"></div>""",
             "https://cinego.ws/movie/test/",
         )
         val links = IndianPlaybackCatalogue.parseCinegoServers(doc)
-        assertEquals(listOf("https://vidsrc.sh/embed/movie/123", "https://megacloudx.net/e/456"), links.map { it.url })
+        assertEquals(
+            listOf(
+                "https://vidfast.vc/movie/123?autoPlay=true",
+                "https://vixsrc.to/movie/123",
+                "https://vidsrc.sh/embed/movie/123",
+                "https://megacloudx.net/e/456",
+            ),
+            links.map { it.url },
+        )
 
         val englishMovie = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource(MobilePlaybackProvider.FLIXER))
         val fallbacks = playbackSourceFallbacks(englishMovie, PlaybackPreferences()).map { it.source.identity }

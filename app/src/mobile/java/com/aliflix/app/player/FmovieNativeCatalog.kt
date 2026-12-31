@@ -101,9 +101,10 @@ internal fun fmoviePageEmbeds(page: Document, selection: PlaybackSelection): Lis
                 .find(server.attr("onclick"))?.groupValues?.get(1) ?: return@mapNotNull null
             config.optString(key)
         }
-        if (!validEmbed(url) || !seenUrls.add(url)) return@mapNotNull null
-        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
-        Triple(priorityFor(host, key.lowercase()), name, url)
+        val normalizedUrl = normalizeNativeEmbedUrl(url)
+        if (!validEmbed(normalizedUrl) || !seenUrls.add(normalizedUrl)) return@mapNotNull null
+        val host = runCatching { URI(normalizedUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        Triple(priorityFor(host, key.lowercase()), name, normalizedUrl)
     }
     // Ramoflix's `var Servers = {...}` also exposes working mirrors (superembed/vidfast, vidsrc2/vidzee)
     // that may not have visible button elements in the theme HTML.
@@ -114,7 +115,7 @@ internal fun fmoviePageEmbeds(page: Document, selection: PlaybackSelection): Lis
         "embedru" to "Vidsrc",
         "movieclub" to "111movies",
     ).mapNotNull { (key, fallbackName) ->
-        val url = config.optString(key)
+        val url = normalizeNativeEmbedUrl(config.optString(key))
         if (!validEmbed(url) || !seenUrls.add(url)) return@mapNotNull null
         val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
         Triple(priorityFor(host, key), fallbackName, url)

@@ -394,4 +394,20 @@ class DownloadPreparationBatchTest {
         assertTrue(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_RESTARTING)))
     }
 
+    @Test fun expiredDownloadUrlDetectionHandlesFlagsTokenExpiryAgeAndLocalUrls() {
+        val now = 1_750_000_000_000L
+        val nowSec = now / 1_000L
+        // Explicit flaggedExpired always refreshes.
+        assertTrue(isDownloadUrlLikelyExpired("https://cdn.example/video.m3u8", now, flaggedExpired = true, nowMs = now))
+        // Past or within 60s safety margin of exp= token refreshes immediately.
+        assertTrue(isDownloadUrlLikelyExpired("https://cdn.example/video.m3u8?exp=${nowSec + 30}", now, flaggedExpired = false, nowMs = now))
+        // Fresh future token + recent startTime does NOT refresh.
+        assertFalse(isDownloadUrlLikelyExpired("https://cdn.example/video.m3u8?exp=${nowSec + 3600}", now - 60_000L, flaggedExpired = false, nowMs = now))
+        // Age beyond 20m refreshes even without explicit exp= query param.
+        assertTrue(isDownloadUrlLikelyExpired("https://cdn.example/video.m3u8", now - 21 * 60_000L, flaggedExpired = false, nowMs = now))
+        // Local loopback / non-HTTP URLs never trigger expired-link refresh unless explicitly flagged.
+        assertFalse(isDownloadUrlLikelyExpired("http://127.0.0.1:8080/video.m3u8", now - 60 * 60_000L, flaggedExpired = false, nowMs = now))
+        assertFalse(isDownloadUrlLikelyExpired("file:///sdcard/video.mp4", now - 60 * 60_000L, flaggedExpired = false, nowMs = now))
+    }
+
 }

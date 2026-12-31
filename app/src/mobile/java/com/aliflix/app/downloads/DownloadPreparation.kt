@@ -150,28 +150,137 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     fun routeBudgetFor(provider: PlaybackProvider): Long = when {
         provider == MobilePlaybackProvider.SERIENSTREAM && networkConfig.tier == NetworkTier.SLOW -> 45_000L
         provider == MobilePlaybackProvider.SERIENSTREAM -> 38_000L
+        provider == MobilePlaybackProvider.MOVY -> 14_000L
         networkConfig.tier == NetworkTier.SLOW -> 32_000L
         else -> 25_000L
     }
     val strictAudio = requiredAudio == "Default"
-    val routes = providers.map { DownloadProbeRoute(it) }
-    val discovery = discoverDownloadWithAudioFallback(
-        routes = routes,
-        strictAudio = strictAudio,
-        stopAtFirst = !browseSources,
-        budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
-        parallelism = networkConfig.downloadDiscoveryParallelism,
-        alternates = { alternateRoutes[it].orEmpty() },
-        onUpdate = onUpdate,
-    ) { route, strict ->
-        sourceProbeSlots.withPermit {
-            withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strict) }
+    var preloadedPrepared: PreparedDownload? = null
+    if (failedRoute == null && strictAudio) {
+        val preloaded = DetailPreloadStore.takeReadyOrCancelForDownload(selection)
+        val usablePreload = preloaded?.takeUnless { entry ->
+            entry.request.mimeType == "video/mp4" && entry.request.preferredVideoHeight in 1..480
+        }
+        if (usablePreload != null) {
+            preloadedPrepared = runCatching {
+                val readyReq = usablePreload.request.copy(
+                    selectionJson = usablePreload.selection.nativeJson(),
+                    subtitleLanguage = language.lowercase(),
+                    positionMs = 0,
+                    preferredVideoWidth = 0,
+                    preferredVideoHeight = 0,
+                )
+                inspectDownload(usablePreload.selection, readyReq, language).copy(server = usablePreload.server)
+                    .takeIf { it.qualities.isNotEmpty() }
+            }.getOrNull()
+        }
+    }
+    if (preloadedPrepared != null) {
+        val initialOptions = preloadedPrepared.qualities.map { DownloadOption(it, preloadedPrepared) }
+        if (!browseSources) {
+            onUpdate(DownloadDiscovery(initialOptions, true))
+            return preloadedPrepared
+        }
+        onUpdate(DownloadDiscovery(initialOptions, false))
+    }
+    val preloadedProvider = preloadedPrepared?.selection?.source?.identity
+    val routes = providers
+        .filterNot { it == preloadedProvider }
+        .map { DownloadProbeRoute(it) }
+    val preloadedOptions = preloadedPrepared?.qualities?.map { DownloadOption(it, preloadedPrepared) }.orEmpty()
+    val mergedOnUpdate: (DownloadDiscovery) -> Unit = if (preloadedOptions.isEmpty()) onUpdate else { update ->
+        val combined = (preloadedOptions + update.options).distinctBy { it.id }
+        onUpdate(update.copy(options = combined))
+    }
+    val discovery = if (routes.isEmpty() && preloadedOptions.isNotEmpty()) {
+        DownloadDiscovery(preloadedOptions, true).also(onUpdate)
+    } else {
+        discoverDownloadWithAudioFallback(
+            routes = routes,
+            strictAudio = strictAudio,
+            stopAtFirst = !browseSources,
+            budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
+            parallelism = networkConfig.downloadDiscoveryParallelism,
+            alternates = { alternateRoutes[it].orEmpty() },
+            onUpdate = mergedOnUpdate,
+        ) { route, strict ->
+            sourceProbeSlots.withPermit {
+                withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strict) }
+            }
+        }.let { result ->
+            if (preloadedOptions.isEmpty()) result
+            else result.copy(options = (preloadedOptions + result.options).distinctBy { it.id })
         }
     }
     if (discovery.options.isEmpty()) {
         requiredVerification.get()?.let { throw it }
     }
     return discovery.prepared()
+}
+
+/**
+ * Re-resolves a fresh stream URL for a paused/failed download whose signed CDN token expired,
+ * preserving the user's chosen quality, audio language, and already-fetched subtitles when possible.
+ */
+internal suspend fun refreshExpiredDownloadRequest(
+    activity: ComponentActivity,
+    host: FrameLayout,
+    saved: SavedDownload,
+): DownloadRequest {
+    val selection = saved.selection
+    val language = saved.playback.subtitleLanguage
+    val autoSubtitles = saved.playback.offlineAutoSubtitles
+    val targetHeight = saved.quality.trim().removeSuffix("p").toIntOrNull() ?: 0
+    val progress = (activity.application as AliflixApplication).playbackProgressStore
+    val preferredProvider = selection.source.identity
+    val refreshedPrepared = runCatching {
+        withTimeout(22_000L) {
+            var server = ""
+            val request = NativeStreamResolver(activity, progress, host).use { resolver ->
+                resolver.resolve(
+                    selection = selection,
+                    positionMs = 0,
+                    excluded = emptySet(),
+                    automaticMovieAudio = true,
+                    allowVerification = false,
+                    respectPlaybackQualityPreference = false,
+                    onServer = { server = it },
+                )
+            }
+            val readyReq = request.copy(
+                selectionJson = selection.nativeJson(),
+                subtitleLanguage = language.lowercase(),
+                subtitlesVtt = saved.playback.subtitlesVtt,
+                positionMs = 0,
+            )
+            inspectDownload(selection, readyReq, language).copy(server = server)
+                .takeIf { it.qualities.isNotEmpty() }
+        }
+    }.getOrNull() ?: prepareDownload(
+        activity = activity,
+        host = host,
+        selection = selection.copy(source = PlaybackProviderRepository(activity).preferences.value.sourceFor(selection.media, preferredProvider)),
+        language = language,
+        allowVerification = false,
+        browseSources = false,
+    ).let { prepared ->
+        if (saved.playback.subtitlesVtt.isNotBlank() && prepared.playback.subtitlesVtt.isBlank()) {
+            prepared.copy(playback = prepared.playback.copy(subtitlesVtt = saved.playback.subtitlesVtt))
+        } else prepared
+    }
+    val chosenQuality = closestDownloadQuality(refreshedPrepared.qualities, targetHeight)
+    val matchingAudioIndex = saved.playback.sourceAudioLanguage
+        .takeIf { it.isNotBlank() }
+        ?.let { lang ->
+            refreshedPrepared.audioTracksFor(chosenQuality)
+                .firstOrNull { it.language.equals(lang, ignoreCase = true) }?.index
+        }
+    return refreshedPrepared.downloadRequest(
+        quality = chosenQuality,
+        language = language,
+        autoSubtitles = autoSubtitles,
+        audioIndex = matchingAudioIndex,
+    )
 }
 
 internal suspend fun prepareDownloadBatch(activity: ComponentActivity, host: FrameLayout,

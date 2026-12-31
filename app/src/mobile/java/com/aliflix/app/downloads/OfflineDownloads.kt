@@ -82,8 +82,16 @@ internal class OfflineDownloads private constructor(val context: Context) {
             override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
                 if (finalException != null) {
                     val quota = generateSequence(finalException as Throwable?) { it.cause }.any { it is DownloadStorageException }
-                    val reason = if (quota) "Free space or increase the download limit in Settings." else "Download interrupted. Retry when connected."
-                    preferences.edit().putString("error:${download.request.id}", reason).apply()
+                    val expired = !quota && isExpiredDownloadException(finalException)
+                    val reason = when {
+                        quota -> "Free space or increase the download limit in Settings."
+                        expired -> "Stream link expired. Tap retry to refresh."
+                        else -> "Download interrupted. Retry when connected."
+                    }
+                    preferences.edit().apply {
+                        putString("error:${download.request.id}", reason)
+                        if (expired) putBoolean("expired:${download.request.id}", true)
+                    }.apply()
                     message.value = reason
                 }
                 refresh()
@@ -92,6 +100,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
             override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
                 preferences.edit()
                     .remove("error:${download.request.id}")
+                    .remove("expired:${download.request.id}")
                     .remove("release:${download.request.id}")
                     .apply()
                 refresh()
@@ -262,18 +271,26 @@ internal class OfflineDownloads private constructor(val context: Context) {
         val fits = withContext(Dispatchers.IO) { downloadFits(cache.cacheSpace, reserved, incoming, limitBytes, directory.usableSpace) }
         check(fits) { "Free space or increase the download limit in Settings." }
         requests.forEach {
-            preferences.edit().remove("error:${it.id}").apply()
+            preferences.edit().remove("error:${it.id}").remove("expired:${it.id}").apply()
             // Large caption payloads stay in-process instead of crossing Binder's 1 MB limit.
             manager.addDownload(it, 0)
         }
         DownloadService.sendResumeDownloads(context, OfflineDownloadService::class.java, true)
     }
 
+    fun needsUrlRefreshToResume(item: SavedDownload, nowMs: Long = System.currentTimeMillis()): Boolean =
+        isDownloadUrlLikelyExpired(
+            url = item.playback.url,
+            startTimeMs = item.download.startTimeMs,
+            flaggedExpired = preferences.getBoolean("expired:${item.id}", false),
+            nowMs = nowMs,
+        )
+
     fun pause(id: String) {
         manager.setStopReason(id, 1)
     }
     fun resume(item: SavedDownload) {
-        preferences.edit().remove("error:${item.id}").apply()
+        preferences.edit().remove("error:${item.id}").remove("expired:${item.id}").apply()
         manager.setStopReason(item.id, 0)
         DownloadService.sendResumeDownloads(context, OfflineDownloadService::class.java, true)
     }
@@ -297,17 +314,40 @@ internal class DownloadStorageException : IOException("Download storage limit re
 internal fun shouldRunDownloadProgressTicker(downloadsPaused: Boolean, states: Collection<Int>): Boolean =
     !downloadsPaused && states.any { it == Download.STATE_DOWNLOADING || it == Download.STATE_RESTARTING }
 
+internal fun isExpiredDownloadException(error: Throwable?): Boolean =
+    generateSequence(error) { it.cause }.take(8).any { cause ->
+        cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode in setOf(401, 403, 410)
+    }
+
+internal fun isDownloadUrlLikelyExpired(
+    url: String,
+    startTimeMs: Long,
+    flaggedExpired: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    if (flaggedExpired) return true
+    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT).orEmpty()
+    if (scheme != "http" && scheme != "https") return false
+    val host = uri.host?.lowercase(java.util.Locale.ROOT).orEmpty()
+    if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return false
+    val tokenExpiry = PlaybackRouteStore.extractTokenExpiryMillis(url)
+    if (tokenExpiry != null && nowMs >= tokenExpiry - PlaybackRouteStore.TOKEN_EXPIRY_SAFETY_MARGIN_MS) {
+        return true
+    }
+    return startTimeMs > 0L && nowMs - startTimeMs > PlaybackRouteStore.DIRECT_STREAM_MAX_AGE_MS
+}
+
 internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Factory {
     val config = NetworkPlaybackProfile.current()
     val referer = request.referer.trim()
-    val headers = PlaybackNavigationPolicy.streamRequestHeaders(request.url, referer)
     val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
         .setConnectTimeoutMs(config.httpConnectTimeoutMs.coerceAtLeast(10_000))
         .setReadTimeoutMs(config.httpReadTimeoutMs.coerceAtLeast(15_000))
         .setAllowCrossProtocolRedirects(true)
         .setTransferListener(NetworkPlaybackProfile.transferListener())
-        .apply { if (headers.isNotEmpty()) setDefaultRequestProperties(headers) }
-    val scoped = ResolvingDataSource.Factory(http) { spec ->
+    val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(http) { referer }
+    val scoped = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
         request.resolveStreamSpec(spec)
     }
     val compat = DataSource.Factory {

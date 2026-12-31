@@ -1654,7 +1654,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         allowVerification = false,
                                         onServer = { server = it },
                                     )
-                                    check(request.url != active.url) { "Duplicate stream URL" }
+                                    check(
+                                        PlaybackNavigationPolicy.normalizedStreamIdentity(request.url) !=
+                                            PlaybackNavigationPolicy.normalizedStreamIdentity(active.url),
+                                    ) { "Duplicate stream URL" }
                                     frameProbe.acquire()
                                     try {
                                         StartupStreamCache.awaitPlayable(
@@ -2515,8 +2518,16 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         ?.takeIf { pinned || relaxedAudioPass || acceptsAutomaticMovieAudio(it.first, it.third) }
                     detailWarm = null
                     warmedEpisode = null
+                    val raceQualityGraceMs = if (!pinned &&
+                        NetworkPlaybackProfile.current(this@NativePlayerActivity).tier != NetworkTier.SLOW &&
+                        settingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW
+                    ) 650L else 0L
                     val winner = try {
-                        warmed ?: racePlaybackSources(batch) { candidate ->
+                        warmed ?: racePlaybackSources(
+                            candidates = batch,
+                            qualityGraceMs = raceQualityGraceMs,
+                            qualityScore = { (_, _, resolvedRequest) -> cachedStreamHeight(resolvedRequest) },
+                        ) { candidate ->
                             val adapter = NativeStreamResolver(this@NativePlayerActivity, progress, resolverHost)
                             var server = ""
                             val attemptStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -2525,6 +2536,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             val savedServer = if (candidate.source == savedRoute?.selection?.source) savedRoute.server else if (candidate.source.identity.name == savedProvider) history.getString("$seriesKey:server", null) else null
                             try {
                                 val baseBudget: Long = when {
+                                    candidate.source.identity == MobilePlaybackProvider.MOVY -> 15_000
                                     batch.size > 1 && !pinned && candidate.source.identity in setOf(
                                         com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM,
                                         MobilePlaybackProvider.FILMO,
@@ -2541,7 +2553,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         MobilePlaybackProvider.FILMO,
                                         MobilePlaybackProvider.ANIWORLD,
                                     ) -> 60_000
-                                    candidate.source.identity in setOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO) -> 36_000
+                                    candidate.source.identity in setOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO) -> 30_000
                                     candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.MIRURO -> 45_000
                                     candidate.source.identity in setOf(
                                         com.aliflix.app.model.PlaybackProviderId.CINEJOY,
@@ -2549,7 +2561,6 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
                                         com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
                                         com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES,
-                                        com.aliflix.app.model.MobilePlaybackProvider.MOVY,
                                     ) -> 35_000
                                     else -> 20_000
                                 }

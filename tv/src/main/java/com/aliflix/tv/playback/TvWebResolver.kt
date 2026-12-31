@@ -249,7 +249,7 @@ internal class TvWebResolver(private val activity: Activity) {
             root.addView(host, 0, ViewGroup.LayoutParams(640, 360))
             host.addView(view, FrameLayout.LayoutParams(640, 360))
             if (parent == null || (batch.size == 1 && PlaybackNavigationPolicy.shouldLoadEmbedDirectly(candidate.embedUrl))) {
-                val loadUrl = if (parent == null) top else candidate.embedUrl
+                val loadUrl = com.aliflix.app.player.normalizeNativeEmbedUrl(if (parent == null) top else candidate.embedUrl)
                 view.loadUrl(loadUrl, mapOf("Referer" to candidate.referer))
                 if (!bridge || !documentScript || topHost == "flixer.gd") domProbeJob = launch {
                     while (isActive && !result.isCompleted && !rendererGone) {
@@ -269,7 +269,8 @@ internal class TvWebResolver(private val activity: Activity) {
                 }
             } else {
                 val frames = batch.joinToString("") {
-                    "<iframe src='${TextUtils.htmlEncode(it.embedUrl)}' allow='autoplay; fullscreen' " +
+                    val normalizedEmbed = com.aliflix.app.player.normalizeNativeEmbedUrl(it.embedUrl)
+                    "<iframe src='${TextUtils.htmlEncode(normalizedEmbed)}' allow='autoplay; fullscreen' " +
                         "style='border:0;width:100vw;height:${100 / batch.size}vh'></iframe>"
                 }
                 view.loadDataWithBaseURL(parent, "<html><meta name='viewport' content='width=device-width,initial-scale=1'>" +

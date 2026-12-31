@@ -435,4 +435,104 @@ class PlaybackSourceFallbackTest {
         assertFalse(capped.shouldPrepare)
         assertTrue(capped.exhaustSingleRouteProvider)
     }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun qualityGraceUpgrades720pTo1080pWithinWindowAndReturnsImmediatelyFor1080pOrUnknown() = runTest {
+        // 1. 720p wins first, 1080p arrives at +200ms (< 650ms grace) -> upgrades to 1080p at 200ms.
+        val t0 = testScheduler.currentTime
+        val upgraded = firstSuccessfulWithQualityGrace<Pair<String, Int>>(
+            candidates = listOf(
+                suspend { delay(100); "fast-720" to 720 },
+                suspend { delay(300); "hd-1080" to 1080 },
+            ),
+            parallelism = 2,
+            graceWindowMs = 650L,
+            qualityScore = { it.second },
+        )
+        assertEquals("hd-1080", upgraded.first)
+        assertEquals(300L, testScheduler.currentTime - t0)
+
+        // 2. 720p wins first, 1080p is too slow (1500ms > 650ms grace) -> settles on 720p at 750ms.
+        val t1 = testScheduler.currentTime
+        val settled = firstSuccessfulWithQualityGrace<Pair<String, Int>>(
+            candidates = listOf(
+                suspend { delay(100); "fast-720" to 720 },
+                suspend { delay(1_500); "slow-1080" to 1080 },
+            ),
+            parallelism = 2,
+            graceWindowMs = 650L,
+            qualityScore = { it.second },
+        )
+        assertEquals("fast-720", settled.first)
+        assertEquals(750L, testScheduler.currentTime - t1)
+
+        // 3. 1080p wins first -> returns immediately (0ms grace added).
+        val t2 = testScheduler.currentTime
+        val instantHd = firstSuccessfulWithQualityGrace<Pair<String, Int>>(
+            candidates = listOf(
+                suspend { delay(100); "instant-1080" to 1080 },
+                suspend { delay(1_500); "slow-2160" to 2160 },
+            ),
+            parallelism = 2,
+            graceWindowMs = 650L,
+            qualityScore = { it.second },
+        )
+        assertEquals("instant-1080", instantHd.first)
+        assertEquals(100L, testScheduler.currentTime - t2)
+
+        // 4. Unknown height (0) wins first -> returns immediately without waiting.
+        val t3 = testScheduler.currentTime
+        val instantUnknown = firstSuccessfulWithQualityGrace<Pair<String, Int>>(
+            candidates = listOf(
+                suspend { delay(100); "mp4-unknown" to 0 },
+                suspend { delay(1_500); "slow-1080" to 1080 },
+            ),
+            parallelism = 2,
+            graceWindowMs = 650L,
+            qualityScore = { it.second },
+        )
+        assertEquals("mp4-unknown", instantUnknown.first)
+        assertEquals(100L, testScheduler.currentTime - t3)
+
+        // 5. Disabled grace (0ms) -> 720p returns immediately.
+        val t4 = testScheduler.currentTime
+        val noGrace = firstSuccessfulWithQualityGrace<Pair<String, Int>>(
+            candidates = listOf(
+                suspend { delay(100); "fast-720" to 720 },
+                suspend { delay(200); "hd-1080" to 1080 },
+            ),
+            parallelism = 2,
+            graceWindowMs = 0L,
+            qualityScore = { it.second },
+        )
+        assertEquals("fast-720", noGrace.first)
+        assertEquals(100L, testScheduler.currentTime - t4)
+    }
+
+    @Test fun cachedStreamHeightReadsObservedTracksRequestHintAndManifestCacheAndMovyBudgetIsCapped() {
+        clearObservedStreamHeights()
+        try {
+            assertEquals(14_000L, resolveBudgetMillis(MobilePlaybackProvider.MOVY))
+
+            val baseReq = NativePlaybackRequest(
+                "https://cdn.example/stream/master.m3u8?token=abc", "application/x-mpegURL",
+                "https://example.test/", "agent", "", "Test", 0, true,
+            )
+            assertEquals(0, cachedStreamHeight(baseReq))
+
+            // Manifest cache fallback parses RESOLUTION=WxH.
+            val masterBody = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nv720.m3u8\n"
+            InMemoryManifestCache.shared.put(baseReq.url, baseReq.url, masterBody.toByteArray(), "application/vnd.apple.mpegurl")
+            assertEquals(720, cachedStreamHeight(baseReq))
+
+            // Explicit request hint takes precedence over manifest cache.
+            assertEquals(1080, cachedStreamHeight(baseReq.copy(preferredVideoHeight = 1080)))
+
+            // Observed Media3 track height matches across rotated tokens via normalized identity.
+            rememberObservedStreamHeight("https://cdn.example/stream/master.m3u8?token=rotated", 2160)
+            assertEquals(2160, cachedStreamHeight(baseReq))
+        } finally {
+            clearObservedStreamHeights()
+        }
+    }
 }

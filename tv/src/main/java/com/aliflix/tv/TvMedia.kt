@@ -51,12 +51,11 @@ private typealias PunkflixPlaylistSanitizerDataSource =
 internal class TvLoadErrorPolicy : com.aliflix.app.player.UniversalLoadErrorPolicy()
 
 internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): DataSource.Factory {
-    val headers = com.aliflix.app.player.PlaybackNavigationPolicy.streamRequestHeaders(url, referer)
     val factory = OkHttpDataSource.Factory(TvPlaybackHttp.streamingClient)
         .setUserAgent(userAgent.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36" })
-        .setDefaultRequestProperties(headers)
+    val adaptiveHttp = com.aliflix.app.player.AdaptiveHeaderHttpDataSource.Factory(factory) { referer }
     val rules = if (urlRules.isBlank()) JSONObject() else runCatching { JSONObject(urlRules) }.getOrDefault(JSONObject())
-    val scoped = ResolvingDataSource.Factory(factory) { spec ->
+    val scoped = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
         val raw = spec.uri
         if (rules.length() == 0 && cookie.isBlank()) return@Factory spec
         val builder = raw.buildUpon()

@@ -122,4 +122,51 @@ class DirectHttpStreamsTest {
         now = 1_000L
         assertNull(cache.get("https://a.test/1"))
     }
+
+    @Test
+    fun adaptiveHeaderModesDeduplicateRememberPerHostAndRejectFurniturebeastPlp() {
+        PlaybackNavigationPolicy.clearLearnedStreamHeaderModes()
+        try {
+            val url = "https://cdn-adaptive.example/hls/master.m3u8"
+            assertEquals(
+                listOf(StreamHeaderMode.FULL_REFERER, StreamHeaderMode.ORIGIN_ONLY_REFERER, StreamHeaderMode.NO_REFERER),
+                PlaybackNavigationPolicy.fallbackStreamHeaderModes(url, "https://player.example/watch/14024"),
+            )
+            // When referer is already root, ORIGIN_ONLY_REFERER yields identical headers and must be deduplicated.
+            assertEquals(
+                listOf(StreamHeaderMode.FULL_REFERER, StreamHeaderMode.NO_REFERER),
+                PlaybackNavigationPolicy.fallbackStreamHeaderModes(url, "https://player.example/"),
+            )
+            PlaybackNavigationPolicy.rememberStreamHeaderMode(url, StreamHeaderMode.NO_REFERER)
+            assertEquals(StreamHeaderMode.NO_REFERER, PlaybackNavigationPolicy.preferredStreamHeaderMode(url))
+            assertEquals(
+                listOf(StreamHeaderMode.NO_REFERER, StreamHeaderMode.FULL_REFERER, StreamHeaderMode.ORIGIN_ONLY_REFERER),
+                PlaybackNavigationPolicy.fallbackStreamHeaderModes(url, "https://player.example/watch/14024"),
+            )
+            assertTrue(PlaybackNavigationPolicy.streamRequestHeaders(url, "https://player.example/watch/14024").isEmpty())
+            assertTrue(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://cdn.furniturebeast.nl/plp/abc123/master.m3u8"))
+            assertFalse(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://cdn.example.net/plp/abc123/master.m3u8"))
+        } finally {
+            PlaybackNavigationPolicy.clearLearnedStreamHeaderModes()
+        }
+    }
+
+    @Test
+    fun normalizedStreamIdentityCollapsesRotatedTokensAndProxyWrappers() {
+        val a = "https://cdn.example.com/hls/movie14024/master.m3u8?sign=aaa111&t=1700000001&token=xyz"
+        val b = "https://CDN.EXAMPLE.COM/hls/movie14024/master.m3u8/?token=different&expires=1700099999&_aliflix_retry=2"
+        val proxied = "https://proxy.provider.net/m3u8?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fmovie14024%2Fmaster.m3u8%3Fsign%3Dzzz"
+        assertEquals("cdn.example.com/hls/movie14024/master.m3u8", PlaybackNavigationPolicy.normalizedStreamIdentity(a))
+        assertEquals(PlaybackNavigationPolicy.normalizedStreamIdentity(a), PlaybackNavigationPolicy.normalizedStreamIdentity(b))
+        assertEquals(PlaybackNavigationPolicy.normalizedStreamIdentity(a), PlaybackNavigationPolicy.normalizedStreamIdentity(proxied))
+        // Non-ephemeral content-identifying query params must remain distinct.
+        val ep1 = "https://cdn.example.com/play?id=101&token=abc"
+        val ep2 = "https://cdn.example.com/play?id=102&token=abc"
+        assertEquals("cdn.example.com/play?id=101", PlaybackNavigationPolicy.normalizedStreamIdentity(ep1))
+        assertEquals("cdn.example.com/play?id=102", PlaybackNavigationPolicy.normalizedStreamIdentity(ep2))
+        assertEquals("https://vidfast.vc/movie/14024?autoPlay=true", normalizeNativeEmbedUrl("https://vidfast.pro/movie/14024"))
+        assertEquals("https://vidfast.vc/movie/14024?theme=1&autoPlay=true", normalizeNativeEmbedUrl("https://vidfast.vc/movie/14024?theme=1"))
+        assertEquals("https://vidfast.vc/movie/14024?autoPlay=true", normalizeNativeEmbedUrl("https://vidfast.vc/movie/14024?autoPlay=true"))
+        assertEquals("https://vidsrc.sh/embed/movie/14024", normalizeNativeEmbedUrl("https://vidsrc.sh/embed/movie/14024"))
+    }
 }

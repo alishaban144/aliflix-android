@@ -23,9 +23,12 @@ internal class NoNativeServersException : Exception()
  * title, and only then requests the HLS manifest. A budget tuned for a server-rendered page cuts
  * that chain off mid-flight, so it gets a longer, still bounded window.
  */
-internal fun resolveBudgetMillis(provider: PlaybackProvider): Long =
-    if (provider == MobilePlaybackProvider.SERIENSTREAM) 45_000
-    else if (provider == PlaybackProviderId.CINEJOY || provider is MobilePlaybackProvider) 30_000 else 10_000
+internal fun resolveBudgetMillis(provider: PlaybackProvider): Long = when {
+    provider == MobilePlaybackProvider.SERIENSTREAM -> 45_000
+    provider == MobilePlaybackProvider.MOVY -> 14_000
+    provider == PlaybackProviderId.CINEJOY || provider is MobilePlaybackProvider -> 30_000
+    else -> 10_000
+}
 
 /** Bounded per-server discovery budget for multi-route hedged WebView providers (e.g. ArrowTV). */
 internal fun perServerHedgeBudgetMillis(provider: PlaybackProvider, config: NetworkPlaybackConfig): Long =
@@ -163,9 +166,9 @@ internal class NativeStreamResolver(
                     ),
                 )
             if (candidates.isEmpty()) throw NoNativeServersException()
-            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 45_000 else 36_000) {
+            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 44_000 else 36_000) {
                 firstSuccessful(candidates.mapIndexed { index, link -> suspend {
-                    if (index > 0 && !strictPreferredServer) delay(450)
+                    if (index > 0 && !strictPreferredServer) delay(350)
                     val child = NativeStreamResolver(activity, progress, host)
                     children.add(child)
                     var resolvedTarget = ""
@@ -458,7 +461,7 @@ internal class NativeStreamResolver(
                     allDirect.firstOrNull { it.first !in excluded }
                 }
                 // Site-owned players need their top-level route to initialize their own playback session.
-                val embedUrl = direct?.second?.takeUnless { it == selection.entryUrl }
+                val embedUrl = direct?.second?.takeUnless { it == selection.entryUrl }?.let(::normalizeNativeEmbedUrl)
                 val web = WebPlayerController(activity, progress, nativePreparation = true, nativeEmbedUrl = embedUrl)
                 this@NativeStreamResolver.web = web
                 view = web.viewFor(selection)

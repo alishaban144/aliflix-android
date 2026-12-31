@@ -1,6 +1,15 @@
 package com.aliflix.app.player
 
 import java.net.URI
+import java.net.URLDecoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+enum class StreamHeaderMode {
+    FULL_REFERER,
+    ORIGIN_ONLY_REFERER,
+    NO_REFERER,
+}
 
 object PlaybackNavigationPolicy {
     val defaultApprovedPlaybackHosts = setOf(
@@ -278,23 +287,116 @@ object PlaybackNavigationPolicy {
         "hakunaymatata.com",
     )
 
+    private val learnedStreamHeaderModes = ConcurrentHashMap<String, StreamHeaderMode>()
+
+    private val ephemeralStreamQueryParams = setOf(
+        "sign", "sig", "signature", "token", "t", "ts", "time", "exp", "expires", "expire",
+        "e", "h", "hash", "hdnts", "key", "auth", "md5", "st", "validto", "token_expires",
+        "_aliflix_retry", "nonce", "v", "r", "rnd", "s", "ip", "asn", "u", "n", "k", "p", "l",
+        "hdnea", "policy", "key-pair-id", "x-amz-signature", "x-amz-credential",
+        "x-amz-date", "x-amz-expires", "x-amz-security-token",
+    )
+
     fun omitsRefererForStreamUrl(url: String): Boolean = runCatching {
         val host = URI(url).cleanHost() ?: return false
         host.matchesAnySuffix(noRefererStreamHosts)
     }.getOrDefault(false)
 
-    /** Builds Referer/Origin headers for media requests, omitting them on CDNs that 429 on hotlink headers. */
-    fun streamRequestHeaders(streamUrl: String, referer: String): Map<String, String> {
+    fun preferredStreamHeaderMode(streamUrl: String): StreamHeaderMode {
+        if (omitsRefererForStreamUrl(streamUrl)) return StreamHeaderMode.NO_REFERER
+        val host = runCatching { URI(streamUrl).cleanHost() }.getOrNull().orEmpty()
+        if (host.isBlank()) return StreamHeaderMode.FULL_REFERER
+        return learnedStreamHeaderModes[host] ?: StreamHeaderMode.FULL_REFERER
+    }
+
+    fun rememberStreamHeaderMode(streamUrl: String, mode: StreamHeaderMode) {
+        val host = runCatching { URI(streamUrl).cleanHost() }.getOrNull().orEmpty()
+        if (host.isBlank()) return
+        if (learnedStreamHeaderModes.size >= 256 && !learnedStreamHeaderModes.containsKey(host)) {
+            learnedStreamHeaderModes.clear()
+        }
+        learnedStreamHeaderModes[host] = mode
+    }
+
+    fun clearLearnedStreamHeaderModes() {
+        learnedStreamHeaderModes.clear()
+    }
+
+    fun streamRequestHeadersForMode(referer: String, mode: StreamHeaderMode): Map<String, String> {
         val cleanRef = referer.trim()
-        if (cleanRef.isEmpty() || omitsRefererForStreamUrl(streamUrl)) return emptyMap()
-        return buildMap {
-            put("Referer", cleanRef)
-            runCatching { URI(cleanRef) }.getOrNull()?.let { uri ->
-                if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
-                    put("Origin", "${uri.scheme}://${uri.rawAuthority}")
+        if (cleanRef.isEmpty() || mode == StreamHeaderMode.NO_REFERER) return emptyMap()
+        val origin = runCatching { URI(cleanRef) }.getOrNull()?.let { uri ->
+            if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
+                "${uri.scheme}://${uri.rawAuthority}"
+            } else null
+        }
+        return when (mode) {
+            StreamHeaderMode.FULL_REFERER -> buildMap {
+                put("Referer", cleanRef)
+                if (origin != null) put("Origin", origin)
+            }
+            StreamHeaderMode.ORIGIN_ONLY_REFERER -> if (origin != null) {
+                mapOf("Referer" to "$origin/", "Origin" to origin)
+            } else emptyMap()
+            StreamHeaderMode.NO_REFERER -> emptyMap()
+        }
+    }
+
+    /**
+     * Ordered deduplicated header modes starting from the preferred/learned mode for [streamUrl].
+     * Modes that yield identical headers (e.g., origin-only when [referer] is already root) are skipped.
+     */
+    fun fallbackStreamHeaderModes(streamUrl: String, referer: String): List<StreamHeaderMode> {
+        val cleanRef = referer.trim()
+        if (cleanRef.isEmpty()) return listOf(StreamHeaderMode.NO_REFERER)
+        val first = preferredStreamHeaderMode(streamUrl)
+        val ordered = listOf(
+            first,
+            StreamHeaderMode.FULL_REFERER,
+            StreamHeaderMode.ORIGIN_ONLY_REFERER,
+            StreamHeaderMode.NO_REFERER,
+        ).distinct()
+        val seenHeaders = mutableSetOf<Map<String, String>>()
+        return ordered.filter { mode -> seenHeaders.add(streamRequestHeadersForMode(cleanRef, mode)) }
+    }
+
+    /** Builds Referer/Origin headers for media requests, respecting static and dynamically learned host rules. */
+    fun streamRequestHeaders(streamUrl: String, referer: String): Map<String, String> =
+        streamRequestHeadersForMode(referer, preferredStreamHeaderMode(streamUrl))
+
+    /**
+     * Normalizes a stream URL to its underlying CDN file identity (`host + path` plus any
+     * non-ephemeral content-identifying query params) so providers wrapping the exact same
+     * upstream file with rotated `?sign=&t=&token=` params deduplicate cleanly.
+     */
+    fun normalizedStreamIdentity(url: String, depth: Int = 0): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return ""
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+        val host = uri.cleanHost().orEmpty()
+        if (host.isBlank()) return trimmed
+        val rawPath = uri.rawPath.orEmpty().trimEnd('/').ifBlank { "/" }
+        val query = uri.rawQuery.orEmpty()
+        if (query.isNotBlank() && depth < 2) {
+            for (part in query.split('&')) {
+                val idx = part.indexOf('=')
+                if (idx <= 0) continue
+                val key = part.substring(0, idx).lowercase(Locale.ROOT)
+                if (key == "url" || key == "src") {
+                    val decoded = runCatching { URLDecoder.decode(part.substring(idx + 1), "UTF-8") }.getOrNull().orEmpty()
+                    if (decoded.startsWith("https://", true) || decoded.startsWith("http://", true)) {
+                        return normalizedStreamIdentity(decoded, depth + 1)
+                    }
                 }
             }
         }
+        val stableParams = if (query.isBlank()) emptyList() else query.split('&').mapNotNull { part ->
+            if (part.isBlank()) return@mapNotNull null
+            val idx = part.indexOf('=')
+            val key = (if (idx >= 0) part.substring(0, idx) else part).lowercase(Locale.ROOT)
+            if (key.isBlank() || key in ephemeralStreamQueryParams) null else part
+        }.sorted()
+        return if (stableParams.isEmpty()) "$host$rawPath" else "$host$rawPath?${stableParams.joinToString("&")}"
     }
 
     val directEmbedHosts: Set<String> = setOf(
@@ -316,12 +418,14 @@ object PlaybackNavigationPolicy {
         uri.scheme.equals("https", ignoreCase = true) && host.matchesAnySuffix(directEmbedHosts)
     }.getOrDefault(false)
 
-    /** Rejects site intro bumpers and stock sample/blank videos that players mount before the real feature. */
+    /** Rejects site intro bumpers, stock sample/blank videos, and known JPEG-prepended non-standard playlists. */
     fun isIgnoredNonFeatureMediaUrl(raw: String): Boolean = runCatching {
         val uri = URI(raw)
         val host = uri.cleanHost().orEmpty()
         val path = uri.rawPath.orEmpty().lowercase()
         if (host.matchesAnySuffix(setOf("cdn.plyr.io", "artplayer.org"))) return true
+        // furniturebeast /plp/ disguises HLS segments with JPEG headers that Media3 cannot demux.
+        if (host.matchesAnySuffix(setOf("furniturebeast.nl")) && "/plp/" in path) return true
         listOf(
             "/videos/intro-mobile.mp4",
             "/videos/intro.mp4",

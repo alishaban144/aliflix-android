@@ -1191,4 +1191,52 @@ class TvPlaybackTest {
         winner.await()
         assertFalse(liveDub)
     }
+
+    @Test fun tvPreProbeRecoversFrom429RefererRejectionAndLearnsNoRefererMode() {
+        com.aliflix.app.player.PlaybackNavigationPolicy.clearLearnedStreamHeaderModes()
+        ServerSocket(0).use { server ->
+            val port = server.localPort
+            val worker = thread(isDaemon = true) {
+                while (!server.isClosed) {
+                    val sock = runCatching { server.accept() }.getOrNull() ?: break
+                    runCatching {
+                        sock.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val reqLine = reader.readLine().orEmpty()
+                            var hasReferer = false
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Referer:", ignoreCase = true)) hasReferer = true
+                            }
+                            val resp = if (hasReferer) {
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            } else {
+                                val body = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                            }
+                            s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }
+            }
+            try {
+                val stream = TvStream(
+                    url = "http://127.0.0.1:$port/master.m3u8",
+                    mime = "application/x-mpegURL",
+                    referer = "https://embed.example/watch/14024",
+                )
+                assertTrue(runBlocking { preProbeStreamWithClient(OkHttpClient(), stream) })
+                assertEquals(
+                    com.aliflix.app.player.StreamHeaderMode.NO_REFERER,
+                    com.aliflix.app.player.PlaybackNavigationPolicy.preferredStreamHeaderMode(stream.url),
+                )
+            } finally {
+                com.aliflix.app.player.PlaybackNavigationPolicy.clearLearnedStreamHeaderModes()
+                server.close()
+                worker.join(1_000)
+            }
+        }
+    }
 }

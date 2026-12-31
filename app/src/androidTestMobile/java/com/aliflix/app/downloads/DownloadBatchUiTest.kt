@@ -46,6 +46,9 @@ class DownloadBatchUiTest {
         val enqueuedUris = mutableListOf<String>()
         val paused = mutableListOf<String>()
         val resumed = mutableListOf<String>()
+        val refreshed = mutableListOf<String>()
+        var expiredIds: Set<String> = emptySet()
+        var refreshResult: Boolean = true
         var discoveryGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var progressiveGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var siblingGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
@@ -92,6 +95,11 @@ class DownloadBatchUiTest {
         }
         override fun pause(id: String) { paused.add(id) }
         override fun resume(saved: SavedDownload) { resumed.add(saved.id) }
+        override fun needsUrlRefresh(saved: SavedDownload): Boolean = saved.id in expiredIds
+        override suspend fun refreshAndResume(activity: ComponentActivity, host: android.widget.FrameLayout, saved: SavedDownload): Boolean {
+            refreshed.add(saved.id)
+            return refreshResult
+        }
         private fun request(selection: PlaybackSelection) = NativePlaybackRequest(
             "https://fixture.example/${selection.media.id}/${selection.seasonNumber}/${selection.episodeNumber}.m3u8",
             "application/x-mpegURL", "https://fixture.example/", "test", "", selection.episodeTitle.orEmpty(), 0, false,
@@ -369,5 +377,30 @@ class DownloadBatchUiTest {
         compose.onNodeWithContentDescription("Retry download, Series, season 1, episode 1").performClick()
         compose.waitUntil(10_000) { fake.preparations >= 1 }
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Download", true).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun expiredPausedDownloadRefreshesLinkAndFailedRefreshFallsBackToPicker() {
+        val fake = FakeUi()
+        val selection = PlaybackSelection(Media(1396, MediaType.TV, "Series"), 1, 1, "Episode 1")
+        val id = playbackProgressKey(selection)
+        fake.expiredIds = setOf(id)
+        fake.refreshResult = true
+        fake.entries.value = listOf(saved(id, selection, Download.STATE_STOPPED, 35))
+        compose.setContent { DownloadButton(Media(1396, MediaType.TV, "Series"), Episode(1, 1, "Episode 1"), dependencies = fake) }
+        compose.onNodeWithContentDescription("Resume download, Series, season 1, episode 1").performClick()
+        compose.waitUntil(5_000) { fake.refreshed.size == 1 }
+        assertEquals(listOf(id), fake.refreshed)
+        assertTrue("Expired paused item must refresh instead of raw resume", fake.resumed.isEmpty())
+        assertEquals("Successful refresh must not open picker", 0, fake.preparations)
+
+        // When auto-refresh fails on a failed expired download, picker opens as fallback.
+        fake.refreshResult = false
+        fake.entries.value = listOf(saved(id, selection, Download.STATE_FAILED, 35))
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription("Retry download, Series, season 1, episode 1")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Retry download, Series, season 1, episode 1").performClick()
+        compose.waitUntil(10_000) { fake.refreshed.size == 2 && fake.preparations >= 1 }
     }
 }

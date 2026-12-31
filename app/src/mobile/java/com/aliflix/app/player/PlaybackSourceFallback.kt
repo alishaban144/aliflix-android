@@ -313,9 +313,41 @@ internal fun verifyNativeDuration(durationMs: Long, expected: LongRange?) {
     }
 }
 
+private val masterResolutionHeightRegex = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+private val observedStreamHeights = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+internal fun rememberObservedStreamHeight(url: String, height: Int) {
+    if (url.isBlank() || height <= 0) return
+    val key = PlaybackNavigationPolicy.normalizedStreamIdentity(url).ifBlank { url }
+    if (observedStreamHeights.size >= 256 && !observedStreamHeights.containsKey(key)) {
+        observedStreamHeights.clear()
+    }
+    observedStreamHeights[key] = maxOf(observedStreamHeights[key] ?: 0, height)
+}
+
+internal fun clearObservedStreamHeights() {
+    observedStreamHeights.clear()
+}
+
+/** Zero-network resolution estimate from validated tracks, request hints, or cached HLS manifests. */
+internal fun cachedStreamHeight(request: NativePlaybackRequest): Int {
+    val key = PlaybackNavigationPolicy.normalizedStreamIdentity(request.url).ifBlank { request.url }
+    val observed = observedStreamHeights[key] ?: 0
+    if (observed > 0) return observed
+    if (request.preferredVideoHeight > 0) return request.preferredVideoHeight
+    val cached = InMemoryManifestCache.shared.get(request.url) ?: return 0
+    val text = cached.bytes.toString(Charsets.UTF_8)
+    if (!text.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return 0
+    return masterResolutionHeightRegex.findAll(text)
+        .mapNotNull { it.groupValues[1].toIntOrNull() }
+        .maxOrNull() ?: 0
+}
+
 /** Give the chosen catalogue a brief head start, with bounded concurrent alternatives. */
 internal suspend fun <T : Any> racePlaybackSources(
     candidates: List<PlaybackSelection>,
+    qualityGraceMs: Long = 0L,
+    qualityScore: (T) -> Int = { 0 },
     attempt: suspend (PlaybackSelection) -> T,
 ): T = coroutineScope {
     val config = NetworkPlaybackProfile.current()
@@ -340,7 +372,7 @@ internal suspend fun <T : Any> racePlaybackSources(
         }
     }
     try {
-        firstSuccessful(candidates.mapIndexed { index, candidate ->
+        firstSuccessfulWithQualityGrace(candidates.mapIndexed { index, candidate ->
             suspend {
                 if (index == 0) {
                     try {
@@ -355,7 +387,8 @@ internal suspend fun <T : Any> racePlaybackSources(
                     attempt(candidate).also { filmoPriority?.await() }
                 }
             }
-        }, parallelism = config.maxRaceParallelism, awaitLoserCleanup = false)
+        }, parallelism = config.maxRaceParallelism, awaitLoserCleanup = false,
+            graceWindowMs = qualityGraceMs, qualityScore = qualityScore)
     } finally {
         stagger.cancel()
         priorityDeadline?.cancel()

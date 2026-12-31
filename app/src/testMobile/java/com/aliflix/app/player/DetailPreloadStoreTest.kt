@@ -101,4 +101,45 @@ class DetailPreloadStoreTest {
         )
         assertTrue(dbQueried)
     }
+
+    @Test fun downloadHandoffReusesReadyPreloadAcrossSourcesAndCancelsInFlight() {
+        // 1. Completed Detail preload hands off to Download even when Download's default source differs.
+        val ready = session()
+        val winner = selection.copy(source = PlaybackSource(MobilePlaybackProvider.FILMO))
+        val request = NativePlaybackRequest(
+            "https://cdn.example/hls/master.m3u8", "application/x-mpegURL", "https://filmo.to/",
+            "agent", "", "Undone", 0, false, selectionJson = winner.nativeJson(),
+        )
+        (ready.result as CompletableDeferred).complete(DetailPreloadStore.Entry(winner, "VOE", request))
+        val downloadSelection = selection.copy(source = PlaybackSource.ramoflix())
+        val handedOff = DetailPreloadStore.takeReadyOrCancelForDownload(downloadSelection)
+        assertNotNull(handedOff)
+        assertEquals(MobilePlaybackProvider.FILMO, handedOff!!.selection.source.identity)
+        // cancelRunningForMedia must preserve an already-completed preload.
+        DetailPreloadStore.cancelRunningForMedia(selection.media.key)
+        assertSame(ready, DetailPreloadStore.current)
+
+        // 2. Expired token in completed preload must NOT be handed off to Download.
+        val expiredSession = session()
+        val expiredReq = request.copy(url = "https://cdn.example/hls/master.m3u8?exp=1700000000")
+        (expiredSession.result as CompletableDeferred).complete(DetailPreloadStore.Entry(winner, "VOE", expiredReq))
+        assertNull(DetailPreloadStore.takeReadyOrCancelForDownload(downloadSelection))
+
+        // 3. In-flight Detail preload for same media is cancelled immediately to release WebView slots.
+        val running = session()
+        assertNull(DetailPreloadStore.takeReadyOrCancelForDownload(downloadSelection))
+        assertNull(DetailPreloadStore.current)
+        assertFalse(running.scope.isActive)
+
+        // 4. Different media's in-flight preload is untouched.
+        val otherRunning = session()
+        val otherMovie = PlaybackSelection(Media(999, MediaType.MOVIE, "Other"))
+        assertNull(DetailPreloadStore.takeReadyOrCancelForDownload(otherMovie))
+        assertSame(otherRunning, DetailPreloadStore.current)
+        assertTrue(otherRunning.scope.isActive)
+        DetailPreloadStore.cancelRunningForMedia(otherMovie.media.key)
+        assertTrue(otherRunning.scope.isActive)
+        DetailPreloadStore.cancelRunningForMedia(selection.media.key)
+        assertFalse(otherRunning.scope.isActive)
+    }
 }

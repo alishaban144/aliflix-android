@@ -1379,6 +1379,9 @@ class TvActivity : ComponentActivity() {
         }
         jobs.launch {
             val tried = mutableSetOf<TvStream>()
+            val triedIdentities = mutableSetOf<String>()
+            val rollbackIdentity = rollbackStream?.second?.url
+                ?.let { com.aliflix.app.player.PlaybackNavigationPolicy.normalizedStreamIdentity(it) }
             val rejected = failed.toMutableSet()
             val winner = attemptOrNull {
                 withTimeoutOrNull(65_000L) {
@@ -1392,8 +1395,10 @@ class TvActivity : ComponentActivity() {
                             val source = next ?: candidates.receiveCatching().getOrNull() ?: break
                             next = null
                             val (label, stream) = source
+                            val streamIdentity = com.aliflix.app.player.PlaybackNavigationPolicy.normalizedStreamIdentity(stream.url)
                             if (!tried.add(stream) && source !== cached) continue
-                            if (manualSwitch && rollbackStream != null && stream.url == rollbackStream.second.url) continue
+                            if (manualSwitch && rollbackIdentity != null && streamIdentity == rollbackIdentity) continue
+                            if (manualSwitch && streamIdentity.isNotBlank() && !triedIdentities.add(streamIdentity)) continue
                             val payload = TvPlayback(
                                 stream = stream, title = title, positionMs = resume,
                                 speed = prefs.playbackSpeed, lowQuality = prefs.lowQuality, boostAudio = prefs.boostAudio,

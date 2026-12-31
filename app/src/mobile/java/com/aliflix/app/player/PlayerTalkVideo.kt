@@ -49,13 +49,12 @@ internal class PlayerTalkVideo(private val context: Context) {
             try { withTimeoutOrNull(12_000) {
                 val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
                     .setConnectTimeoutMs(4000).setReadTimeoutMs(4000)
-                    .setDefaultRequestProperties(
-                        PlaybackNavigationPolicy.streamRequestHeaders(request.url, request.referer),
-                    )
+                    .setAllowCrossProtocolRedirects(true)
+                val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(http) { request.referer }
                 val item = MediaItem.Builder().setUri(request.url)
                     .setMimeType(request.mimeType.takeIf { it.isNotBlank() })
                     .build()
-                val scoped = ResolvingDataSource.Factory(http) { request.resolveStreamSpec(it) }
+                val scoped = ResolvingDataSource.Factory(adaptiveHttp) { request.resolveStreamSpec(it) }
                 val fragments = DataSource.Factory {
                     val upstream = scoped.createDataSource()
                     if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyFragmentDataSource(upstream, request.url) else upstream
@@ -65,12 +64,13 @@ internal class PlayerTalkVideo(private val context: Context) {
                     if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyAudioPlaylistDataSource(upstream, request.url, fragments) else upstream
                 }
                 val data = DataSource.Factory {
-                    val upstream = when {
+                    val raw = when {
                         request.isLocalMedia -> DefaultDataSource.Factory(context).createDataSource()
                         request.offlineDownloadId.isNotBlank() ->
                             DefaultDataSource(context, com.aliflix.app.downloads.OfflineDownloads.get(context).offlineFactory().createDataSource())
                         else -> DefaultDataSource(context, playlists.createDataSource())
                     }
+                    val upstream = if (request.isLocalMedia) raw else HlsPlaylistCompatDataSource(raw)
                     if (!request.isLocalMedia && request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(upstream, request.url, request.preferredVideoWidth, request.preferredVideoHeight) else upstream
                 }
                 val factory = DefaultMediaSourceFactory(data)

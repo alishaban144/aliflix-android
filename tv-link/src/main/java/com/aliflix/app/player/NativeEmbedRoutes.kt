@@ -32,6 +32,24 @@ fun nativeEmbedRoutes(family: EmbedFamily, route: String, entryUrl: String?): Li
     )
 }
 
+/**
+ * Normalizes known embed URLs so background stream extractors start immediately instead of sitting
+ * on a paused splash cover (e.g., VidFast redirects `vidfast.pro` -> `vidfast.vc` and defaults to
+ * `autoPlay=false` unless `autoPlay=true` is explicitly present).
+ */
+fun normalizeNativeEmbedUrl(url: String): String {
+    val trimmed = url.trim()
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return trimmed
+    val host = uri.host?.lowercase(java.util.Locale.ROOT)?.removePrefix("www.") ?: return trimmed
+    if (host != "vidfast.pro" && host != "vidfast.vc") return trimmed
+    val rewritten = if (host == "vidfast.pro") {
+        trimmed.replaceFirst("://vidfast.pro", "://vidfast.vc", ignoreCase = true)
+            .replaceFirst("://www.vidfast.pro", "://vidfast.vc", ignoreCase = true)
+    } else trimmed
+    return if (rewritten.contains("autoPlay=", ignoreCase = true)) rewritten
+    else rewritten + (if ('?' in rewritten) "&" else "?") + "autoPlay=true"
+}
+
 /** Runs only in the temporary resolver, on approved origins; destroyed after handoff. */
 fun nativePreparationScript(): String = """
     (() => {

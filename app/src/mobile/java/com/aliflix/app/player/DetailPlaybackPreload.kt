@@ -31,12 +31,45 @@ internal object DetailPreloadStore {
         val at = SystemClock.elapsedRealtime()
         lateinit var result: Deferred<Entry?>
         var transferred = false
-        fun matches(other: PlaybackSelection) = playbackProgressKey(selection) == playbackProgressKey(other) &&
-            selection.source == other.source && SystemClock.elapsedRealtime() - at < 120_000
+        val isResultInitialized: Boolean get() = ::result.isInitialized
+        fun matchesContent(other: PlaybackSelection) = playbackProgressKey(selection) == playbackProgressKey(other) &&
+            SystemClock.elapsedRealtime() - at < 120_000
+        fun matches(other: PlaybackSelection) = matchesContent(other) && selection.source == other.source
         fun cancel() = scope.cancel()
     }
     var current: Session? = null
     var claimed: Session? = null
+
+    /**
+     * Hands a ready Detail preload to Download (avoiding redundant resolution), or cancels an
+     * in-flight Detail preload for the same title so WebView slots are released immediately.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun takeReadyOrCancelForDownload(selection: PlaybackSelection): Entry? {
+        val session = current ?: return null
+        if (session.selection.media.key != selection.media.key) return null
+        if (session.isResultInitialized && session.result.isCompleted) {
+            if (!session.matchesContent(selection)) return null
+            val entry = runCatching { session.result.getCompleted() }.getOrNull() ?: return null
+            val expiry = PlaybackRouteStore.extractTokenExpiryMillis(entry.request.url)
+            if (expiry != null && System.currentTimeMillis() >= expiry - PlaybackRouteStore.TOKEN_EXPIRY_SAFETY_MARGIN_MS) {
+                return null
+            }
+            return entry
+        }
+        current = null
+        session.cancel()
+        return null
+    }
+
+    /** Cancels an in-flight Detail preload for [mediaKey] when Download starts probing WebViews. */
+    fun cancelRunningForMedia(mediaKey: String) {
+        val session = current ?: return
+        if (session.selection.media.key == mediaKey && (!session.isResultInitialized || !session.result.isCompleted)) {
+            current = null
+            session.cancel()
+        }
+    }
 
     suspend fun take(selection: PlaybackSelection, positionMs: Long): Triple<PlaybackSelection, String, NativePlaybackRequest>? {
         val session = claimed.also { claimed = null } ?: return null

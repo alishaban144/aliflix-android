@@ -210,12 +210,16 @@ internal suspend fun preProbeStreamWithClient(
     attemptOrNull {
         val isMp4 = stream.mime == "video/mp4" || stream.url.substringBefore('?').endsWith(".mp4", true)
         val isCineJoy = stream.referer == CINEJOY_REFERER_URL
-        fun buildReq(url: String, rangeHeader: String? = null): Request {
+        fun buildReq(
+            url: String,
+            mode: com.aliflix.app.player.StreamHeaderMode = com.aliflix.app.player.PlaybackNavigationPolicy.preferredStreamHeaderMode(url),
+            rangeHeader: String? = null,
+        ): Request {
             val builder = Request.Builder().url(url)
                 .header("User-Agent", stream.userAgent.ifBlank {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
                 })
-            com.aliflix.app.player.PlaybackNavigationPolicy.streamRequestHeaders(url, stream.referer)
+            com.aliflix.app.player.PlaybackNavigationPolicy.streamRequestHeadersForMode(stream.referer, mode)
                 .forEach { (k, v) -> builder.header(k, v) }
             if (stream.cookie.isNotBlank() && URI(url).host.equals(URI(stream.url).host, true)) {
                 builder.header("Cookie", stream.cookie)
@@ -223,6 +227,28 @@ internal suspend fun preProbeStreamWithClient(
             if (rangeHeader != null) builder.header("Range", rangeHeader)
             return builder.build()
         }
+
+        suspend fun <T> withAdaptiveHeaders(url: String, block: suspend (com.aliflix.app.player.StreamHeaderMode) -> T): T {
+            val modes = com.aliflix.app.player.PlaybackNavigationPolicy.fallbackStreamHeaderModes(url, stream.referer)
+            var firstError: Exception? = null
+            for ((index, mode) in modes.withIndex()) {
+                try {
+                    val value = block(mode)
+                    if (index > 0) {
+                        com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode)
+                    }
+                    return value
+                } catch (error: java.io.IOException) {
+                    val retryable = error.message == "HTTP 403" || error.message == "HTTP 429"
+                    if (!retryable || index == modes.lastIndex) throw firstError ?: error
+                    if (firstError == null) firstError = error
+                }
+            }
+            throw firstError ?: java.io.IOException("No header mode succeeded")
+        }
+
+        suspend fun adaptiveFetch(url: String, limit: Int): Pair<String, ByteArray> =
+            withAdaptiveHeaders(url) { mode -> http.fetchWithFinalUrl(buildReq(url, mode), limit = limit) }
 
         suspend fun prefetchAux(playlistUrl: String, playlistBody: String): Boolean {
             val auxUrls = extractInitAndKeyUrls(playlistUrl, playlistBody)
@@ -234,10 +260,7 @@ internal suspend fun preProbeStreamWithClient(
                             async {
                                 attemptOrNull {
                                     if (cache.get(auxUrl) == null) {
-                                        val (finalAux, auxBytes) = http.fetchWithFinalUrl(
-                                            buildReq(auxUrl),
-                                            limit = 512 * 1024,
-                                        )
+                                        val (finalAux, auxBytes) = adaptiveFetch(auxUrl, limit = 512 * 1024)
                                         cache.put(auxUrl, finalAux, auxBytes)
                                     }
                                     true
@@ -255,25 +278,29 @@ internal suspend fun preProbeStreamWithClient(
             val seg = firstSegmentUrl(playlistUrl, playlistBody) ?: return false
             return attemptOrNull {
                 withTimeoutOrNull(1_500L) {
-                    http.readResponse(buildReq(seg, rangeHeader = "bytes=0-63")) { response ->
-                        val type = response.header("Content-Type").orEmpty().lowercase()
-                        !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+                    withAdaptiveHeaders(seg) { mode ->
+                        http.readResponse(buildReq(seg, mode, rangeHeader = "bytes=0-63")) { response ->
+                            val type = response.header("Content-Type").orEmpty().lowercase()
+                            !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+                        }
                     }
                 } == true
             } == true
         }
 
         if (isMp4) {
-            http.readResponse(buildReq(stream.url, rangeHeader = "bytes=0-1023")) { response ->
-                val type = response.header("Content-Type").orEmpty().lowercase()
-                !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+            withAdaptiveHeaders(stream.url) { mode ->
+                http.readResponse(buildReq(stream.url, mode, rangeHeader = "bytes=0-1023")) { response ->
+                    val type = response.header("Content-Type").orEmpty().lowercase()
+                    !type.startsWith("text/") && !type.contains("json") && response.body?.contentLength() != 0L
+                }
             }
         } else {
             val cachedMaster = cache?.get(stream.url)
             val (finalUrl, bytes) = if (cachedMaster != null) {
                 cachedMaster.finalUrl to cachedMaster.bytes
             } else {
-                val fetched = http.fetchWithFinalUrl(buildReq(stream.url), limit = 512 * 1024)
+                val fetched = adaptiveFetch(stream.url, limit = 512 * 1024)
                 cache?.put(stream.url, fetched.first, fetched.second, "application/vnd.apple.mpegurl")
                 fetched
             }
@@ -294,7 +321,7 @@ internal suspend fun preProbeStreamWithClient(
                 val audioJob = if (audioUrl != null && cache != null) {
                     async {
                         attemptOrNull {
-                            val (finalAudio, audioBytes) = http.fetchWithFinalUrl(buildReq(audioUrl), limit = 256 * 1024)
+                            val (finalAudio, audioBytes) = adaptiveFetch(audioUrl, limit = 256 * 1024)
                             val audioText = audioBytes.toString(Charsets.UTF_8).trimStart()
                             if (audioText.startsWith("#EXTM3U")) {
                                 cache.put(audioUrl, finalAudio, audioBytes, "application/vnd.apple.mpegurl")
@@ -306,7 +333,7 @@ internal suspend fun preProbeStreamWithClient(
 
                 suspend fun probeVariant(variant: String): Boolean {
                     val fetched = attemptOrNull {
-                        val (finalVar, varBytes) = http.fetchWithFinalUrl(buildReq(variant), limit = 256 * 1024)
+                        val (finalVar, varBytes) = adaptiveFetch(variant, limit = 256 * 1024)
                         val body = varBytes.toString(Charsets.UTF_8).trimStart()
                         if (!body.startsWith("#EXTM3U") || !body.contains("#EXTINF:")) return@attemptOrNull null
                         cache?.put(variant, finalVar, varBytes, "application/vnd.apple.mpegurl")

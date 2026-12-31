@@ -44,11 +44,12 @@ internal object IndianPlaybackCatalogue {
     }
 
     suspend fun playerUrl(link: SitePlaybackLink): String {
-        if (link.token.isBlank()) return link.url
+        if (link.token.isBlank()) return normalizeNativeEmbedUrl(link.url)
         val response = SerienstreamHttp.get(link.url, link.token)
         require(sameProviderOrigin(URI(link.url), URI(response.finalUrl)))
-        return verifiedPlayerUrl(JSONObject(response.bytes.toString(Charsets.UTF_8)).getString("link"))
+        val verified = verifiedPlayerUrl(JSONObject(response.bytes.toString(Charsets.UTF_8)).getString("link"))
             ?: error("Unrecognized video player")
+        return normalizeNativeEmbedUrl(verified)
     }
 
     private suspend fun hiMoviesServers(base: String, title: String, selection: PlaybackSelection): List<SitePlaybackLink> {
@@ -124,14 +125,30 @@ internal object IndianPlaybackCatalogue {
             val id = item.attr("data-id").takeIf(hiMoviesId::matches) ?: return@mapNotNull null
             val name = item.text().trim().takeIf { it.length in 1..40 } ?: return@mapNotNull null
             SitePlaybackLink(name, "", "$base/ajax/episode/sources/$id", token = referer)
-        }.distinctBy { it.server }.sortedBy { !it.server.contains("MegaCloud", true) }
+        }.distinctBy { it.server }.sortedBy { link ->
+            when {
+                link.server.contains("AKCloud", true) -> 0   // resolves to pure-HTTP vixsrc.to
+                link.server.contains("UpCloud", true) -> 1   // resolves to reliable vidfast.vc
+                link.server.contains("MegaCloud", true) -> 2 // primesrc.me (slower fallback)
+                else -> 3
+            }
+        }
 
     internal fun parseCinegoServers(document: Document): List<SitePlaybackLink> =
         document.select(".sv-item[data-id][data-srv]").mapNotNull { item ->
-            val url = verifiedPlayerUrl(item.attr("data-id")) ?: return@mapNotNull null
+            val url = verifiedPlayerUrl(item.attr("data-id"))?.let(::normalizeNativeEmbedUrl) ?: return@mapNotNull null
             val label = item.attr("data-srv").trim().takeIf { it.length in 1..40 } ?: return@mapNotNull null
             SitePlaybackLink(label, "", url)
-        }.distinctBy { it.url }.sortedBy { URI(it.url).host == "megacloudx.net" }
+        }.distinctBy { it.url }.sortedBy { link ->
+            val host = runCatching { URI(link.url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull().orEmpty()
+            when (host) {
+                "vidfast.pro", "vidfast.vc" -> 0
+                "vixsrc.to", "vidlink.pro" -> 1
+                "vidsrc.sh" -> 2
+                "megacloudx.net", "ntwwju5fb.org" -> 3
+                else -> 2
+            }
+        }
 
     private fun verifiedPlayerUrl(value: String): String? = runCatching {
         val uri = URI(value)

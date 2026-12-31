@@ -655,13 +655,14 @@ internal fun tvRamoflixEmbeds(
                 .find(server.attr("onclick"))?.groupValues?.get(1) ?: return@mapNotNull null
             config.optString(key)
         }
-        val url = runCatching { URI(link) }.getOrNull() ?: return@mapNotNull null
+        val normalizedLink = com.aliflix.app.player.normalizeNativeEmbedUrl(link)
+        val url = runCatching { URI(normalizedLink) }.getOrNull() ?: return@mapNotNull null
         val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||
-            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(link)) {
+            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(normalizedLink)) {
             return@mapNotNull null
         }
-        priorityFor(host, key.lowercase(Locale.ROOT), name) to TvProviderCandidate("Ramoflix / $name", link, page.location())
+        priorityFor(host, key.lowercase(Locale.ROOT), name) to TvProviderCandidate("Ramoflix / $name", normalizedLink, page.location())
     }
     val fromConfig = if (series) emptyList() else listOf(
         "superembed" to "VidFast",
@@ -670,7 +671,7 @@ internal fun tvRamoflixEmbeds(
         "embedru" to "Vidsrc",
         "movieclub" to "111movies",
     ).mapNotNull { (key, fallbackName) ->
-        val link = config.optString(key)
+        val link = com.aliflix.app.player.normalizeNativeEmbedUrl(config.optString(key))
         val url = runCatching { URI(link) }.getOrNull() ?: return@mapNotNull null
         val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||

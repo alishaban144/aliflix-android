@@ -215,7 +215,8 @@ class NativePlaybackService : MediaSessionService() {
         )
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this)
             .setNotificationId(NOTIFICATION_ID).setChannelId(CHANNEL_ID).build())
-        val scopedHttp = ResolvingDataSource.Factory(httpFactory) { spec ->
+        val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(httpFactory) { request?.referer.orEmpty() }
+        val scopedHttp = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
             val current = request
             current?.resolveStreamSpec(spec) ?: spec
         }
@@ -528,13 +529,12 @@ class NativePlaybackService : MediaSessionService() {
                     json.getString("baseUrl"),
                 ))
         }.getOrNull()
-        val headers = PlaybackNavigationPolicy.streamRequestHeaders(next.url, next.referer)
         val networkConfig = NetworkPlaybackProfile.current(this)
-        // Cookie forwarding for segmented streams is handled per origin by the relay.
+        // Referer/Origin are applied dynamically per host by AdaptiveHeaderHttpDataSource.
         httpFactory.setUserAgent(next.userAgent)
             .setConnectTimeoutMs(networkConfig.httpConnectTimeoutMs)
             .setReadTimeoutMs(networkConfig.httpReadTimeoutMs)
-            .setDefaultRequestProperties(headers)
+            .setDefaultRequestProperties(emptyMap())
         val saved = if (next.offlineDownloadId.isNotBlank()) com.aliflix.app.downloads.OfflineDownloads.get(this).manager.downloadIndex.getDownload(next.offlineDownloadId) else null
         require(next.offlineDownloadId.isBlank() || saved?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) { "Download unavailable" }
         val artworkUri = selection?.media?.backdropUrl?.let(android.net.Uri::parse)

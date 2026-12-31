@@ -99,6 +99,8 @@ internal interface DownloadUiDependencies {
     suspend fun enqueue(requests: List<DownloadRequest>)
     fun pause(id: String)
     fun resume(saved: SavedDownload)
+    fun needsUrlRefresh(saved: SavedDownload): Boolean = false
+    suspend fun refreshAndResume(activity: ComponentActivity, host: FrameLayout, saved: SavedDownload): Boolean = false
 }
 
 @Composable private fun rememberDownloadUiDependencies(): DownloadUiDependencies {
@@ -127,6 +129,12 @@ internal interface DownloadUiDependencies {
             override suspend fun enqueue(requests: List<DownloadRequest>) = store.enqueue(requests)
             override fun pause(id: String) = store.pause(id)
             override fun resume(saved: SavedDownload) = store.resume(saved)
+            override fun needsUrlRefresh(saved: SavedDownload): Boolean = store.needsUrlRefreshToResume(saved)
+            override suspend fun refreshAndResume(activity: ComponentActivity, host: FrameLayout, saved: SavedDownload): Boolean {
+                val refreshed = refreshExpiredDownloadRequest(activity, host, saved)
+                store.enqueue(listOf(refreshed))
+                return true
+            }
         }
     }
 }
@@ -149,6 +157,7 @@ internal interface DownloadUiDependencies {
         }
     }
     var actionPending by remember(id) { mutableStateOf(false) }
+    var refreshingLink by remember(id) { mutableStateOf(false) }
     val store = dependencies ?: rememberDownloadUiDependencies()
     val entries by store.entries.collectAsState()
     val seriesPicker = media.type == MediaType.TV && episode == null
@@ -160,7 +169,7 @@ internal interface DownloadUiDependencies {
         animationSpec = androidx.compose.animation.core.tween(300, easing = androidx.compose.animation.core.LinearEasing), label = "download progress")
     val paused = state == Download.STATE_STOPPED
     val queued = state in setOf(Download.STATE_QUEUED, Download.STATE_RESTARTING)
-    val enabled = !actionPending && state !in setOf(Download.STATE_COMPLETED, Download.STATE_REMOVING, Download.STATE_RESTARTING)
+    val enabled = !actionPending && !refreshingLink && state !in setOf(Download.STATE_COMPLETED, Download.STATE_REMOVING, Download.STATE_RESTARTING)
     val action = when {
         paused -> "Resume download"
         active -> "Pause download"
@@ -181,10 +190,49 @@ internal interface DownloadUiDependencies {
         if (actionPending) { delay(1_000); actionPending = false }
     }
     AliflixSurface(onClick = {
-        if (!actionPending) {
+        if (!actionPending && !refreshingLink) {
             val current = store.entries.value.firstOrNull { it.id == id && !seriesPicker }
             when (current?.download?.state) {
-                Download.STATE_STOPPED -> { actionPending = true; store.resume(current) }
+                Download.STATE_STOPPED -> {
+                    val hostActivity = assistantActivity as? ComponentActivity
+                    if (store.needsUrlRefresh(current) && hostActivity != null) {
+                        if (!context.hasInternetConnection()) {
+                            android.widget.Toast.makeText(context, "Connect to the internet and try again", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            refreshingLink = true
+                            val session = DownloadSession.get(hostActivity)
+                            session.scope.launch {
+                                val ok = try {
+                                    runCatching { store.refreshAndResume(hostActivity, session.host, current) }.getOrDefault(false)
+                                } finally {
+                                    refreshingLink = false
+                                }
+                                if (!ok) open = true
+                            }
+                        }
+                    } else {
+                        actionPending = true; store.resume(current)
+                    }
+                }
+                Download.STATE_FAILED -> {
+                    val hostActivity = assistantActivity as? ComponentActivity
+                    if (!context.hasInternetConnection()) {
+                        android.widget.Toast.makeText(context, "Connect to the internet and try again", android.widget.Toast.LENGTH_SHORT).show()
+                    } else if (store.needsUrlRefresh(current) && hostActivity != null) {
+                        refreshingLink = true
+                        val session = DownloadSession.get(hostActivity)
+                        session.scope.launch {
+                            val ok = try {
+                                runCatching { store.refreshAndResume(hostActivity, session.host, current) }.getOrDefault(false)
+                            } finally {
+                                refreshingLink = false
+                            }
+                            if (!ok) open = true
+                        }
+                    } else {
+                        open = true
+                    }
+                }
                 Download.STATE_DOWNLOADING, Download.STATE_QUEUED -> { actionPending = true; store.pause(id) }
                 Download.STATE_COMPLETED, Download.STATE_REMOVING, Download.STATE_RESTARTING -> Unit
                 else -> if (context.hasInternetConnection()) open = true else
@@ -209,10 +257,10 @@ internal interface DownloadUiDependencies {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = if (showLabel) Arrangement.spacedBy(6.dp) else Arrangement.Center,
         ) {
-        Box(contentAlignment = Alignment.Center, modifier = if (showLabel && active) Modifier.size(38.dp) else Modifier) {
-            if (active) {
+        Box(contentAlignment = Alignment.Center, modifier = if (showLabel && (active || refreshingLink)) Modifier.size(38.dp) else Modifier) {
+            if (active || refreshingLink) {
                 val ring = Modifier.size(38.dp).clearAndSetSemantics { }
-                if (!queued && fraction != null) CircularProgressIndicator(
+                if (!queued && !refreshingLink && fraction != null) CircularProgressIndicator(
                     progress = { animatedFraction }, modifier = ring, strokeWidth = 2.dp,
                     color = AliflixAccentSecondary, trackColor = AliflixBorderSubtle)
                 else CircularProgressIndicator(modifier = ring, strokeWidth = 2.dp, color = AliflixAccentSecondary)

@@ -85,6 +85,7 @@ internal class DownloadSession private constructor(private val activity: Compone
         pending.keys.filter { it.startsWith("$mediaKey:") }.toList().forEach { pending.remove(it) }
     }
     fun discover(store: DownloadUiDependencies, selection: PlaybackSelection, language: String, retry: Int = 0) {
+        com.aliflix.app.player.DetailPreloadStore.cancelRunningForMedia(selection.media.key)
         val id = key(selection, language)
         val jobKey = "discover:$id"
         if (retry == 0 && (jobs[jobKey]?.isActive == true || discoveries[id]?.let { it.finished && it.options.isNotEmpty() } == true &&
