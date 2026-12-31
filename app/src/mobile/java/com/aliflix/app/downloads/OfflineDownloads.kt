@@ -59,6 +59,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
     private var pendingBytes = 0L
     private val refreshLock = kotlinx.coroutines.sync.Mutex()
     private val enqueueLock = kotlinx.coroutines.sync.Mutex()
+    private var progressTicker: Job? = null
     private val index = DefaultDownloadIndex(database)
     val manager: DownloadManager = DownloadManager(context, index, DownloaderFactory { request ->
         val native = NativePlaybackRequest.fromJson(JSONObject(String(request.data, Charsets.UTF_8)).getString("playback"))
@@ -73,7 +74,10 @@ internal class OfflineDownloads private constructor(val context: Context) {
         manager.minRetryCount = 12
         manager.requirements = Requirements(Requirements.NETWORK)
         manager.addListener(object : DownloadManager.Listener {
-            override fun onInitialized(downloadManager: DownloadManager) { refresh() }
+            override fun onInitialized(downloadManager: DownloadManager) {
+                refresh()
+                updateProgressTicker()
+            }
             override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
                 if (finalException != null) {
                     val quota = generateSequence(finalException as Throwable?) { it.cause }.any { it is DownloadStorageException }
@@ -82,6 +86,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
                     message.value = reason
                 }
                 refresh()
+                updateProgressTicker()
             }
             override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
                 preferences.edit()
@@ -89,18 +94,51 @@ internal class OfflineDownloads private constructor(val context: Context) {
                     .remove("release:${download.request.id}")
                     .apply()
                 refresh()
+                updateProgressTicker()
+            }
+            override fun onDownloadsPausedChanged(downloadManager: DownloadManager, downloadsPaused: Boolean) {
+                updateProgressTicker()
+            }
+            override fun onIdle(downloadManager: DownloadManager) {
+                updateProgressTicker()
             }
         })
-        // Media3's index restores completed and interrupted downloads after process death.
-        scope.launch {
-            while (isActive) {
-                withContext(Dispatchers.Main.immediate) {
-                    val live = manager.currentDownloads.associateBy { it.request.id }
-                    entries.value = entries.value.map { saved -> live[saved.id]?.let {
-                        saved.copy(download = it, downloadedBytes = it.bytesDownloaded, percent = it.percentDownloaded)
-                    } ?: saved }
+    }
+
+    private fun updateProgressTicker() {
+        scope.launch(Dispatchers.Main.immediate) {
+            val active = !manager.downloadsPaused && manager.currentDownloads.any {
+                it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_RESTARTING
+            }
+            if (!active) {
+                progressTicker?.cancel()
+                progressTicker = null
+                return@launch
+            }
+            if (progressTicker?.isActive == true) return@launch
+            progressTicker = scope.launch {
+                while (isActive) {
+                    val stillActive = withContext(Dispatchers.Main.immediate) {
+                        val current = manager.currentDownloads
+                        val live = current.associateBy { it.request.id }
+                        var changed = false
+                        val updated = entries.value.map { saved ->
+                            val match = live[saved.id]
+                            if (match != null && (match.bytesDownloaded != saved.downloadedBytes ||
+                                match.percentDownloaded != saved.percent ||
+                                match.state != saved.download.state)) {
+                                changed = true
+                                saved.copy(download = match, downloadedBytes = match.bytesDownloaded, percent = match.percentDownloaded)
+                            } else saved
+                        }
+                        if (changed) entries.value = updated
+                        !manager.downloadsPaused && current.any {
+                            it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_RESTARTING
+                        }
+                    }
+                    if (!stillActive) break
+                    delay(250)
                 }
-                delay(250)
             }
         }
     }
@@ -237,6 +275,11 @@ internal class OfflineDownloads private constructor(val context: Context) {
 
     companion object {
         @Volatile private var instance: OfflineDownloads? = null
+        fun peek(): OfflineDownloads? = instance
+        fun hasPotentialDownloadsOnDisk(context: Context): Boolean {
+            val dir = File(context.applicationContext.noBackupFilesDir, "downloads")
+            return dir.isDirectory && !dir.list().isNullOrEmpty()
+        }
         fun get(context: Context): OfflineDownloads = instance ?: synchronized(this) {
             instance ?: OfflineDownloads(context.applicationContext).also { instance = it }
         }

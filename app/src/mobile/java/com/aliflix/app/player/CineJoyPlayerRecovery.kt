@@ -116,8 +116,12 @@ internal class CineJoyPlayerRecovery(
             }
         } else if (hasPlayed && player.playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
             if (bufferingSince == 0L) bufferingSince = now
-            if (now - bufferingSince >= 60_000) recover()
+            if (now - bufferingSince >= STALL_RECOVERY_MS) recover()
         }
+    }
+
+    private companion object {
+        const val STALL_RECOVERY_MS = 25_000L
     }
 
     fun recover(manual: Boolean = false) {

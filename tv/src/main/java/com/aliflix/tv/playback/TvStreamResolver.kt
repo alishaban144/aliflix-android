@@ -84,6 +84,9 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
 internal fun isVideoPlaylist(raw: String): Boolean =
     com.aliflix.app.player.PlaybackNavigationPolicy.isVideoPlaylistUrl(raw)
 
+internal fun tvNonOriginalAudioWaitMs(constrained: Boolean): Long =
+    if (constrained) 12_000L else 9_000L
+
 internal suspend fun <T> attemptOrNull(block: suspend () -> T): T? = try {
     block()
 } catch (_: Exception) {
@@ -517,6 +520,13 @@ class TvStreamResolver(private val context: Activity) {
         // PHASE 1B: VixSrc pure-HTTP direct HLS (~550-800ms, multi-bitrate 480p/720p + multi-audio!)
         if (!isExcluded("VixSrc")) {
             launch(Dispatchers.IO) {
+                var fastReleased = false
+                fun releaseFast() {
+                    if (!fastReleased) {
+                        fastReleased = true
+                        finishFastProvider()
+                    }
+                }
                 try {
                     val started = SystemClock.elapsedRealtime()
                     val hit = attemptOrNull {
@@ -532,7 +542,13 @@ class TvStreamResolver(private val context: Activity) {
                             android.util.Log.i("AliflixTvResolve", "VixSrc OK ${elapsed}ms origAudio=true")
                             send("VixSrc" to hit.stream)
                         } else {
-                            delay(2_200L)
+                            // Unblock WebView providers immediately so original-language sources can win
+                            // before falling back to an unverified/dubbed VixSrc track.
+                            releaseFast()
+                            val waitUntil = SystemClock.elapsedRealtime() + tvNonOriginalAudioWaitMs(profile.isConstrainedTv)
+                            while (!emittedAny.get() && SystemClock.elapsedRealtime() < waitUntil) {
+                                delay(200L)
+                            }
                             if (!emittedAny.get()) {
                                 emittedAny.set(true)
                                 android.util.Log.i("AliflixTvResolve", "VixSrc OK ${elapsed}ms origAudio=false")
@@ -544,7 +560,7 @@ class TvStreamResolver(private val context: Activity) {
                         android.util.Log.i("AliflixTvResolve", "VixSrc MISS ${elapsed}ms")
                     }
                 } finally {
-                    finishFastProvider()
+                    releaseFast()
                 }
             }
         }
@@ -553,12 +569,25 @@ class TvStreamResolver(private val context: Activity) {
         if (media.type == TvMediaType.MOVIE && !isExcluded("Filmo")) {
             launch(Dispatchers.IO) {
                 val started = SystemClock.elapsedRealtime()
-                val stream = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveFilmo(metadata.await()) } }
+                val hit = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveFilmo(metadata.await()) } }
                 val elapsed = SystemClock.elapsedRealtime() - started
-                if (stream != null && preProbeStream(stream, preferLowBitrate = preferLow)) {
-                    emittedAny.set(true)
-                    android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms")
-                    send("Filmo" to stream)
+                if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
+                    if (hit.matchesOriginalAudio) {
+                        originalAudioHit.complete(Unit)
+                        emittedAny.set(true)
+                        android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms origAudio=true")
+                        send("Filmo" to hit.stream)
+                    } else {
+                        val waitUntil = SystemClock.elapsedRealtime() + tvNonOriginalAudioWaitMs(profile.isConstrainedTv)
+                        while (!emittedAny.get() && SystemClock.elapsedRealtime() < waitUntil) {
+                            delay(200L)
+                        }
+                        if (!emittedAny.get()) {
+                            emittedAny.set(true)
+                            android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms origAudio=false")
+                            send("Filmo" to hit.stream)
+                        }
+                    }
                 } else {
                     android.util.Log.i("AliflixTvResolve", "Filmo MISS ${elapsed}ms")
                     record("Filmo", false, titleKey = titleKey)

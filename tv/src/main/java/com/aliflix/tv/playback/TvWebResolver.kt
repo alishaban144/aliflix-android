@@ -28,6 +28,11 @@ import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.Collections
 
+internal fun isAcceptableTvPlaylistUrl(url: String): Boolean =
+    isVideoPlaylist(url) &&
+        !PlaybackNavigationPolicy.isBlockedMoviepireResource(url) &&
+        !PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url)
+
 /**
  * Compact (640x360), hidden, accessibility-silent preparation surface behind the opaque Compose UI.
  * Only Media3 presents video, and every candidate URL is pre-probed over HTTP
@@ -129,6 +134,8 @@ internal class TvWebResolver(private val activity: Activity) {
 
         fun accept(url: String, mime: String, referer: String, master: Boolean) {
             if (result.isCompleted || rendererGone || url.length > 16_384) return
+            if (PlaybackNavigationPolicy.isBlockedMoviepireResource(url) ||
+                PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url)) return
             if (url in rejectedUrls || validatingUrls.size >= 4 || !validatingUrls.add(url)) return
             val streamPair = runCatching {
                 val ref = URI(referer)
@@ -320,7 +327,7 @@ internal class TvWebResolver(private val activity: Activity) {
             if (finished() || PlaybackNavigationPolicy.isNonEssentialNativePreparationRequest(url, headers)) {
                 return emptyResponse()
             }
-            if (request.method == "GET" && isVideoPlaylist(url)) {
+            if (request.method == "GET" && isAcceptableTvPlaylistUrl(url)) {
                 val ref = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
                     ?.takeIf { it.startsWith("https://") } ?: fallbackRef
                 val master = url.contains("master", true) || url.contains("playlist", true)

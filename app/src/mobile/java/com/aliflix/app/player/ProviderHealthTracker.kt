@@ -327,6 +327,8 @@ internal class ProviderHealthStore(
         fun countsAsProviderFailure(error: Throwable): Boolean {
             if (error is ProviderItemUnavailable) return false
             if (error is SerienstreamVerificationRequired) return false
+            if (error is DirectAudioLanguageMismatchException) return false
+            if (error.message?.contains("Requested soundtrack unavailable", ignoreCase = true) == true) return false
             if (error is CancellationException && error !is TimeoutCancellationException) return false
             return true
         }

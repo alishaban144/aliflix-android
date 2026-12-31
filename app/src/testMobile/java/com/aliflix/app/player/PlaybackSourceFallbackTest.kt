@@ -318,4 +318,30 @@ class PlaybackSourceFallbackTest {
         }
         assertEquals(listOf(providerA, providerB, providerC, providerA), transitions)
     }
+
+    @Test fun singleRouteProvidersAndSilentStallRecoveryTrackRefreshOncePerProvider() {
+        assertTrue(MobilePlaybackProvider.VIXSRC in SINGLE_ROUTE_PROVIDERS)
+        assertTrue(MobilePlaybackProvider.PUNKFLIX in SINGLE_ROUTE_PROVIDERS)
+        assertTrue(MobilePlaybackProvider.FLIXER in SINGLE_ROUTE_PROVIDERS)
+        assertTrue(MobilePlaybackProvider.ATLANTIC in SINGLE_ROUTE_PROVIDERS)
+        assertTrue(MobilePlaybackProvider.MOVY in SINGLE_ROUTE_PROVIDERS)
+
+        assertTrue(shouldRefreshOnMidPlaybackRecovery("buffering_stall", null))
+        assertTrue(shouldRefreshOnMidPlaybackRecovery("frozen_ready", null))
+        assertTrue(shouldRefreshOnMidPlaybackRecovery("premature_ended", null))
+        assertFalse(shouldRefreshOnMidPlaybackRecovery("error", null))
+
+        val state = MobileProviderCycleState()
+        val key = "movie:14024"
+        assertTrue(state.consumeSameProviderRefresh(key, MobilePlaybackProvider.FLIXER))
+        assertFalse(state.consumeSameProviderRefresh(key, MobilePlaybackProvider.FLIXER))
+        assertTrue(state.consumeSameProviderRefresh(key, MobilePlaybackProvider.VIXSRC))
+
+        // Sustained healthy playback resets refresh history for the same title.
+        state.resetRefreshHistory(key)
+        assertTrue(state.consumeSameProviderRefresh(key, MobilePlaybackProvider.FLIXER))
+
+        // Switching to a different title resets refresh history automatically.
+        assertTrue(state.consumeSameProviderRefresh("movie:550", MobilePlaybackProvider.FLIXER))
+    }
 }

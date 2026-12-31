@@ -291,4 +291,43 @@ class DownloadPreparationBatchTest {
         assertEquals(source, results.getValue("2").selection.source)
     }
 
+    @Test fun downloadSubtitleFallbackSkipsBrokenAndWrongLanguageCandidates() = runTest {
+        fun track(id: String) = com.aliflix.app.player.SubtitleTrack(
+            id = id,
+            languageCode = "EN",
+            languageName = "English",
+            releaseName = "Release $id",
+            fileName = "$id.srt",
+            hearingImpaired = false,
+            format = "srt",
+            fps = null,
+            downloadToken = id,
+        )
+        val candidates = listOf(track("fails"), track("wrong-lang"), track("good"), track("unused"))
+        val attempted = mutableListOf<String>()
+        val vtt = resolveDownloadSubtitleVtt(candidates, "EN", maxCandidates = 5, perCandidateTimeoutMs = 1_000L) { t ->
+            attempted += t.id
+            when (t.id) {
+                "fails" -> error("503 upstream")
+                "wrong-lang" -> listOf(
+                    com.aliflix.app.player.SubtitleCue(1.0, 3.0, "مرحبا بكم في هذا الفيلم الرائع"),
+                    com.aliflix.app.player.SubtitleCue(4.0, 6.0, "هذه ترجمة عربية وليست إنجليزية"),
+                )
+                "good" -> listOf(
+                    com.aliflix.app.player.SubtitleCue(1.0, 3.0, "We have to go right now before it gets dark."),
+                    com.aliflix.app.player.SubtitleCue(4.0, 6.0, "Wait for me at the corner of the street."),
+                )
+                else -> emptyList()
+            }
+        }
+        assertNotNull(vtt)
+        assertTrue(vtt!!.contains("We have to go right now"))
+        assertEquals(listOf("fails", "wrong-lang", "good"), attempted)
+
+        val none = resolveDownloadSubtitleVtt(listOf(track("fails")), "EN", maxCandidates = 5, perCandidateTimeoutMs = 1_000L) {
+            error("unavailable")
+        }
+        assertNull(none)
+    }
+
 }

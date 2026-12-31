@@ -76,10 +76,16 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
             if (NativePlaybackService.canReuseSession(selection)) return@repeatOnLifecycle
             val network = activity.getSystemService(android.net.ConnectivityManager::class.java)
             val caps = network.getNetworkCapabilities(network.activeNetwork)
-            val offline = com.aliflix.app.downloads.OfflineDownloads.get(activity).manager.downloadIndex
-                .getDownload(playbackProgressKey(selection))
-            if (caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
-                offline?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) return@repeatOnLifecycle
+            if (caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return@repeatOnLifecycle
+            val completedOffline = com.aliflix.app.downloads.OfflineDownloads.peek()?.let { store ->
+                store.completed(selection) != null
+            } ?: withContext(Dispatchers.IO) {
+                if (!com.aliflix.app.downloads.OfflineDownloads.hasPotentialDownloadsOnDisk(activity)) false
+                else com.aliflix.app.downloads.OfflineDownloads.get(activity).manager.downloadIndex
+                    .getDownload(playbackProgressKey(selection))?.state ==
+                    androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
+            }
+            if (completedOffline) return@repeatOnLifecycle
             val config = NetworkPlaybackProfile.current(activity)
             val ranked = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))
             val preferred = ranked.firstOrNull { it.source.identity == preferences.effectiveGeneralProvider }
@@ -101,7 +107,8 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
                     .take(config.detailPreloadMaxSources)
             }
             if (candidates.isEmpty()) return@repeatOnLifecycle
-            val progress = PlaybackProgressStore(activity)
+            val progress = (activity.application as? com.aliflix.app.AliflixApplication)?.playbackProgressStore
+                ?: PlaybackProgressStore(activity)
             val position = mobileSavedResumeMs(progress.progressFor(selection))
             val parent = activity.findViewById<ViewGroup>(android.R.id.content)
             val host = FrameLayout(activity).apply {

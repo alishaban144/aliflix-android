@@ -55,6 +55,30 @@ internal data class TvDirectStreamHit(
 internal fun languageMatches(candidate: String, originalLanguage: String): Boolean =
     com.aliflix.app.player.languageMatches(candidate, originalLanguage)
 
+internal fun selectTvFilmoLinks(
+    links: List<TvDirectLink>,
+    originalLanguage: String,
+): List<Pair<TvDirectLink, Boolean>> {
+    val orig = originalLanguage.trim().lowercase(Locale.ROOT)
+    val expectedLang = if (orig.isNotBlank() && orig != "und") orig else "en"
+    return links
+        .filter { it.server.equals("VOE", true) && it.token.isNotBlank() }
+        .map { link -> link to languageMatches(link.language, expectedLang) }
+        .sortedWith(
+            compareBy<Pair<TvDirectLink, Boolean>>(
+                { if (it.second) 0 else 1 },
+                {
+                    when (it.first.language.lowercase(Locale.ROOT)) {
+                        expectedLang -> 0
+                        "en" -> 1
+                        "de" -> 2
+                        else -> 3
+                    }
+                },
+            ),
+        )
+}
+
 internal fun parsePunkflixResponse(jsonText: String, originalLanguage: String): TvDirectStreamHit? {
     val parsed = com.aliflix.app.player.parsePunkflixJson(jsonText, originalLanguage) ?: return null
     val subtitles = parsed.subtitles.mapNotNull { sub ->
@@ -304,7 +328,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             }.awaitAll()
         }
 
-    suspend fun resolveFilmo(media: TvMedia): TvStream? = withContext(Dispatchers.IO) {
+    suspend fun resolveFilmo(media: TvMedia): TvDirectStreamHit? = withContext(Dispatchers.IO) {
         if (media.type != TvMediaType.MOVIE) return@withContext null
         val base = FILMO_BASE
         val cacheKey = "filmo:${media.key}"
@@ -335,20 +359,12 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             if (matches.size == 1) matches.first() else return@withContext null
         }
         titleCache[cacheKey] = doc.location()
-        val links = tvFilmoLinks(doc).filter { it.server.equals("VOE", true) && it.token.isNotBlank() }
-            .sortedBy {
-                when {
-                    it.language == media.originalLanguage.lowercase(Locale.ROOT) -> 0
-                    it.language == "en" -> 1
-                    it.language == "de" -> 2
-                    else -> 3
-                }
-            }
+        val links = selectTvFilmoLinks(tvFilmoLinks(doc), media.originalLanguage)
         val csrf = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf { it.isNotBlank() }
             ?: return@withContext null
         val docUri = runCatching { URI(doc.location()) }.getOrNull() ?: return@withContext null
         val origin = "${docUri.scheme}://${docUri.rawAuthority}"
-        for (link in links.take(3)) {
+        for ((link, matchesOriginal) in links.take(3)) {
             currentCoroutineContext().ensureActive()
             val stream = attemptOrNull {
                 val postBody = JSONObject().put("p", link.token).toString()
@@ -366,7 +382,13 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
                 val target = "$origin/n/${enc(tokenResp.getString("x"))}"
                 resolvePublicVoeStream(target, doc.location())
             }
-            if (stream != null) return@withContext stream
+            if (stream != null) {
+                return@withContext TvDirectStreamHit(
+                    label = "Filmo",
+                    stream = stream,
+                    matchesOriginalAudio = matchesOriginal,
+                )
+            }
         }
         null
     }

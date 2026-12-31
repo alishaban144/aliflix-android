@@ -1127,4 +1127,31 @@ class TvPlaybackTest {
             assertEquals("Act cue $idx mismatch", expectedAudio, mappedStart, 0.15)
         }
     }
+
+    @Test fun tvFilmoLinkClassificationAndAdFilterPreventDubLeaksAndIntros() {
+        val links = listOf(
+            TvDirectLink(server = "VOE", language = "de", url = "https://filmo.to/de", token = "tok-de"),
+            TvDirectLink(server = "Streamtape", language = "en", url = "https://filmo.to/st", token = "tok-st"),
+            TvDirectLink(server = "VOE", language = "en", url = "https://filmo.to/en", token = "tok-en"),
+        )
+        val englishSelected = selectTvFilmoLinks(links, "en")
+        assertEquals(listOf("en" to true, "de" to false), englishSelected.map { it.first.language to it.second })
+
+        val germanOnly = selectTvFilmoLinks(listOf(links.first()), "en")
+        assertEquals(listOf("de" to false), germanOnly.map { it.first.language to it.second })
+
+        val germanMovie = selectTvFilmoLinks(listOf(links.first()), "de")
+        assertEquals(listOf("de" to true), germanMovie.map { it.first.language to it.second })
+
+        val japaneseMovie = selectTvFilmoLinks(links, "ja")
+        assertEquals(listOf("en" to false, "de" to false), japaneseMovie.map { it.first.language to it.second })
+
+        assertTrue(tvNonOriginalAudioWaitMs(constrained = false) >= 9_000L)
+        assertTrue(tvNonOriginalAudioWaitMs(constrained = true) >= 12_000L)
+
+        assertTrue(isAcceptableTvPlaylistUrl("https://cdn.example.com/hls/movie/master.m3u8"))
+        assertFalse(isAcceptableTvPlaylistUrl("https://cdn.plyr.io/static/demo/master.m3u8"))
+        assertFalse(isAcceptableTvPlaylistUrl("https://cdn.example.com/ads/preroll.m3u8"))
+        assertFalse(isAcceptableTvPlaylistUrl("https://doubleclick.net/ad/master.m3u8"))
+    }
 }

@@ -52,6 +52,8 @@ class ProviderHealthTrackerTest {
             MobilePlaybackProvider.ARROWTV,
             error = SerienstreamVerificationRequired(selection, "https://serienstream.to/s", "en", "https://serienstream.to/r"),
         )
+        store.recordFailure(MobilePlaybackProvider.ARROWTV, error = DirectAudioLanguageMismatchException(MobilePlaybackProvider.VIXSRC, "en"))
+        store.recordFailure(MobilePlaybackProvider.ARROWTV, error = IllegalStateException("Requested soundtrack unavailable"))
         store.recordFailure(MobilePlaybackProvider.ARROWTV, error = CancellationException("race loser"))
         assertEquals(1, store.snapshot(MobilePlaybackProvider.ARROWTV)?.consecutiveFailures)
         assertFalse(store.isInCooldown(MobilePlaybackProvider.ARROWTV))

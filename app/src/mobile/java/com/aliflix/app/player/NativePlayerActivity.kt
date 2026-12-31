@@ -1115,6 +1115,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         lifecycleScope.launch {
             var lastReadyPos = -1L
             var readyFrozenSince = 0L
+            var healthyReadyMs = 0L
             var prematureEndedRecoveries = 0
             while (isActive) {
                 updateOutput()
@@ -1124,23 +1125,37 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     if (NativePlaybackService.handlesCineJoyRecovery) {
                         stalledSince = 0
                         readyFrozenSince = 0
+                        healthyReadyMs = 0L
                     } else when {
                         current.playWhenReady && current.playbackState == Player.STATE_BUFFERING -> {
                             readyFrozenSince = 0
+                            healthyReadyMs = 0L
                             if (stalledSince == 0L) stalledSince = now
-                            if (now - stalledSince > 30_000) recover()
+                            if (now - stalledSince > 30_000) recover("buffering_stall")
                         }
                         current.playWhenReady && current.isPlaying && current.playbackState == Player.STATE_READY -> {
                             stalledSince = 0
                             val pos = current.currentPosition.coerceAtLeast(0L)
                             if (lastReadyPos >= 0L && kotlin.math.abs(pos - lastReadyPos) < 100L) {
+                                healthyReadyMs = 0L
                                 if (readyFrozenSince == 0L) readyFrozenSince = now
                                 if (now - readyFrozenSince > 12_000L) {
                                     readyFrozenSince = 0L
                                     lastReadyPos = -1L
-                                    recover()
+                                    recover("frozen_ready")
                                 }
                             } else {
+                                if (lastReadyPos >= 0L) {
+                                    healthyReadyMs += 300L
+                                    if (healthyReadyMs >= 20_000L) {
+                                        recoveryCount = 0
+                                        prematureEndedRecoveries = 0
+                                        selection?.let { activeSel ->
+                                            providerCycle.resetRefreshHistory(com.aliflix.app.data.playbackProgressKey(activeSel))
+                                        }
+                                        healthyReadyMs = 0L
+                                    }
+                                }
                                 lastReadyPos = pos
                                 readyFrozenSince = 0L
                             }
@@ -1151,12 +1166,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                             prematureEndedRecoveries < 2 -> {
                             stalledSince = 0
                             readyFrozenSince = 0
+                            healthyReadyMs = 0L
                             prematureEndedRecoveries++
-                            recover()
+                            recover("premature_ended")
                         }
                         else -> {
                             stalledSince = 0
                             readyFrozenSince = 0
+                            healthyReadyMs = 0L
                             if (current.playbackState == Player.STATE_READY && current.currentPosition < 5_000L) {
                                 prematureEndedRecoveries = 0
                             }
@@ -1165,6 +1182,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 } else {
                     stalledSince = 0
                     readyFrozenSince = 0
+                    healthyReadyMs = 0L
                 }
                 delay(300)
             }
@@ -2435,7 +2453,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 var cineJoyRetryServer: String? = null
                 var cineJoyLowQuality = false
                 var tryPinnedServer = strictPreferredServer
-                if (detailWarm == null && savedRoute?.request != null && triedServers.isEmpty()) {
+                if (detailWarm == null && refreshProvider == null && savedRoute?.request != null && triedServers.isEmpty()) {
                     val restored = savedRoute.selection
                     val request = savedRoute.request.withMovieStartupAudio(restored).copy(positionMs = resume, playing = false,
                         selectionJson = restored.nativeJson(), preferEmbeddedSubtitles = auto, subtitleLanguage = language.lowercase())
@@ -2922,29 +2940,37 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         return name
     }
 
-    private fun recover() {
+    private fun recover(reason: String = "error") {
         if (NativePlaybackService.activeRequest?.isLocalMedia == true) {
             ui = ui.copy(stage = null, error = "Local video couldn't play."); return
         }
         if (NativePlaybackService.activeRequest?.offlineDownloadId?.isNotBlank() == true) {
             ui = ui.copy(stage = null, error = "Download could not play. Delete it and download again."); return
         }
-        if (selection == null || preparation?.isActive == true || audioEditionJob?.isActive == true) return
+        val currentSelection = selection ?: return
+        if (preparation?.isActive == true || audioEditionJob?.isActive == true) return
         stalledSince = 0
         if (NativePlaybackService.activeRequest?.companionAudioJson?.isNotBlank() == true && !ui.external) {
             selectCompanionAudio(PRIMARY_AUDIO_CHOICE)
             return
         }
         if (NativePlaybackService.retryCineJoyPlayback()) return
-        if (ui.server.isNotBlank()) triedServers.add(ui.server)
-        val source = selection?.source?.identity ?: return
-        val refresh = NativePlaybackService.playbackFailure?.let {
-            refreshablePlaybackFailure(it, resolvedStream = true)
-        } == true
-        if (source in SINGLE_ROUTE_PROVIDERS) exhaustedSources.add(source)
+        val source = currentSelection.source.identity
+        val cycleKey = com.aliflix.app.data.playbackProgressKey(currentSelection)
+        val refreshEligible = shouldRefreshOnMidPlaybackRecovery(reason, NativePlaybackService.playbackFailure)
+        val useSameProviderRefresh = refreshEligible && providerCycle.consumeSameProviderRefresh(cycleKey, source)
+        if (useSameProviderRefresh) {
+            lifecycleScope.launch(Dispatchers.IO) { routeStore.invalidateStream(currentSelection) }
+        } else {
+            if (ui.server.isNotBlank()) triedServers.add(ui.server)
+            if (source in SINGLE_ROUTE_PROVIDERS) {
+                exhaustedSources.add(source)
+                providerCycle.markUnavailable(cycleKey, source)
+            }
+        }
         val resume = controller?.currentPosition?.takeIf { it > 0 }
-        if (recoveryCount++ < 8) prepareSelection(positionMs = resume, refreshProvider = source.takeIf { refresh })
-        else selection?.let(::showExhaustedPlayback)
+        if (recoveryCount++ < 8) prepareSelection(positionMs = resume, refreshProvider = source.takeIf { useSameProviderRefresh })
+        else showExhaustedPlayback(currentSelection)
     }
 
     private fun showExhaustedPlayback(current: PlaybackSelection) {

@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.aliflix.app.AliflixApplication
 import com.aliflix.app.MainActivity
 import com.aliflix.app.data.playbackProgressKey
+import com.aliflix.app.downloads.downloadRequest
 import com.aliflix.app.downloads.inspectDownload
 import com.aliflix.app.downloads.prepareDownload
 import com.aliflix.app.model.Media
@@ -351,11 +352,23 @@ class ProviderUpgradeLiveDeviceTest {
             reportDir.resolve("parity.log").writeText("$msg\n")
         }
         awaitCondition(5_000L, "WebView slots released after cold Play") { WebViewResolverLimiter.activeCount() == 0 }
+        val dlStarted = SystemClock.elapsedRealtime()
         val dlResult = withHostActivity { activity, host ->
             withTimeout(65_000L) { prepareDownload(activity, host, selection, "en", browseSources = false) }
         }
+        val dlElapsed = SystemClock.elapsedRealtime() - dlStarted
         assertTrue("prepareDownload returned empty qualities", dlResult.qualities.isNotEmpty())
-        val dlMsg = "RYV prepareDownload: PASS provider=${dlResult.selection.source.identity.name} qualities=${dlResult.qualities.map { it.label }}"
+        assertTrue(
+            "Download picked unverified single-audio VIXSRC copy for English movie Raise Your Voice",
+            dlResult.selection.source.identity != MobilePlaybackProvider.VIXSRC,
+        )
+        assertTrue(
+            "Audio mismatch must not put VIXSRC into global cooldown",
+            !ProviderHealthTracker.store.isInCooldown(MobilePlaybackProvider.VIXSRC),
+        )
+        val dlRequest = runBlocking { dlResult.downloadRequest(dlResult.qualities.first(), "en", true) }
+        assertNotNull("downloadRequest failed to build", dlRequest)
+        val dlMsg = "RYV prepareDownload: PASS provider=${dlResult.selection.source.identity.name} elapsedMs=$dlElapsed qualities=${dlResult.qualities.map { it.label }}"
         Log.i("AliflixRyvMatrix", dlMsg)
         reportDir.resolve("parity.log").appendText("$dlMsg\n")
     }

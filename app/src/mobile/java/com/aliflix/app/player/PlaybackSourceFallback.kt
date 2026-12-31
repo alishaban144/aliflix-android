@@ -12,9 +12,15 @@ import kotlinx.coroutines.launch
 
 internal val SINGLE_ROUTE_PROVIDERS: Set<PlaybackProvider> = setOf(
     MobilePlaybackProvider.FLIXER,
+    MobilePlaybackProvider.VIXSRC,
+    MobilePlaybackProvider.PUNKFLIX,
     MobilePlaybackProvider.MOVY,
     MobilePlaybackProvider.ATLANTIC,
 )
+
+internal fun shouldRefreshOnMidPlaybackRecovery(reason: String, failure: Throwable?): Boolean =
+    reason in setOf("buffering_stall", "frozen_ready", "premature_ended") ||
+        failure?.let { refreshablePlaybackFailure(it, resolvedStream = true) } == true
 
 /** Only retry faults that a fresh connection or manifest can change. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -145,13 +151,24 @@ internal class MobileProviderCycleState {
     private var ownerKey: String? = null
     private val visited = linkedSetOf<PlaybackProvider>()
     private val unavailable = linkedSetOf<PlaybackProvider>()
+    private val refreshed = linkedSetOf<PlaybackProvider>()
 
     fun ensureOwner(contentKey: String) {
         if (ownerKey != contentKey) {
             ownerKey = contentKey
             visited.clear()
             unavailable.clear()
+            refreshed.clear()
         }
+    }
+
+    fun consumeSameProviderRefresh(contentKey: String, provider: PlaybackProvider): Boolean {
+        ensureOwner(contentKey)
+        return refreshed.add(provider)
+    }
+
+    fun resetRefreshHistory(contentKey: String) {
+        if (ownerKey == contentKey) refreshed.clear()
     }
 
     fun markVisited(contentKey: String, provider: PlaybackProvider) {

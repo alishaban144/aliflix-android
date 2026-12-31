@@ -30,6 +30,44 @@ class PlaybackRouteStoreTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun directStreamUrlRespectsShorterCapAndSignedTokenExpiryQueryParams() {
+        assertEquals(20L * 60 * 1000, PlaybackRouteStore.DIRECT_STREAM_MAX_AGE_MS)
+        val directory = Files.createTempDirectory("routes-ttl").toFile()
+        try {
+            val movie = PlaybackSelection(Media(14024, MediaType.MOVIE, "Raise Your Voice"))
+            val savedAtMs = 1_800_000_000_000L
+            val tokenExpirySec = 1_800_000_300L // +5 minutes
+            val signedRequest = NativePlaybackRequest(
+                "https://cdn.example/stream/master.m3u8?exp=$tokenExpirySec&e=1",
+                "application/x-mpegURL",
+                "https://flixer.gd/",
+                "test",
+                "",
+                "Raise Your Voice",
+                0,
+                true,
+            )
+            PlaybackRouteStore(directory) { savedAtMs }.save(movie, "Flixer", signedRequest)
+
+            // Before safety margin (3 minutes in): direct stream is still valid.
+            val fresh = PlaybackRouteStore(directory) { savedAtMs + 180_000L }.load(movie)
+            assertEquals("Flixer", fresh?.server)
+            assertNotNull(fresh?.request)
+
+            // Within 60s safety margin before token expiry: direct request expires, server hint stays.
+            val nearExpiry = PlaybackRouteStore(directory) { savedAtMs + 250_000L }.load(movie)
+            assertEquals("Flixer", nearExpiry?.server)
+            assertNull(nearExpiry?.request)
+
+            // Non-timestamp params like e=1 are ignored, while millis timestamps are parsed too.
+            assertNull(PlaybackRouteStore.extractTokenExpiryMillis("https://cdn.example/m.m3u8?e=1&s=2"))
+            assertEquals(
+                1_800_000_600_000L,
+                PlaybackRouteStore.extractTokenExpiryMillis("https://cdn.example/m.m3u8?expires=1800000600000"),
+            )
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun playerLevelGestureCoversPortraitAndFullscreenSurfaces() {
         fun allowed(x: Float, y: Float, width: Float, height: Float) =
             playerLevelGestureAllowed(x, y, width, height, 28f)

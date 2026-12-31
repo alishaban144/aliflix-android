@@ -98,9 +98,10 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     val prefs = PlaybackProviderRepository(activity).preferences.value
     val networkConfig = NetworkPlaybackProfile.current(activity)
     val providers = downloadProviderOrder(selection)
-    val alternateRoutes = mutableMapOf<DownloadProbeRoute, List<DownloadProbeRoute>>()
-    var requiredVerification: SerienstreamVerificationRequired? = null
-    suspend fun attempt(route: DownloadProbeRoute): PreparedDownload {
+    val alternateRoutes = java.util.concurrent.ConcurrentHashMap<DownloadProbeRoute, List<DownloadProbeRoute>>()
+    val audioMismatchRoutes = java.util.Collections.synchronizedSet(linkedSetOf<DownloadProbeRoute>())
+    val requiredVerification = java.util.concurrent.atomic.AtomicReference<SerienstreamVerificationRequired?>(null)
+    suspend fun attempt(route: DownloadProbeRoute, strictAudio: Boolean): PreparedDownload {
         val provider = route.provider
         val candidate = selection.copy(source = if (provider == selection.source.identity) selection.source else prefs.sourceFor(selection.media, provider))
         val excluded = failedRoute?.takeIf { it.source == candidate.source && it.server.isNotBlank() }
@@ -111,7 +112,9 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
             val startedAt = android.os.SystemClock.elapsedRealtime()
             val request = NativeStreamResolver(activity, progress, host).use {
                 it.resolve(candidate, 0, excluded, preferredServer = route.server,
-                    strictPreferredServer = route.server != null, allowVerification = allowVerification && !browseSources,
+                    strictPreferredServer = route.server != null,
+                    automaticMovieAudio = strictAudio,
+                    allowVerification = allowVerification && !browseSources,
                     respectPlaybackQualityPreference = false,
                     onServers = { names -> listedServers = names }, onServer = { name -> server = name })
             }
@@ -129,11 +132,18 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
         } catch (verification: SerienstreamVerificationRequired) {
             val session = DownloadSession.get(activity)
             session.verifications[session.key(candidate, language)] = candidate to verification
-            requiredVerification = verification
+            requiredVerification.set(verification)
             throw verification
         } catch (error: Exception) {
+            if (error is CancellationException && error !is TimeoutCancellationException) throw error
             currentCoroutineContext().ensureActive()
-            ProviderHealthTracker.recordFailure(provider, route.server.orEmpty(), error)
+            val isAudioMismatch = error is DirectAudioLanguageMismatchException ||
+                error.message?.contains("Requested soundtrack unavailable", ignoreCase = true) == true
+            if (strictAudio && isAudioMismatch) {
+                audioMismatchRoutes.add(route)
+            } else {
+                ProviderHealthTracker.recordFailure(provider, route.server.orEmpty(), error)
+            }
             throw error
         } finally {
             if (route.server == null) {
@@ -142,36 +152,32 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
             }
         }
     }
-    val raceProviders = browseSources || failedRoute != null
-    if (!raceProviders) {
-        val primary = providers.first()
-        try {
-            val preferred = withTimeout(60_000) { sourceProbeSlots.withPermit { attempt(DownloadProbeRoute(primary)) } }
-            onUpdate(DownloadDiscovery(preferred.qualities.map { DownloadOption(it, preferred) }, true))
-            return preferred
-        } catch (gate: SerienstreamVerificationRequired) {
-            if (allowVerification) throw gate
-        } catch (error: Exception) {
-            currentCoroutineContext().ensureActive()
-            if (!mayAutomaticallyLeaveSource(primary, error)) throw error
-        }
+    fun routeBudgetFor(provider: PlaybackProvider): Long = when {
+        provider == MobilePlaybackProvider.SERIENSTREAM && networkConfig.tier == NetworkTier.SLOW -> 45_000L
+        provider == MobilePlaybackProvider.SERIENSTREAM -> 38_000L
+        networkConfig.tier == NetworkTier.SLOW -> 32_000L
+        else -> 25_000L
     }
-    val routes = (if (raceProviders) providers else providers.drop(1)).map { DownloadProbeRoute(it) }
-    val discovery = discoverDownloadOptions(routes, { route ->
+    val strictAudio = requiredAudio == "Default"
+    val routes = providers.map { DownloadProbeRoute(it) }
+    val strictDiscovery = discoverDownloadOptions(routes, { route ->
         sourceProbeSlots.withPermit {
-            val routeBudget = when {
-                route.provider == MobilePlaybackProvider.SERIENSTREAM && networkConfig.tier == NetworkTier.SLOW -> 45_000L
-                route.provider == MobilePlaybackProvider.SERIENSTREAM -> 38_000L
-                networkConfig.tier == NetworkTier.SLOW -> 32_000L
-                else -> 25_000L
-            }
-            withTimeout(routeBudget) { attempt(route) }
+            withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strictAudio) }
         }
     }, onUpdate, budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
         alternates = { alternateRoutes[it].orEmpty() }, stopAtFirst = !browseSources,
         parallelism = networkConfig.downloadDiscoveryParallelism)
+    val discovery = if (strictDiscovery.options.isEmpty() && strictAudio && audioMismatchRoutes.isNotEmpty()) {
+        val relaxedRoutes = synchronized(audioMismatchRoutes) { audioMismatchRoutes.toList() }
+        discoverDownloadOptions(relaxedRoutes, { route ->
+            sourceProbeSlots.withPermit {
+                withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = false) }
+            }
+        }, onUpdate, budgetMs = 25_000L, stopAtFirst = !browseSources,
+            parallelism = minOf(networkConfig.downloadDiscoveryParallelism, 2))
+    } else strictDiscovery
     if (discovery.options.isEmpty()) {
-        requiredVerification?.let { throw it }
+        requiredVerification.get()?.let { throw it }
     }
     return discovery.prepared()
 }
@@ -189,6 +195,7 @@ internal suspend fun prepareDownloadBatch(activity: ComponentActivity, host: Fra
             var actualServer = ""
             val request = NativeStreamResolver(activity, progress, host).use {
                 it.resolve(selection, 0, emptySet(), preferredServer = server, strictPreferredServer = true,
+                    automaticMovieAudio = pinnedAnchor == null && requiredAudio == "Default",
                     allowVerification = pinnedAnchor == null, respectPlaybackQualityPreference = false,
                     onServer = { name -> actualServer = name })
             }
@@ -519,37 +526,32 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     val originalSubtitles = quality.subtitleTracks?.contains(requestedLanguage) ?: (quality.hasOriginalSubtitles ?: hasOriginalSubtitles)
     var vtt = playback.subtitlesVtt.takeIf { playback.subtitleLanguage.isBlank() ||
         canonicalSubtitleLanguageCode(playback.subtitleLanguage) == requestedLanguage }.orEmpty()
-    if (!originalSubtitles && vtt.isBlank() && selection.source.identity.hasSourceEditions && language.isNotBlank()) {
-        val caption = playback.sourceCaptionTracks().firstOrNull { canonicalSubtitleLanguageCode(it.languageCode) == canonicalSubtitleLanguageCode(language) }
-        if (caption != null) {
-            val cues = SubtitleRepository().download(caption, selection).getOrThrow()
-            require(cues.isNotEmpty() && subtitleLanguageIsPlausible(cues, language)) { "Subtitles unavailable" }
-            vtt = nativeSubtitlesVtt(subtitleCuesJson(cues), 0.0)
+    if (!originalSubtitles && vtt.isBlank() && language.isNotBlank()) {
+        val sourceCaptions = playback.sourceCaptionTracks(selection.source.identity.displayName)
+            .filter { canonicalSubtitleLanguageCode(it.languageCode) == requestedLanguage }
+            .sortedBy { it.hearingImpaired }
+        if (sourceCaptions.isNotEmpty()) {
+            val repo = SubtitleRepository()
+            vtt = resolveDownloadSubtitleVtt(sourceCaptions, language, maxCandidates = 3, perCandidateTimeoutMs = 8_000L) { track ->
+                repo.download(track, selection).getOrNull().orEmpty()
+            }.orEmpty()
         }
     }
     if (!originalSubtitles && vtt.isBlank() && selection.source.identity == MobilePlaybackProvider.FLIXER && language.isNotBlank()) {
         val originals = FlixerSubtitleRepository.tracks(selection).filter { it.languageCode.equals(language, true) }.sortedBy { it.hearingImpaired }
-        for (original in originals.take(3)) {
-            val cues = withTimeoutOrNull(5_000) { SubtitleRepository().download(original, selection).getOrNull() }.orEmpty()
-            if (cues.isEmpty() || !subtitleLanguageIsPlausible(cues, language)) continue
-            vtt = nativeSubtitlesVtt(JSONArray().apply { cues.forEach {
-                put(JSONArray().put(it.startSeconds).put(it.endSeconds).put(it.text))
-            } }.toString(), 0.0)
-            break
-        }
+        val repo = SubtitleRepository()
+        vtt = resolveDownloadSubtitleVtt(originals, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L) { track ->
+            repo.download(track, selection).getOrNull().orEmpty()
+        }.orEmpty()
     }
     if (!originalSubtitles && vtt.isBlank() && language.isNotBlank()) {
         val repo = SubtitleRepository()
         val tracks = withTimeout(20_000) { repo.search(selection, language).getOrThrow() }
-        val track = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(tracks), language,
-            selection.seasonNumber, selection.episodeNumber, selection.media.title).firstOrNull()
-        if (track != null) {
-            val cues = withTimeout(15_000) { repo.download(track, selection).getOrThrow() }
-            require(cues.isNotEmpty() && subtitleLanguageIsPlausible(cues, language)) { "Subtitles unavailable. Choose another language." }
-            vtt = nativeSubtitlesVtt(JSONArray().apply { cues.forEach {
-                put(JSONArray().put(it.startSeconds).put(it.endSeconds).put(it.text))
-            } }.toString(), 0.0)
-        } else throw IllegalStateException("Subtitles unavailable. Choose another language or None.")
+        val candidates = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(tracks), language,
+            selection.seasonNumber, selection.episodeNumber, selection.media.title)
+        vtt = resolveDownloadSubtitleVtt(candidates, language, maxCandidates = 5, perCandidateTimeoutMs = 12_000L) { track ->
+            repo.download(track, selection).getOrNull().orEmpty()
+        } ?: throw IllegalStateException("Subtitles unavailable. Choose another language or None.")
     }
     val saved = playback.copy(subtitlesVtt = if (language.isBlank()) "" else vtt, subtitleLanguage = language.lowercase(),
         preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(), offlineDownloadId = playbackProgressKey(selection),
@@ -602,4 +604,30 @@ private fun buildDownloadReleaseInfo(
         sourceSignal = "download-prep",
     ).takeIf { it.hasTechnicalSignals() }
     return VideoReleaseParser.mergeReleaseInfo(seed, fromQuality)
+}
+
+internal suspend fun resolveDownloadSubtitleVtt(
+    candidates: List<SubtitleTrack>,
+    language: String,
+    maxCandidates: Int = 5,
+    perCandidateTimeoutMs: Long = 12_000L,
+    download: suspend (SubtitleTrack) -> List<SubtitleCue>,
+): String? {
+    for (candidate in candidates.take(maxCandidates)) {
+        val cues = try {
+            withTimeoutOrNull(perCandidateTimeoutMs) { download(candidate) }.orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (cues.isEmpty() || !subtitleLanguageIsPlausible(cues, language)) continue
+        return nativeSubtitlesVtt(
+            JSONArray().apply {
+                cues.forEach { put(JSONArray().put(it.startSeconds).put(it.endSeconds).put(it.text)) }
+            }.toString(),
+            0.0,
+        )
+    }
+    return null
 }
