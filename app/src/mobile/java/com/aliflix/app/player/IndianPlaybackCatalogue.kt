@@ -101,98 +101,35 @@ internal object IndianPlaybackCatalogue {
         allowMissingYear: Boolean = false,
         maxYearDelta: Int = 0,
     ): String? {
-        val type = if (media.type == MediaType.MOVIE) "movie" else if (hiMovies) "tv" else "series"
-        val allowedPath = Regex("/$type/[^/]+/?")
-        val expected = normalizeTitle(media.title)
-        val year = media.year.take(4).takeIf(yearPattern::matches) ?: return null
-        val expectedYear = year.toInt()
         val mediaMinutes = durationMinutesPattern.find(media.runtime)?.groupValues?.get(1)?.toIntOrNull()
-        val dates = if (hiMovies) ".fdi-item" else ".film-info .item"
-        val matches = document.select(if (hiMovies) ".flw-item" else ".item-film").mapNotNull { card ->
-            val anchor = card.selectFirst(".film-name a[href]") ?: return@mapNotNull null
-            if (normalizeTitle(anchor.text()) != expected) return@mapNotNull null
-            val listedYears = card.select(dates).map { it.text() }.filter(yearPattern::matches)
-            val matched = if (maxYearDelta <= 0) {
-                year in listedYears || (allowMissingYear && listedYears.isEmpty())
-            } else {
-                val nearestDelta = listedYears.mapNotNull { it.toIntOrNull() }
-                    .map { kotlin.math.abs(it - expectedYear) }
-                    .filter { it in 1..maxYearDelta }
-                    .minOrNull() ?: return@mapNotNull null
-                val cardMinutes = card.selectFirst(".fdi-duration, .film-info")?.text()
-                    ?.let { durationMinutesPattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
-                if (cardMinutes != null && mediaMinutes != null && kotlin.math.abs(cardMinutes - mediaMinutes) > 10) {
-                    false
-                } else if (cardMinutes == null && nearestDelta > 1) {
-                    false
-                } else {
-                    true
-                }
-            }
-            if (!matched) return@mapNotNull null
-            sameSite(anchor.attr("href"), base, allowedPath)
-        }.distinct()
-        return if (maxYearDelta > 0) matches.singleOrNull() else matches.firstOrNull()
+        return sharedFindCatalogueTitle(
+            document = document,
+            base = base,
+            title = media.title,
+            year = media.year,
+            runtimeMinutes = mediaMinutes,
+            isMovie = media.type == MediaType.MOVIE,
+            hiMovies = hiMovies,
+            allowMissingYear = allowMissingYear,
+            maxYearDelta = maxYearDelta,
+        )
     }
 
-    internal fun releaseMatches(document: Document, media: Media, hiMovies: Boolean): Boolean {
-        val expected = media.year.take(4).takeIf(yearPattern::matches) ?: return false
-        val date = if (hiMovies) document.selectFirst("[data-field=released-value]")?.text()
-            else document.select(".item").firstOrNull { it.selectFirst(".name")?.text() == "Release" }
-                ?.selectFirst(".item-body span")?.text()
-        return date?.take(4) == expected
-    }
+    internal fun releaseMatches(document: Document, media: Media, hiMovies: Boolean): Boolean =
+        sharedCatalogueReleaseMatches(document, media.year, hiMovies)
 
-    internal fun hiMoviesNumberedId(document: Document, selector: String, label: String, number: Int): String? {
-        val cue = Regex("^${Regex.escape(label)}\\s+([0-9]+)(?:\\s*:|\\s*$)", RegexOption.IGNORE_CASE)
-        return document.select(selector).firstNotNullOfOrNull { item ->
-            val text = item.attr("title").ifBlank(item::text)
-            item.attr("data-id").takeIf { cue.find(text)?.groupValues?.get(1)?.toIntOrNull() == number && hiMoviesId.matches(it) }
-        }
-    }
+    internal fun hiMoviesNumberedId(document: Document, selector: String, label: String, number: Int): String? =
+        sharedHiMoviesNumberedId(document, selector, label, number)
 
     internal fun parseHiMoviesServers(document: Document, base: String, referer: String): List<SitePlaybackLink> =
-        document.select(".link-item[data-id]").mapNotNull { item ->
-            val id = item.attr("data-id").takeIf(hiMoviesId::matches) ?: return@mapNotNull null
-            val name = item.text().trim().takeIf { it.length in 1..40 } ?: return@mapNotNull null
-            SitePlaybackLink(name, "", "$base/ajax/episode/sources/$id", token = referer)
-        }.distinctBy { it.server }.sortedBy { link ->
-            when {
-                link.server.contains("AKCloud", true) -> 0   // resolves to pure-HTTP vixsrc.to
-                link.server.contains("UpCloud", true) -> 1   // resolves to reliable vidfast.vc
-                link.server.contains("MegaCloud", true) -> 2 // primesrc.me (slower fallback)
-                else -> 3
-            }
-        }
+        sharedParseHiMoviesServers(document, base, referer)
+            .map { SitePlaybackLink(it.server, it.language, it.url, it.token, it.variant) }
 
     internal fun parseCinegoServers(document: Document): List<SitePlaybackLink> =
-        document.select(".sv-item[data-id][data-srv]").mapNotNull { item ->
-            val url = verifiedPlayerUrl(item.attr("data-id"))?.let(::normalizeNativeEmbedUrl) ?: return@mapNotNull null
-            val label = item.attr("data-srv").trim().takeIf { it.length in 1..40 } ?: return@mapNotNull null
-            SitePlaybackLink(label, "", url)
-        }.distinctBy { it.url }.sortedBy { link ->
-            val host = runCatching { URI(link.url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull().orEmpty()
-            when (host) {
-                "vidfast.pro", "vidfast.vc" -> 0
-                "vixsrc.to", "vidlink.pro" -> 1
-                "vidsrc.sh" -> 2
-                "megacloudx.net", "ntwwju5fb.org" -> 3
-                else -> 2
-            }
-        }
+        sharedParseCinegoServers(document)
+            .map { SitePlaybackLink(it.server, it.language, it.url, it.token, it.variant) }
 
-    private fun verifiedPlayerUrl(value: String): String? = runCatching {
-        val uri = URI(value)
-        value.takeIf { uri.scheme == "https" && uri.userInfo == null && uri.port in setOf(-1, 443) &&
-            uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") in playerHosts }
-    }.getOrNull()
+    private fun verifiedPlayerUrl(value: String): String? = verifiedCataloguePlayerUrl(value)
 
-    private fun sameSite(value: String, base: String, path: Regex): String? = runCatching {
-        val origin = URI("$base/")
-        val url = origin.resolve(value)
-        url.takeIf { sameProviderOrigin(origin, it) && path.matches(it.path) }?.toString()
-    }.getOrNull()
-
-    private fun normalizeTitle(value: String): String = Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFKD)
-        .replace(Regex("\\p{M}"), "").replace(Regex("[^\\p{L}\\p{N}]"), "")
+    private fun sameSite(value: String, base: String, path: Regex): String? = ownedCatalogueUrl(value, base, path)
 }

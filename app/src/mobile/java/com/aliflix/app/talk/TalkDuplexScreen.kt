@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -982,6 +983,12 @@ private class DuplexConnection(val view: WebView) {
                     return WebResourceResponse("text/html", "utf-8", page.byteInputStream())
                 }
                 return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), null)
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (!stopped) {
+                    view.post { onFocusLoss() }
+                }
+                return true
             }
         }
         view.webChromeClient = object : WebChromeClient() {

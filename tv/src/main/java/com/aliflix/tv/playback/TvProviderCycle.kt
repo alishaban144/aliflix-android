@@ -87,6 +87,11 @@ internal class TvProviderCycleTracker {
         return refreshedLabels.add(label)
     }
 
+    /** Clears same-provider refresh locks after sustained healthy playback so later token expirations recover cleanly. */
+    fun resetRefreshHistory(contentKey: String) {
+        if (ownerKey == contentKey) refreshedLabels.clear()
+    }
+
     fun visitedFamiliesSnapshot(): Set<String> = visitedFamilies.toSet()
     fun visitedLabelsSnapshot(): Set<String> = visitedLabels.toSet()
     fun visitedIdentitiesSnapshot(): Set<String> = visitedIdentities.toSet()

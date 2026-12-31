@@ -1297,6 +1297,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if(talkCreated)intent.getStringExtra("talkTaskId")?.let { id -> com.aliflix.app.talk.TalkTaskWork.get(this).conversation(id)?.let(talkVoice::restoreHandoff) }
         if (intent.hasExtra("selection") || intent.hasExtra("request") || intent.hasExtra("requestFile") || intent.hasExtra("requestId")) {
             cancelProviderTrial()
+            discoveryJob?.cancel()
+            discoveredServers.clear()
+            nextEpisodeWarmup?.cancel()
+            warmedEpisode = null
+            ui = ui.copy(providerDiscovery = ProviderServerDiscovery())
             requestAccepted = false; exhaustedSources.clear(); triedServers.clear(); recoveryCount = 0; acceptRequest(intent)
         }
     }
@@ -1357,9 +1362,17 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 this, activeLocalId, episode.seasonNumber, episode.number,
             )
             if (nextRequest != null) {
+                cancelProviderTrial()
+                discoveryJob?.cancel()
+                discoveredServers.clear()
+                invalidateSubtitleWork()
+                activeSubtitleCues = emptyList()
+                activeSubtitleCuesJson = null
+                renderCaptions(emptyList())
                 recordCurrentProgress(urgent = true)
                 resetTalkForMediaChange()
                 sceneRange = null
+                ui = ui.copy(providerDiscovery = ProviderServerDiscovery(), subtitleTracks = emptyList(), activeSubtitleTrack = null)
                 startNative(if (forceStartFromZero) nextRequest.copy(positionMs = 0L) else nextRequest)
                 return
             }
@@ -1645,8 +1658,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         val perCandidateTimeout = if (config.tier == NetworkTier.SLOW) 35_000L else 28_000L
         val frameProbe = kotlinx.coroutines.sync.Semaphore(1)
         val position = player.currentPosition.coerceAtLeast(0)
-        // Release any background companion-track discovery so it never competes for WebView slots during a switch.
+        // Release any background companion-track or next-episode warmup so they never compete for WebView slots during a switch.
         companionDiscovery?.cancel(); companionOwner = null
+        nextEpisodeWarmup?.cancel()
         ui = ui.copy(checkingAlternativeProvider = true, message = null)
         providerTrial = lifecycleScope.launch {
             suspend fun tryWave(
@@ -1912,7 +1926,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             exhaustedSources.remove(provider);triedServers.clear();recordCurrentProgress(urgent=true)
             selection=current.copy(source=preferences.sourceFor(current.media,provider))
             ui=ui.copy(server="Auto",message=null)
-            prepareSelection()
+            prepareSelection(stageLabel = "Switching to ${provider.displayName}")
             return
         }
         val known = if (provider == current.source.identity) ui.availableServers else discoveredServers[provider].orEmpty().flatMap { listOf(it.label, it.key) }
@@ -1926,8 +1940,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         triedServers.remove(serverName)
         recordCurrentProgress(urgent = true)
         selection = current.copy(source = preferences.sourceFor(current.media, provider))
-        ui = ui.copy(server = serverName, message = "Switching to ${provider.displayName} · $serverName…")
-        prepareSelection(preferredServer = serverName, strictPreferredServer = true)
+        ui = ui.copy(server = serverName, message = null)
+        prepareSelection(
+            preferredServer = serverName,
+            strictPreferredServer = true,
+            stageLabel = "Switching to ${provider.displayName} · $serverName",
+        )
     }
 
     private fun resumePreparedPlayback() {
@@ -1995,8 +2013,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     internal fun selectServer(serverName: String) {
         if (serverName.equals(ui.server, ignoreCase = true) && controller?.playbackState == Player.STATE_READY) return
         recordCurrentProgress(urgent = true)
-        ui = ui.copy(server = serverName, message = "Switching to $serverName…")
-        prepareSelection(preferredServer = serverName, strictPreferredServer = true)
+        ui = ui.copy(server = serverName, message = null)
+        prepareSelection(
+            preferredServer = serverName,
+            strictPreferredServer = true,
+            stageLabel = "Switching to $serverName",
+        )
     }
 
     private var audioEditionJob: Job? = null
@@ -2362,7 +2384,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private val routeStore by lazy { PlaybackRouteStore(java.io.File(noBackupFilesDir, "playback-routes")) }
 
     private fun prepareSelection(positionMs: Long? = null, preferredServer: String? = null,
-        strictPreferredServer: Boolean = false, refreshProvider: PlaybackProvider? = null) {
+        strictPreferredServer: Boolean = false, refreshProvider: PlaybackProvider? = null,
+        stageLabel: String? = null) {
         debugPrepareSelectionCount++
         cancelProviderTrial()
         audioEditionJob?.cancel(); audioEditionRollback = null
@@ -2437,7 +2460,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             else -> listOf(current.source.identity.displayName)
         }
         ui = ui.copy(
-            stage = "Preparing your video",
+            stage = stageLabel ?: "Preparing your video",
             error = null,
             ready = false,
             server = preferredServer ?: ui.server,
@@ -2503,13 +2526,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         val attempt = startNative(request)
                         withTimeout(4_000) { awaitNativeReady(request.url, attempt, restored.expectsAudio()) }
                         verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(restored))
-                        providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(restored), restored.source.identity)
+                        val restoredCycleKey = com.aliflix.app.data.playbackProgressKey(restored)
+                        providerCycle.markVisited(restoredCycleKey, restored.source.identity)
+                        providerCycle.markVisitedIdentity(restoredCycleKey, request.url)
                         intent.putExtra("selection", restored.nativeJson())
                         exhaustedSources.clear()
                         ui = ui.copy(stage = null, ready = true, error = null)
                         reconcileSyncedCaptions()
                         resumePreparedPlayback()
-                        if (auto) loadAutomaticSubtitles(restored, language, request.url)
+                        applyPreparedCaptions(restored, request, auto, language)
                         warmNextEpisode(restored, savedRoute.server)
                         warmCompanionTracks(restored)
                         return@launch
@@ -2742,12 +2767,21 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         nextEpisodeWarmup?.cancel()
         if (current.media.type != com.aliflix.app.model.MediaType.TV) return
         nextEpisodeWarmup = lifecycleScope.launch {
+            var failedAttempts = 0
             while (selection?.key == current.key) {
                 delay(250)
                 val player = controller ?: continue
                 val credits = upNextWindowStart(player.duration, ui.segments) ?: continue
                 if (player.duration <= 45_000 || player.currentPosition < (credits - 15_000).coerceAtLeast(0) ||
                     player.currentPosition >= player.duration) continue
+                // Never starve an active stream on a slow connection; wait for safe buffer headroom.
+                if (NetworkPlaybackProfile.current(this@NativePlayerActivity).deferBackgroundWarmups) {
+                    val bufferedAheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                    if (!player.isPlaying || bufferedAheadMs < 12_000L) {
+                        delay(1_500L)
+                        continue
+                    }
+                }
                 val next = selection?.availableEpisodes?.filter {
                     it.seasonNumber > (current.seasonNumber ?: 1) ||
                         (it.seasonNumber == current.seasonNumber && it.number > (current.episodeNumber ?: 1))
@@ -2767,6 +2801,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     ensureActive()
                     // A tap can already be handing this job off to this exact next episode.
                     if (selection?.key != current.key && selection?.key != candidate.key) return@launch
+                    failedAttempts = 0
                     warmedEpisode = Triple(candidate, resolvedServer, request)
                     warmedAt = android.os.SystemClock.elapsedRealtime()
                     // Re-warm cleanly if playback pauses in credits past the 120 s freshness TTL.
@@ -2775,8 +2810,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         warmedEpisode = null
                         continue
                     }
-                } catch (error: Exception) { ensureActive(); delay(3_000); continue }
-                finally { adapter.close() }
+                } catch (error: Exception) {
+                    ensureActive()
+                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                    failedAttempts++
+                    if (failedAttempts >= 2) return@launch
+                    delay(if (failedAttempts == 1) 5_000L else 15_000L)
+                    continue
+                } finally { adapter.close() }
                 return@launch
             }
         }

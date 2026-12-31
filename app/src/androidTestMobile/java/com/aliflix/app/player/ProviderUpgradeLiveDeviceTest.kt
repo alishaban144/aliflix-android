@@ -631,4 +631,124 @@ class ProviderUpgradeLiveDeviceTest {
         Log.i("ProviderUpgradeLive", refreshLine)
         logFile.appendText("$refreshLine\n")
     }
+
+    @Test
+    fun f_wave3SharedOkHttpCataloguesFilmoHindiSerienstreamAndRamoflix() {
+        requireEnabled()
+        val logFile = File(reportDir, "wave3-proof.log").apply { writeText("") }
+
+        // 1. Filmo pure-HTTP via shared OkHttp on 3 Idiots (2009, Hindi) -> verifies new Hindi ("HIN") row unlocks original audio!
+        val threeIdiots = Media(
+            id = 20453,
+            type = MediaType.MOVIE,
+            title = "3 Idiots",
+            originalTitle = "3 Idiots",
+            year = "2009",
+            imdbId = "tt1187043",
+            originalLanguage = "hi",
+            runtime = "170 min",
+        )
+        val filmoSel = PlaybackSelection(threeIdiots, source = PlaybackSource(MobilePlaybackProvider.FILMO))
+        clearSavedRoute(filmoSel)
+        val filmoT0 = SystemClock.elapsedRealtime()
+        var filmoServer = ""
+        val filmoReq = withHostActivity { activity, host ->
+            val progress = (activity.application as AliflixApplication).playbackProgressStore
+            withTimeout(30_000L) {
+                NativeStreamResolver(activity, progress, host).use { resolver ->
+                    resolver.resolve(
+                        selection = filmoSel,
+                        positionMs = 0L,
+                        excluded = emptySet(),
+                        strictPreferredServer = false,
+                        validateSingle = true,
+                        automaticMovieAudio = true,
+                        onServer = { filmoServer = it },
+                    )
+                }
+            }
+        }
+        val filmoMs = SystemClock.elapsedRealtime() - filmoT0
+        assertEquals("hi", filmoReq.sourceAudioLanguage)
+        val filmoLine = "Wave3 Filmo 3 Idiots (Hindi): PASS server=$filmoServer audio=${filmoReq.sourceAudioLanguage} ms=$filmoMs"
+        Log.i("ProviderUpgradeLive", filmoLine)
+        logFile.appendText("$filmoLine\n")
+
+        // 2. Serienstream pure-HTTP via shared OkHttp on Dark S1E1 (2017, German) -> verifies zero-WebView VOE HLS playback!
+        val dark = Media(
+            id = 70523,
+            type = MediaType.TV,
+            title = "Dark",
+            originalTitle = "Dark",
+            year = "2017",
+            imdbId = "tt5753856",
+            originalLanguage = "de",
+        )
+        val serSel = PlaybackSelection(dark, seasonNumber = 1, episodeNumber = 1, source = PlaybackSource(MobilePlaybackProvider.SERIENSTREAM))
+        clearSavedRoute(serSel)
+        val serT0 = SystemClock.elapsedRealtime()
+        var serServer = ""
+        val serReq = withHostActivity { activity, host ->
+            val progress = (activity.application as AliflixApplication).playbackProgressStore
+            withTimeout(30_000L) {
+                NativeStreamResolver(activity, progress, host).use { resolver ->
+                    resolver.resolve(
+                        selection = serSel,
+                        positionMs = 0L,
+                        excluded = emptySet(),
+                        strictPreferredServer = false,
+                        validateSingle = true,
+                        automaticMovieAudio = true,
+                        onServer = { serServer = it },
+                    )
+                }
+            }
+        }
+        val serMs = SystemClock.elapsedRealtime() - serT0
+        assertEquals("de", serReq.sourceAudioLanguage)
+        val serLine = "Wave3 Serienstream Dark S1E1: PASS server=$serServer audio=${serReq.sourceAudioLanguage} ms=$serMs"
+        Log.i("ProviderUpgradeLive", serLine)
+        logFile.appendText("$serLine\n")
+
+        // 3. Ramoflix FmovieNativeCatalog pure-HTTP OkHttp embed discovery on Raise Your Voice (2004).
+        val ramoT0 = SystemClock.elapsedRealtime()
+        val ramoEmbeds = runBlocking {
+            withTimeout(20_000L) {
+                FmovieNativeCatalog().embeds(PlaybackSelection(raiseYourVoice, source = PlaybackSource(PlaybackProviderId.RAMOFLIX)))
+            }
+        }
+        val ramoMs = SystemClock.elapsedRealtime() - ramoT0
+        assertTrue("Expected Ramoflix OkHttp embeds for Raise Your Voice", ramoEmbeds.isNotEmpty())
+        val ramoLine = "Wave3 Ramoflix OkHttp embeds: PASS count=${ramoEmbeds.size} servers=${ramoEmbeds.map { it.first }} ms=$ramoMs"
+        Log.i("ProviderUpgradeLive", ramoLine)
+        logFile.appendText("$ramoLine\n")
+
+        // 4. NativePlayerActivity plays Dark S1E1 via Serienstream inside Media3 with zero WebView player UI.
+        context.stopService(Intent(context, NativePlaybackService::class.java))
+        ActivityScenario.launch<NativePlayerActivity>(
+            Intent(context, NativePlayerActivity::class.java)
+                .putExtra("request", serReq.copy(playing = true, positionMs = 0L, selectionJson = serSel.nativeJson()).toJson())
+                .putExtra("autoSubtitles", false),
+        ).use { scenario ->
+            var ready = false
+            awaitCondition(35_000L, "Wave3 Serienstream Dark S1E1 native playbackReady") {
+                scenario.onActivity {
+                    val err = it.playbackUiState.error
+                    if (err != null) fail("Serienstream Dark playback error: $err")
+                    ready = NativePlaybackService.playbackReady && NativePlaybackService.renderedStreamUrl != null
+                }
+                ready
+            }
+            var durMin = 0.0
+            scenario.onActivity {
+                val p = checkNotNull(it.playbackController)
+                assertNull(p.playerError)
+                durMin = p.duration / 60_000.0
+                assertTrue("Expected ~52 min episode, got $durMin", durMin in 40.0..65.0)
+            }
+            val playLine = "Wave3 Dark S1E1 Media3 playback: PASS durMin=${"%.1f".format(durMin)}"
+            Log.i("ProviderUpgradeLive", playLine)
+            logFile.appendText("$playLine\n")
+        }
+    }
 }

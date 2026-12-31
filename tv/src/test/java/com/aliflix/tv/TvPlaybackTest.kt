@@ -1250,4 +1250,62 @@ class TvPlaybackTest {
             }
         }
     }
+
+    @Test fun tvWave3UnificationCoversSerienstreamFilmoHindiOriginalTitleAndCycleRefreshReset() {
+        // 1. Healthy playback reset unlocks Stage-2 refresh after sustained playback.
+        val tracker = TvProviderCycleTracker()
+        assertTrue(tracker.consumeSameProviderRefresh("movie:14024", "VixSrc"))
+        assertFalse(tracker.consumeSameProviderRefresh("movie:14024", "VixSrc"))
+        tracker.resetRefreshHistory("movie:14024")
+        assertTrue(tracker.consumeSameProviderRefresh("movie:14024", "VixSrc"))
+
+        // 2. TV Filmo matches originalTitle and parses Hindi ("HIN") rows via shared :tv-link parser.
+        val foreignMovie = TvMedia(
+            id = 20453,
+            type = TvMediaType.MOVIE,
+            title = "3 Idiots",
+            year = "2009",
+            originalLanguage = "hi",
+            originalTitle = "3 Idiots",
+        )
+        val filmoHtml = """
+            <html><body>
+              <h1>3 Idiots</h1>
+              <span class="ft-meta-label">2009</span>
+              <div class="provider-row">
+                <div class="provider-row__lang">Deutsch</div>
+                <button data-provider-chip data-p="tok_de"><span class="provider-chip__name">VOE</span>HD</button>
+              </div>
+              <div class="provider-row">
+                <div class="provider-row__lang">HIN</div>
+                <button data-provider-chip data-p="tok_hi"><span class="provider-chip__name">VOE</span>HD</button>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val filmoDoc = Jsoup.parse(filmoHtml, "https://filmo.to/movies/3-idiots")
+        assertTrue(tvFilmoTitleMatches(filmoDoc, foreignMovie))
+        val selected = selectTvFilmoLinks(tvFilmoLinks(filmoDoc), "hi")
+        assertEquals("hi", selected.first().first.language)
+        assertTrue(selected.first().second)
+
+        // 3. TV Serienstream verifies show identity via IMDb / title+year.
+        val dark = TvMedia(70523, TvMediaType.TV, "Dark", year = "2017", originalLanguage = "de", imdbId = "tt5753856")
+        val serDoc = Jsoup.parse(
+            """<html><body><h1>Dark</h1><a href="/jahr/2017">2017</a><a href="https://www.imdb.com/title/tt5753856/">IMDb</a></body></html>""",
+            "https://serienstream.to/serie/dark",
+        )
+        assertTrue(tvSerienstreamTitleMatches(serDoc, dark))
+
+        // 4. TV HiMovies supports festival-premiere ±2 year runtime-corroborated fallback.
+        val theFall = TvMedia(14784, TvMediaType.MOVIE, "The Fall", year = "2006", runtimeMinutes = 117)
+        val searchDoc = Jsoup.parse(
+            """<div class="flw-item"><h2 class="film-name"><a href="/movie/the-fall-abc123">The Fall</a></h2><span class="fdi-item">2008</span><span class="fdi-duration">117m</span></div>""",
+            "https://himovies.bz/search/the-fall",
+        )
+        assertNull(tvFindIndianTitle(searchDoc, "https://himovies.bz", theFall, hiMovies = true))
+        assertEquals(
+            "https://himovies.bz/movie/the-fall-abc123",
+            tvFindIndianTitle(searchDoc, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2),
+        )
+    }
 }

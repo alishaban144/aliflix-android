@@ -5,6 +5,7 @@ package com.aliflix.tv.ui
 import android.annotation.SuppressLint
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -235,6 +236,16 @@ internal fun TvLiveTvPlayerScreen(
                                 val host = request?.url?.host.orEmpty()
                                 return !host.contains("youtube") && !host.contains("googlevideo")
                             }
+                            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                                view.post {
+                                    (view.parent as? ViewGroup)?.removeView(view)
+                                    view.stopLoading()
+                                    view.webChromeClient = null
+                                    view.destroy()
+                                    failed = true
+                                }
+                                return true
+                            }
                         }
                         loadDataWithBaseURL("https://www.youtube-nocookie.com", youtubeEmbedHtml(ytUrl), "text/html", "UTF-8", null)
                     }
@@ -244,6 +255,12 @@ internal fun TvLiveTvPlayerScreen(
                         wv.tag = ytUrl
                         wv.loadDataWithBaseURL("https://www.youtube-nocookie.com", youtubeEmbedHtml(ytUrl), "text/html", "UTF-8", null)
                     }
+                },
+                onRelease = { wv ->
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    wv.webChromeClient = null
+                    wv.destroy()
                 },
                 modifier = Modifier.fillMaxSize(),
             )

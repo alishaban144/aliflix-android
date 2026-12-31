@@ -334,6 +334,10 @@ class TvCatalogClient(private val context: Context) {
             originalLanguage = o.optString("originalLanguage"),
             runtimeMinutes = o.optInt("runtimeMinutes"),
             imdbId = o.optString("imdbId"),
+            originalTitle = o.optString("originalTitle")
+                .ifBlank { o.optString("original_title") }
+                .ifBlank { o.optString("original_name") }
+                .trim(),
         )
     }
 

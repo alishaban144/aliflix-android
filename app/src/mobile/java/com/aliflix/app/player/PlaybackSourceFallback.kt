@@ -81,8 +81,10 @@ internal fun officialPlaybackLink(selection: PlaybackSelection?): OfficialPlayba
 internal fun PlaybackSelection.expectsAudio(): Boolean =
     media.originalLanguage.lowercase(java.util.Locale.ROOT) !in setOf("", "und", "zxx", "xx")
 
-internal fun filmoStartupLanguage(media: Media): String =
-    if (canonicalSubtitleLanguageCode(media.originalLanguage) == "DE") "de" else "en"
+internal fun filmoStartupLanguage(media: Media): String {
+    val orig = canonicalSubtitleLanguageCode(media.originalLanguage).lowercase(java.util.Locale.ROOT)
+    return if (orig.length == 2 && orig !in setOf("un", "zx", "xx")) orig else "en"
+}
 
 internal fun acceptsAutomaticMovieAudio(selection: PlaybackSelection, request: NativePlaybackRequest): Boolean =
     selection.source.identity != MobilePlaybackProvider.FILMO ||

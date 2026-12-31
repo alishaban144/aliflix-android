@@ -26,6 +26,7 @@ data class TvMedia(
     val lastPlayedAt: Long = 0L,
     val runtimeMinutes: Int = 0,
     val imdbId: String = "",
+    val originalTitle: String = "",
 ) {
     val key: String get() = "${type.route}:$id"
     val posterUrl: String get() = posterUrl("w342")
@@ -56,6 +57,7 @@ data class TvMedia(
             genres = genres.ifEmpty { other.genres },
             originalLanguage = originalLanguage.ifBlank { other.originalLanguage },
             imdbId = imdbId.ifBlank { other.imdbId },
+            originalTitle = originalTitle.ifBlank { other.originalTitle },
             runtimeMinutes = runtimeMinutes.takeIf { it > 0 } ?: other.runtimeMinutes,
             lastPlayedAt = maxOf(lastPlayedAt, other.lastPlayedAt),
         )

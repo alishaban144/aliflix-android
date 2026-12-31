@@ -3,19 +3,14 @@ package com.aliflix.app.player
 import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.PlaybackProvider
 import com.aliflix.app.model.PlaybackSelection
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
-import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal class DirectAudioLanguageMismatchException(
     val provider: PlaybackProvider,
@@ -24,9 +19,6 @@ internal class DirectAudioLanguageMismatchException(
 
 private object DirectCatalogHttp {
     private const val MAX_BYTES = 2 * 1024 * 1024
-    private val executor = Executors.newFixedThreadPool(4) { task ->
-        Thread(task, "direct-http-catalogue").apply { isDaemon = true }
-    }
 
     suspend fun get(
         url: String,
@@ -34,51 +26,32 @@ private object DirectCatalogHttp {
         origin: String? = null,
         accept: String = "*/*",
         timeoutOverrideMs: Int? = null,
-    ): Pair<String, ByteArray> = suspendCancellableCoroutine { continuation ->
+    ): Pair<String, ByteArray> {
         val config = NetworkPlaybackProfile.current()
-        val startedNs = System.nanoTime()
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = timeoutOverrideMs ?: config.httpConnectTimeoutMs.coerceAtMost(6_000)
-            readTimeout = timeoutOverrideMs ?: config.httpReadTimeoutMs.coerceAtLeast(6_000)
-            setRequestProperty("User-Agent", DIRECT_BROWSER_UA)
-            setRequestProperty("Accept", accept)
-            if (referer.isNotBlank()) setRequestProperty("Referer", referer)
-            if (!origin.isNullOrBlank()) setRequestProperty("Origin", origin)
-        }
-        val task = executor.submit {
-            try {
-                if (!continuation.isActive) return@submit
-                val code = connection.responseCode
-                NetworkPlaybackProfile.recordRtt((System.nanoTime() - startedNs) / 1_000_000L)
-                if (code !in 200..299) {
-                    throw ProviderSiteHttpException(code, "HTTP $code")
-                }
-                val finalUrl = connection.url?.toString().orEmpty().ifBlank { url }
-                val bodyStartNs = System.nanoTime()
-                val bytes = connection.inputStream.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (out.size() + n > MAX_BYTES) error("Response too large")
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
-                NetworkPlaybackProfile.recordTransfer(bytes.size.toLong(), (System.nanoTime() - bodyStartNs) / 1_000_000L)
-                continuation.resume(finalUrl to bytes)
-            } catch (error: Exception) {
-                continuation.resumeWithException(error)
-            } finally {
-                connection.disconnect()
-            }
-        }
-        continuation.invokeOnCancellation {
-            task.cancel(true)
-            connection.disconnect()
+        val connectTimeout = timeoutOverrideMs ?: config.httpConnectTimeoutMs.coerceAtMost(6_000)
+        val readTimeout = timeoutOverrideMs ?: config.httpReadTimeoutMs.coerceAtLeast(6_000)
+        val client = SharedCatalogueHttp.clientWithTimeouts(
+            base = SharedCatalogueHttp.client,
+            connectTimeoutMs = connectTimeout,
+            readTimeoutMs = readTimeout,
+        )
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", DIRECT_BROWSER_UA)
+            .header("Accept", accept)
+        if (referer.isNotBlank()) reqBuilder.header("Referer", referer)
+        if (!origin.isNullOrBlank()) reqBuilder.header("Origin", origin)
+        return try {
+            val res = SharedCatalogueHttp.execute(
+                request = reqBuilder.build(),
+                okHttpClient = client,
+                maxBytes = MAX_BYTES,
+                onRttMs = NetworkPlaybackProfile::recordRtt,
+                onTransfer = NetworkPlaybackProfile::recordTransfer,
+            )
+            res.finalUrl.ifBlank { url } to res.bytes
+        } catch (http: SharedHttpStatusException) {
+            throw ProviderSiteHttpException(http.status, http.host)
         }
     }
 }

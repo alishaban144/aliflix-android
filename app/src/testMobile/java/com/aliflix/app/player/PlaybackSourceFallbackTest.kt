@@ -567,4 +567,13 @@ class PlaybackSourceFallbackTest {
         assertFalse(state.isVisitedIdentity(key, fileA2))
         assertTrue(state.unvisitedCandidates(flixerSelection, prefs, key).any { it.source.identity == MobilePlaybackProvider.ATLANTIC })
     }
+
+    @Test fun filmoStartupLanguagePreservesForeignOriginalLanguages() {
+        assertEquals("hi", filmoStartupLanguage(Media(20453, MediaType.MOVIE, "3 Idiots", year = "2009", originalLanguage = "hi")))
+        assertEquals("fa", filmoStartupLanguage(Media(60243, MediaType.MOVIE, "A Separation", year = "2011", originalLanguage = "fa")))
+        assertEquals("de", filmoStartupLanguage(Media(582, MediaType.MOVIE, "The Lives of Others", year = "2006", originalLanguage = "de")))
+        assertEquals("ja", filmoStartupLanguage(Media(129, MediaType.MOVIE, "Spirited Away", year = "2001", originalLanguage = "ja")))
+        assertEquals("en", filmoStartupLanguage(Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004", originalLanguage = "")))
+        assertEquals("en", filmoStartupLanguage(Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004", originalLanguage = "und")))
+    }
 }

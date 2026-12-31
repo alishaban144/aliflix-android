@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -83,6 +84,7 @@ private fun TrailerPlayer(videoId: String, media: Media) {
         webView?.apply {
             stopLoading()
             loadUrl("about:blank")
+            webChromeClient = null
             (parent as? ViewGroup)?.removeView(this)
             destroy()
         }
@@ -139,6 +141,11 @@ private fun TrailerPlayer(videoId: String, media: Media) {
                     response: WebResourceResponse,
                 ) {
                     if (request.isForMainFrame && response.statusCode >= 400) fail(view)
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    fail(view)
+                    return true
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {

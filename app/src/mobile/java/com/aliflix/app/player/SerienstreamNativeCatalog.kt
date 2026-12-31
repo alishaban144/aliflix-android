@@ -141,7 +141,10 @@ internal object SerienstreamNativeCatalog {
         return try {
         var document = try { page(verified ?: link.url) } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (verified == null && error.message == "Serienstream HTTP 403") {
+            val is403 = (error as? ProviderSiteHttpException)?.status == 403 ||
+                (error as? SharedHttpStatusException)?.status == 403 ||
+                error.message == "Serienstream HTTP 403"
+            if (verified == null && is403) {
                 val title = titles["${selection.source.baseUrl.trimEnd('/')}:${selection.media.key}"] ?: throw error
                 throw SerienstreamVerificationRequired(selection, "$title/staffel-${selection.seasonNumber ?: 1}/episode-${selection.episodeNumber ?: 1}", link.language, link.url)
             }
@@ -182,50 +185,16 @@ internal object SerienstreamNativeCatalog {
 }
 
 internal fun serienstreamTitleCandidates(page: Document, media: Media): List<String> =
-    page.select(".show-cover[href]").mapNotNull { anchor ->
-        val title = anchor.selectFirst(".show-title")?.text() ?: anchor.attr("title").ifBlank { anchor.selectFirst("img")?.attr("alt").orEmpty() }
-        val uri = runCatching { URI(anchor.absUrl("href")) }.getOrNull() ?: return@mapNotNull null
-        if (uri.host != URI(page.location()).host || uri.scheme != "https" || !uri.path.matches(Regex("/serie/[^/]+"))) return@mapNotNull null
-        uri.toString() to (normalizedSerienTitle(title) == normalizedSerienTitle(media.title))
-    }.distinctBy { it.first }.sortedByDescending { it.second }.take(8).map { it.first }
+    sharedSerienstreamTitleCandidates(page, media.title)
 
-internal fun serienstreamSearchProvesAbsence(page:Document):Boolean =
-    page.select(".search-results .results-group[data-group=shows]").any { it.text().trim()=="Keine Serien gefunden" }
+internal fun serienstreamSearchProvesAbsence(page: Document): Boolean =
+    sharedSerienstreamSearchProvesAbsence(page)
 
-private fun normalizedSerienTitle(title: String) = java.text.Normalizer.normalize(title.lowercase(java.util.Locale.ROOT), java.text.Normalizer.Form.NFKD)
-    .replace(Regex("\\p{M}"), "").replace(Regex("[^\\p{L}\\p{N}]"), "")
+internal fun serienstreamTitleMatches(page: Document, media: Media): Boolean =
+    sharedSerienstreamTitleMatches(page, media.title, media.year, media.imdbId, media.originalTitle)
 
-internal fun serienstreamTitleMatches(page: Document, media: Media): Boolean {
-    val imdb = page.select("a[href*=imdb.com/title/]").mapNotNull { Regex("tt[0-9]+").find(it.attr("href"))?.value }.distinct()
-    if (!media.imdbId.isNullOrBlank() && imdb.isNotEmpty()) return media.imdbId in imdb
-    val title = page.selectFirst("h1")?.text().orEmpty()
-    val year = page.select("a[href^=/jahr/]").firstOrNull()?.text().orEmpty()
-    return normalizedSerienTitle(title) == normalizedSerienTitle(media.title) &&
-        media.year.take(4).isNotBlank() && year == media.year.take(4)
-}
-
-internal fun serienstreamLinks(page: Document): List<SerienstreamLink> = page.select("#episode-links [data-play-url]").mapNotNull { button ->
-    // Other host adapters can be added when verified. Never scrape unrelated advertising frames.
-    if (!button.attr("data-provider-name").equals("VOE", true)) return@mapNotNull null
-    val language = when (button.attr("data-language-id")) { "1" -> "de"; "2" -> "en"; else -> return@mapNotNull null }
-    val url = button.absUrl("data-play-url")
-    val uri = runCatching { URI(url) }.getOrNull() ?: return@mapNotNull null
-    if (uri.scheme != "https" || uri.host != URI(page.location()).host || uri.path != "/r" || uri.userInfo != null) return@mapNotNull null
-    SerienstreamLink("VOE", language, url)
-}.distinctBy { it.label }
+internal fun serienstreamLinks(page: Document): List<SerienstreamLink> =
+    sharedSerienstreamLinks(page).map { SerienstreamLink(it.server, it.language, it.url) }
 
 /** Pure decoding of the host's public player configuration; no downloaded JavaScript is executed. */
-internal fun decodeVoeConfig(page: Document): JSONObject {
-    val raw = page.select("script[type=application/json]").firstNotNullOfOrNull { script ->
-        runCatching { JSONArray(script.data()).optString(0).takeIf { it.isNotBlank() } }.getOrNull()
-    } ?: error("VOE configuration unavailable")
-    require(raw.length <= 1_000_000)
-    var text = raw.map { c -> when(c) {
-        in 'a'..'z' -> ('a'.code + (c.code - 'a'.code + 13) % 26).toChar()
-        in 'A'..'Z' -> ('A'.code + (c.code - 'A'.code + 13) % 26).toChar()
-        else -> c
-    } }.joinToString("")
-    listOf("@$", "^^", "~@", "%?", "*~", "!!", "#&").forEach { text = text.replace(it, "") }
-    val shifted = String(Base64.getDecoder().decode(text), Charsets.ISO_8859_1).map { (it.code - 3).toChar() }.joinToString("").reversed()
-    return JSONObject(String(Base64.getDecoder().decode(shifted), Charsets.UTF_8))
-}
+internal fun decodeVoeConfig(page: Document): JSONObject = decodeSharedVoeConfig(page)

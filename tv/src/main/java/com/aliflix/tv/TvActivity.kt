@@ -274,6 +274,7 @@ class TvActivity : ComponentActivity() {
     private var playedState by mutableStateOf(false)
     private var bufferSince = 0L
     private var frozenSince = 0L
+    private var healthyReadySince = 0L
     private var lastObservedPos = -1L
     private val softRestartTimes = ArrayDeque<Long>()
     private var prematureEndedCount = 0
@@ -312,6 +313,7 @@ class TvActivity : ComponentActivity() {
                 when {
                     buffering && p.playWhenReady -> {
                         frozenSince = 0L
+                        healthyReadySince = 0L
                         if (bufferSince == 0L) bufferSince = now
                         if (now - bufferSince >= 12_000L) {
                             bufferSince = 0L
@@ -325,9 +327,21 @@ class TvActivity : ComponentActivity() {
                         val lastFrame = engine.lastVideoFrameAtMs
                         val frameFrozen = lastFrame > 0L && now - lastFrame >= 8_000L
                         val posFrozen = if (lastObservedPos >= 0L && kotlin.math.abs(pos - lastObservedPos) < 100L) {
+                            healthyReadySince = 0L
                             if (frozenSince == 0L) frozenSince = now
                             now - frozenSince >= 8_000L
                         } else {
+                            if (lastObservedPos >= 0L) {
+                                if (healthyReadySince == 0L) healthyReadySince = now
+                                if (now - healthyReadySince >= 20_000L) {
+                                    prematureEndedCount = 0
+                                    activeMedia?.let { activeM ->
+                                        val ck = if (activeM.type == TvMediaType.TV) "${activeM.key}:s$activeSeason:e$activeEpisodeNumber" else activeM.key
+                                        providerCycle.resetRefreshHistory(ck)
+                                    }
+                                    healthyReadySince = now
+                                }
+                            }
                             lastObservedPos = pos
                             frozenSince = 0L
                             false
@@ -335,6 +349,7 @@ class TvActivity : ComponentActivity() {
                         if (frameFrozen || posFrozen) {
                             val why = if (frameFrozen) "frozen_video_frame" else "frozen_ready"
                             frozenSince = 0L
+                            healthyReadySince = 0L
                             lastObservedPos = -1L
                             tickerRunning = false
                             recoverPlayback(reason = why)
@@ -344,6 +359,7 @@ class TvActivity : ComponentActivity() {
                     p.playbackState == Player.STATE_ENDED && dur > 120_000L && pos < dur - 25_000L && prematureEndedCount < 2 -> {
                         bufferSince = 0L
                         frozenSince = 0L
+                        healthyReadySince = 0L
                         prematureEndedCount++
                         android.util.Log.w("AliflixTV", "premature_ended pos=$pos dur=$dur attempt=$prematureEndedCount")
                         tickerRunning = false
@@ -353,6 +369,7 @@ class TvActivity : ComponentActivity() {
                     else -> {
                         bufferSince = 0L
                         frozenSince = 0L
+                        healthyReadySince = 0L
                     }
                 }
                 val sec = pos / 1000L
@@ -1369,7 +1386,16 @@ class TvActivity : ComponentActivity() {
         runCatching { Coil.imageLoader(this@TvActivity).memoryCache?.clear() }
         activeEpisodes = episodeList.filter { it.season == s }
         positionMs = resume
-        lastPlayRequest = { startStandaloneMedia(media, s, e, episodeTitle, activeEpisodes, restart, recoveryPosition = recoveryPosition) }
+        lastPlayRequest = {
+            val livePos = exo?.currentPosition?.takeIf { played && it > 0L }
+                ?: positionMs.takeIf { played && it > 0L }
+                ?: recoveryPosition
+            startStandaloneMedia(
+                media, s, e, episodeTitle, activeEpisodes,
+                restart = restart && !played,
+                recoveryPosition = livePos,
+            )
+        }
         val key = TvPlaybackKey(media.key, s, e, prefs.lowQuality)
         val cached = replay.take(key)?.takeUnless { it.first in failed || tvProviderFamily(it.first) in excludedFamilies || manualSwitch }
         val warmed = warmup?.takeIf { it.key == key && failed.isEmpty() && excludedFamilies.isEmpty() && !manualSwitch }
@@ -1474,8 +1500,28 @@ class TvActivity : ComponentActivity() {
                         currentPlayback = restorePayload
                         activeStreamEntry = key to rollbackStream
                         providerCycle.markPlaying(contentKey, rollbackStream.first, rollbackStream.second.url)
+                        recover = {
+                            replay.clear()
+                            activeStreamEntry = null
+                            val position = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs
+                            if (providerCycle.consumeSameProviderRefresh(contentKey, rollbackStream.first)) {
+                                android.util.Log.i("AliflixTV", "recover_stage2_refresh provider=${rollbackStream.first} pos=$position")
+                                startStandaloneMedia(
+                                    media, s, e, episodeTitle, activeEpisodes,
+                                    failed = emptySet(), recoveryPosition = position,
+                                )
+                            } else {
+                                streamResolver.record(rollbackStream.first, false, titleKey = media.key)
+                                android.util.Log.i("AliflixTV", "recover_stage3_failover failed=${setOf(rollbackStream.first)} pos=$position")
+                                startStandaloneMedia(
+                                    media, s, e, episodeTitle, activeEpisodes,
+                                    failed = setOf(rollbackStream.first), recoveryPosition = position,
+                                )
+                            }
+                        }
                         startReadyPlayer()
                         startCaptions(restorePayload, fromPhone = false)
+                        showStatus("No other source", duration = 2_500L)
                     } else failPlayback()
                 } else if (!manualSwitch && failed.isNotEmpty()) {
                     // Reacquire signed URLs after a midstream failure, even if the
@@ -1649,6 +1695,7 @@ class TvActivity : ComponentActivity() {
         playedState = false
         bufferSince = 0L
         frozenSince = 0L
+        healthyReadySince = 0L
         lastObservedPos = -1L
         softRestartTimes.clear()
         prematureEndedCount = 0

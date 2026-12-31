@@ -1,5 +1,6 @@
 package com.aliflix.tv.playback
 
+import com.aliflix.app.player.SharedCatalogueHttp
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -7,11 +8,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Shared HTTP/2 + TLS connection pool for TV stream discovery and Media3 playback.
- * Media3 uses [streamingClient] with `callTimeout = 0` so long segments/MP4s never abort mid-read
- * while still reusing warm connections created during discovery and pre-probing.
+ * Reuses [SharedCatalogueHttp]'s pool and dispatcher for discovery while keeping Media3's
+ * [streamingClient] on a dedicated 25 s idle pool so stale CDN keep-alives can be evicted cleanly.
  */
 internal object TvPlaybackHttp {
-    val pool = ConnectionPool(16, 5, TimeUnit.MINUTES)
+    val pool: ConnectionPool = SharedCatalogueHttp.connectionPool
 
     // Evict idle streaming sockets after 25s so stale CDN keep-alive connections never cause EOF stalls.
     private val streamingPool = ConnectionPool(8, 25, TimeUnit.SECONDS)
@@ -22,20 +23,12 @@ internal object TvPlaybackHttp {
         }
     }
 
-    val dispatcher = Dispatcher().apply {
-        maxRequests = 48
-        maxRequestsPerHost = 12
-    }
+    val dispatcher: Dispatcher = SharedCatalogueHttp.dispatcher
 
-    val client: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(pool)
-        .dispatcher(dispatcher)
+    val client: OkHttpClient = SharedCatalogueHttp.client.newBuilder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
         .build()
 
     val streamingClient: OkHttpClient = client.newBuilder()

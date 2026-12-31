@@ -549,7 +549,11 @@ class TvStreamResolver(private val context: Activity) {
                             if (emittedAny.get()) return@launch
                         }
                         if (!hit.matchesOriginalAudio) {
-                            withTimeoutOrNull(650L) { originalAudioHit.await() }
+                            // Unblock WebView & parallel original-audio fast providers before falling back to dubbed Punkflix.
+                            releaseFast()
+                            if (!awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(profile.isConstrainedTv), emittedAny::get)) {
+                                return@launch
+                            }
                         } else {
                             originalAudioHit.complete(Unit)
                         }
@@ -640,6 +644,31 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
+        // PHASE 1C-TV: Serienstream pure-HTTP VOE (TV Series — zero WebView, skips verification gates cleanly!)
+        if (media.type == TvMediaType.TV && !isExcluded("Serienstream")) {
+            launch(Dispatchers.IO) {
+                val started = SystemClock.elapsedRealtime()
+                val hit = attemptOrNull {
+                    withTimeoutOrNull(9_000L) { directCatalogs.resolveSerienstream(metadata.await(), season, episode) }
+                }
+                val elapsed = SystemClock.elapsedRealtime() - started
+                if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
+                    if (hit.matchesOriginalAudio) {
+                        originalAudioHit.complete(Unit)
+                        emittedAny.set(true)
+                        android.util.Log.i("AliflixTvResolve", "Serienstream OK ${elapsed}ms origAudio=true")
+                        send("Serienstream" to hit.stream)
+                    } else if (awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(profile.isConstrainedTv), emittedAny::get)) {
+                        emittedAny.set(true)
+                        android.util.Log.i("AliflixTvResolve", "Serienstream OK ${elapsed}ms origAudio=false")
+                        send("Serienstream" to hit.stream)
+                    }
+                } else {
+                    android.util.Log.i("AliflixTvResolve", "Serienstream MISS ${elapsed}ms")
+                }
+            }
+        }
+
         // PHASE 1D: AniWorld direct HTTP & Miruro fallback (Japanese Anime TV)
         if (media.isJapaneseAnimeTv()) {
             if (!isExcluded("AniWorld")) {
@@ -702,6 +731,34 @@ class TvStreamResolver(private val context: Activity) {
                     .orEmpty().filterNot { isExcluded(it.label) }
                 for (cand in embeds.take(4)) {
                     launch {
+                        val embedHost = runCatching { URI(cand.embedUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
+                        if (embedHost == "vixsrc.to") {
+                            val started = SystemClock.elapsedRealtime()
+                            val directHit = attemptOrNull {
+                                withTimeoutOrNull(5_000L) {
+                                    directCatalogs.resolveVixSrc(
+                                        media = metadata.await(),
+                                        season = season,
+                                        episode = episode,
+                                        manifestCache = TvManifestCache.shared,
+                                        embedUrlOverride = cand.embedUrl,
+                                        labelOverride = cand.label,
+                                    )
+                                }
+                            }
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            if (directHit != null && preProbeStream(directHit.stream, preferLowBitrate = preferLow)) {
+                                if (directHit.matchesOriginalAudio ||
+                                    awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(profile.isConstrainedTv), emittedAny::get)
+                                ) {
+                                    if (directHit.matchesOriginalAudio) originalAudioHit.complete(Unit)
+                                    emittedAny.set(true)
+                                    android.util.Log.i("AliflixTvResolve", "${directHit.label} DIRECT_VIX OK ${elapsed}ms")
+                                    send(directHit.label to directHit.stream)
+                                }
+                                return@launch
+                            }
+                        }
                         awaitWebViewSlotReady()
                         webGate.withPermit {
                             val started = SystemClock.elapsedRealtime()

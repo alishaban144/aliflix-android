@@ -235,66 +235,23 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
     }
 }
 
-internal fun filmoTitleMatches(page:Document,media:Media):Boolean {
-    val visibleTitle = siteTitle(page.selectFirst("h1")?.text().orEmpty())
-    val acceptedTitles = listOf(media.title, media.originalTitle)
-        .filter { it.isNotBlank() }
-        .map(::siteTitle)
-        .toSet()
-    return visibleTitle in acceptedTitles &&
-        media.year.take(4).matches(Regex("[0-9]{4}")) &&
-        page.select(".ft-meta-label").any { it.text().trim()==media.year.take(4) }
-}
-internal fun filmoSearchMovies(raw:String):JSONArray = requireNotNull(JSONObject(raw).optJSONArray("movies")) { "Filmo search response changed" }
-internal fun filmoPlaybackLinks(page:Document):List<SitePlaybackLink> = page.select(".provider-row").flatMap { row ->
-    val language=when(row.selectFirst(".provider-row__lang")?.text()?.lowercase()) { "english"->"en";"deutsch","german"->"de";"español","spanish"->"es";else->return@flatMap emptyList() }
-    row.select("[data-provider-chip][data-p]").mapNotNull { chip ->
-        val name=chip.selectFirst(".provider-chip__name")?.text().orEmpty()
-        val token = chip.attr("data-p").takeIf(String::isNotBlank) ?: return@mapNotNull null
-        val variant = chip.text().trim().removePrefix(name).trim()
-        if(name !in setOf("VOE", "Byse")) null else SitePlaybackLink(name,language,page.location(),token,variant)
-    }
-}.distinctBy { it.label }
-internal fun aniworldSearchCandidates(page: Document, base: String): List<String> =
-    page.select("a.show-cover[href], .show-cover[href], a[href^=/anime/]").mapNotNull { anchor ->
-        ownedSiteUrl(anchor.absUrl("href").ifBlank { anchor.attr("href") }, base, Regex("/anime/(?:stream/)?[^/]+"))
-    }.distinct()
+internal fun filmoTitleMatches(page: Document, media: Media): Boolean =
+    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear = false)
 
-internal fun aniworldTitleMatches(page:Document,media:Media):Boolean {
-    val imdb=(page.select("a[data-imdb]").map { it.attr("data-imdb") } +
-        page.select("a[href*=imdb.com/title/]").mapNotNull { Regex("tt[0-9]+").find(it.attr("href"))?.value })
-        .filter { it.matches(Regex("tt[0-9]+")) }.distinct()
-    if(!media.imdbId.isNullOrBlank() && imdb.isNotEmpty()) return media.imdbId in imdb
-    val title=page.selectFirst("h1") ?: return false
-    return (listOf(title.text())+title.attr("data-alternativeTitles").split(',')).any { siteTitle(it)==siteTitle(media.title) } &&
-        page.select("a[href*=/jahr/]").any { it.text().trim()==media.year.take(4) }
-}
-internal fun aniworldPlaybackLinks(page:Document):List<SitePlaybackLink> {
-    val supportedHosts = setOf("VOE","Doodstream","Filemoon","Vidmoly")
-    val modern = page.select("#episode-links [data-play-url]").mapNotNull { button ->
-        val name = button.attr("data-provider-name").trim()
-        if (name !in supportedHosts) return@mapNotNull null
-        val audio = when (button.attr("data-track-key").lowercase().trim()) {
-            "de" -> "de"
-            "ja+en" -> "ja-en"
-            "ja+de" -> "ja-de"
-            else -> when (button.attr("data-language-id").trim()) {
-                "1" -> "de"
-                "2" -> "ja-en"
-                "3" -> "ja-de"
-                else -> return@mapNotNull null
-            }
-        }
-        val url = ownedSiteUrl(button.absUrl("data-play-url").ifBlank { button.attr("data-play-url") }, page.location(), Regex("/r")) ?: return@mapNotNull null
-        SitePlaybackLink(name, audio, url)
-    }
-    if (modern.isNotEmpty()) {
-        return modern.distinctBy { it.label }.sortedBy { if (it.server.equals("VOE", true)) 0 else 1 }
-    }
-    return page.select(".hosterSiteVideo li[data-link-target]").mapNotNull { link ->
-        val name=link.selectFirst("h4")?.text().orEmpty()
-        val audio=when(link.attr("data-lang-key")) { "1"->"de";"2"->"ja-en";"3"->"ja-de";else->return@mapNotNull null }
-        val url=ownedSiteUrl(link.attr("data-link-target"),page.location(),Regex("/redirect/[0-9]+")) ?: return@mapNotNull null
-        if(name !in supportedHosts) null else SitePlaybackLink(name,audio,url)
-    }.distinctBy { it.label }
-}
+internal fun filmoSearchMovies(raw: String): JSONArray = sharedFilmoSearchMovies(raw)
+
+internal fun filmoPlaybackLinks(page: Document): List<SitePlaybackLink> =
+    sharedFilmoPlaybackLinks(page)
+        .map { SitePlaybackLink(it.server, it.language, it.url, it.token, it.variant) }
+        .distinctBy { it.label }
+
+internal fun aniworldSearchCandidates(page: Document, base: String): List<String> =
+    sharedAniworldSearchCandidates(page, base)
+
+internal fun aniworldTitleMatches(page: Document, media: Media): Boolean =
+    sharedAniworldTitleMatches(page, media.title, media.year, media.imdbId, media.originalTitle)
+
+internal fun aniworldPlaybackLinks(page: Document): List<SitePlaybackLink> =
+    sharedAniworldPlaybackLinks(page)
+        .map { SitePlaybackLink(it.server, it.language, it.url, it.token, it.variant) }
+        .distinctBy { it.label }

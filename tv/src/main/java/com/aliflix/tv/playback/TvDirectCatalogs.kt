@@ -1,5 +1,32 @@
 package com.aliflix.tv.playback
 
+import com.aliflix.app.player.InMemorySessionCookieJar
+import com.aliflix.app.player.SharedCatalogueLink
+import com.aliflix.app.player.decodeSharedVoeConfig
+import com.aliflix.app.player.extractSharedVoeRelayUrl
+import com.aliflix.app.player.normalizeCatalogueTitle
+import com.aliflix.app.player.orderAniworldLinksByLanguage
+import com.aliflix.app.player.ownedCatalogueUrl
+import com.aliflix.app.player.selectFilmoVoeLinksByLanguage
+import com.aliflix.app.player.selectSerienstreamLinksByLanguage
+import com.aliflix.app.player.sharedAniworldPlaybackLinks
+import com.aliflix.app.player.sharedAniworldSearchCandidates
+import com.aliflix.app.player.sharedAniworldTitleMatches
+import com.aliflix.app.player.sharedCatalogueReleaseMatches
+import com.aliflix.app.player.sharedExtractCinegoPlayersAction
+import com.aliflix.app.player.sharedFilmoPlaybackLinks
+import com.aliflix.app.player.sharedFilmoTitleMatches
+import com.aliflix.app.player.sharedFindCatalogueTitle
+import com.aliflix.app.player.sharedHiMoviesNumberedId
+import com.aliflix.app.player.sharedParseCinegoServers
+import com.aliflix.app.player.sharedParseHiMoviesServers
+import com.aliflix.app.player.sharedRamoflixPageEmbeds
+import com.aliflix.app.player.sharedRamoflixTitleLinks
+import com.aliflix.app.player.sharedSerienstreamLinks
+import com.aliflix.app.player.sharedSerienstreamTitleCandidates
+import com.aliflix.app.player.sharedSerienstreamTitleMatches
+import com.aliflix.app.player.slugifyCatalogueTitle
+import com.aliflix.app.player.verifiedCataloguePlayerUrl
 import com.aliflix.tv.data.TvMedia
 import com.aliflix.tv.data.TvMediaType
 import com.aliflix.tv.data.TvSubtitleOption
@@ -9,32 +36,27 @@ import com.aliflix.tv.data.isHearingImpairedName
 import com.aliflix.tv.data.isPartialSubtitleName
 import com.aliflix.tv.data.subtitleLanguage
 import com.aliflix.tvlink.TvStream
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.Cookie
-import okhttp3.CookieJar
-import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLEncoder
-import java.text.Normalizer
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+internal typealias TvSessionCookieJar = InMemorySessionCookieJar
 
 internal data class TvDirectLink(
     val server: String,
@@ -58,26 +80,13 @@ internal fun languageMatches(candidate: String, originalLanguage: String): Boole
 internal fun selectTvFilmoLinks(
     links: List<TvDirectLink>,
     originalLanguage: String,
-): List<Pair<TvDirectLink, Boolean>> {
-    val orig = originalLanguage.trim().lowercase(Locale.ROOT)
-    val expectedLang = if (orig.isNotBlank() && orig != "und") orig else "en"
-    return links
-        .filter { it.server.equals("VOE", true) && it.token.isNotBlank() }
-        .map { link -> link to languageMatches(link.language, expectedLang) }
-        .sortedWith(
-            compareBy<Pair<TvDirectLink, Boolean>>(
-                { if (it.second) 0 else 1 },
-                {
-                    when (it.first.language.lowercase(Locale.ROOT)) {
-                        expectedLang -> 0
-                        "en" -> 1
-                        "de" -> 2
-                        else -> 3
-                    }
-                },
-            ),
-        )
-}
+): List<Pair<TvDirectLink, Boolean>> =
+    selectFilmoVoeLinksByLanguage(
+        links.map { SharedCatalogueLink(it.server, it.language, it.url, it.token) },
+        originalLanguage,
+    ).map { (shared, matched) ->
+        TvDirectLink(shared.server, shared.language, shared.url, shared.token) to matched
+    }
 
 internal fun parsePunkflixResponse(jsonText: String, originalLanguage: String): TvDirectStreamHit? {
     val parsed = com.aliflix.app.player.parsePunkflixJson(jsonText, originalLanguage) ?: return null
@@ -125,54 +134,13 @@ private const val TV_DIRECT_BROWSER_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
 /**
- * Zero-WebView pure-HTTP fast streaming source resolvers ported cleanly from the phone app:
- * - Filmo (`filmo.to`) for Movies (public VOE config decode -> direct HLS/MP4)
- * - AniWorld (`aniworld.to`) for Japanese Anime TV (modern #episode-links + legacy markup)
- * - Miruro (`www.miruro.tv`) for Japanese Anime TV (sitemap + info + watch embed)
- * - HiMovies (`himovies.bz`) & CineGo (`cinego.ws`) for Indian titles
+ * Zero-WebView pure-HTTP fast streaming source resolvers backed by `:tv-link`'s shared parsers & OkHttp pool:
+ * - Punkflix (`punkflix.net`) & VixSrc (`vixsrc.to`, including direct embed URL override for HiMovies/CineGo `AKCloud`)
+ * - Filmo (`filmo.to`) for Movies (public VOE config decode -> direct HLS/MP4, multi-language including Hindi/international)
+ * - Serienstream (`serienstream.to`) for TV Series (public VOE config decode -> direct HLS/MP4, skips verification gates cleanly)
+ * - AniWorld (`aniworld.to`) & Miruro (`www.miruro.tv`) for Japanese Anime TV (original-language-first audio ranking)
+ * - HiMovies (`himovies.bz`), CineGo (`cinego.ws`), & Ramoflix (`ramoflix.org`) with ±2 year runtime-corroborated matching
  */
-/** Thread-safe bounded in-memory CookieJar so CSRF/session cookies persist across GET -> POST. */
-internal class TvSessionCookieJar(private val maxCookies: Int = 256) : CookieJar {
-    private val store = LinkedHashMap<String, Cookie>()
-
-    @Synchronized
-    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        if (cookies.isEmpty()) return
-        val now = System.currentTimeMillis()
-        val it = store.entries.iterator()
-        while (it.hasNext()) {
-            if (it.next().value.expiresAt < now) it.remove()
-        }
-        for (cookie in cookies) {
-            val key = "${cookie.domain}|${cookie.path}|${cookie.name}"
-            store.remove(key)
-            if (cookie.expiresAt >= now) {
-                store[key] = cookie
-            }
-        }
-        while (store.size > maxCookies) {
-            val oldest = store.entries.firstOrNull()?.key ?: break
-            store.remove(oldest)
-        }
-    }
-
-    @Synchronized
-    override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        val now = System.currentTimeMillis()
-        val matched = mutableListOf<Cookie>()
-        val it = store.entries.iterator()
-        while (it.hasNext()) {
-            val cookie = it.next().value
-            if (cookie.expiresAt < now) {
-                it.remove()
-            } else if (cookie.matches(url)) {
-                matched += cookie
-            }
-        }
-        return matched
-    }
-}
-
 internal class TvDirectCatalogs(http: OkHttpClient) {
     private val sessionHttp = http.newBuilder().cookieJar(TvSessionCookieJar()).build()
     private val titleCache = ConcurrentHashMap<String, String>()
@@ -201,29 +169,41 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         season: Int,
         episode: Int,
         manifestCache: TvManifestCache,
+        embedUrlOverride: String? = null,
+        labelOverride: String = "VixSrc",
     ): TvDirectStreamHit? = withContext(Dispatchers.IO) {
-        val apiUrl = if (media.type == TvMediaType.TV) {
-            "$VIXSRC_BASE/api/tv/${media.id}/${season.coerceAtLeast(1)}/${episode.coerceAtLeast(1)}"
+        val embedUrl = if (!embedUrlOverride.isNullOrBlank()) {
+            val overrideUri = runCatching { URI(embedUrlOverride) }.getOrNull() ?: return@withContext null
+            if (overrideUri.scheme != "https" || overrideUri.userInfo != null ||
+                !overrideUri.host.orEmpty().lowercase(Locale.ROOT).removePrefix("www.").equals("vixsrc.to", true)
+            ) {
+                return@withContext null
+            }
+            overrideUri.toString()
         } else {
-            "$VIXSRC_BASE/api/movie/${media.id}"
+            val apiUrl = if (media.type == TvMediaType.TV) {
+                "$VIXSRC_BASE/api/tv/${media.id}/${season.coerceAtLeast(1)}/${episode.coerceAtLeast(1)}"
+            } else {
+                "$VIXSRC_BASE/api/movie/${media.id}"
+            }
+            val apiReq = Request.Builder().url(apiUrl)
+                .header("Referer", "$VIXSRC_BASE/")
+                .header("Origin", VIXSRC_BASE)
+                .header("User-Agent", TV_BROWSER_UA)
+                .header("Accept", "application/json,*/*")
+                .build()
+            val apiBody = attemptOrNull { sessionHttp.fetch(apiReq, limit = 64 * 1024).toString(Charsets.UTF_8) }
+                ?: return@withContext null
+            val src = runCatching { JSONObject(apiBody).optString("src") }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: return@withContext null
+            val embedUri = runCatching { URI(VIXSRC_BASE).resolve(src) }.getOrNull() ?: return@withContext null
+            if (embedUri.scheme != "https" || embedUri.userInfo != null ||
+                !embedUri.host.orEmpty().lowercase(Locale.ROOT).removePrefix("www.").equals("vixsrc.to", true)
+            ) {
+                return@withContext null
+            }
+            embedUri.toString()
         }
-        val apiReq = Request.Builder().url(apiUrl)
-            .header("Referer", "$VIXSRC_BASE/")
-            .header("Origin", VIXSRC_BASE)
-            .header("User-Agent", TV_BROWSER_UA)
-            .header("Accept", "application/json,*/*")
-            .build()
-        val apiBody = attemptOrNull { sessionHttp.fetch(apiReq, limit = 64 * 1024).toString(Charsets.UTF_8) }
-            ?: return@withContext null
-        val src = runCatching { JSONObject(apiBody).optString("src") }.getOrNull()
-            ?.takeIf { it.isNotBlank() } ?: return@withContext null
-        val embedUri = runCatching { URI(VIXSRC_BASE).resolve(src) }.getOrNull() ?: return@withContext null
-        if (embedUri.scheme != "https" || embedUri.userInfo != null ||
-            !embedUri.host.orEmpty().lowercase(Locale.ROOT).removePrefix("www.").equals("vixsrc.to", true)
-        ) {
-            return@withContext null
-        }
-        val embedUrl = embedUri.toString()
         val (finalEmbedUrl, embedBytes) = attemptOrNull {
             sessionHttp.fetchWithFinalUrl(getReq(embedUrl, "$VIXSRC_BASE/"), limit = 512 * 1024)
         } ?: return@withContext null
@@ -247,7 +227,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             contentType = "application/vnd.apple.mpegurl",
         )
         TvDirectStreamHit(
-            label = "VixSrc",
+            label = labelOverride,
             stream = TvStream(
                 url = masterUrl,
                 mime = "application/x-mpegURL",
@@ -267,11 +247,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         }
         val search = "$RAMOFLIX_BASE/?s=${enc(media.title)}"
         val results = fetchDoc(search, RAMOFLIX_BASE)
-        val links = results.select(".filmlist .item a[href]").mapNotNull { item ->
-            val url = item.absUrl("href")
-            val uri = runCatching { URI(url) }.getOrNull()
-            url.takeIf { uri?.scheme == "https" && uri.host == "ramoflix.org" && uri.userInfo == null }
-        }.distinct().take(12)
+        val links = sharedRamoflixTitleLinks(results, RAMOFLIX_BASE).take(12)
         for (batch in links.chunked(3)) {
             val matches = coroutineScope {
                 batch.map { link ->
@@ -332,7 +308,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         if (media.type != TvMediaType.MOVIE) return@withContext null
         val base = FILMO_BASE
         val cacheKey = "filmo:${media.key}"
-        val slug = slugify(media.title)
+        val slug = slugifyCatalogueTitle(media.title)
         val cachedUrl = titleCache[cacheKey]
         val directDoc = (cachedUrl ?: if (slug.isNotBlank()) "$base/movies/$slug" else null)?.let { url ->
             attemptOrNull { fetchDoc(url, base) }?.takeIf { tvFilmoTitleMatches(it, media, allowMissingYear = true) }
@@ -346,7 +322,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             for (i in 0 until minOf(movies.length(), 8)) {
                 currentCoroutineContext().ensureActive()
                 val raw = movies.optJSONObject(i)?.optString("url").orEmpty()
-                val url = ownedUrl(raw, base, Regex("/movies/[^/]+")) ?: continue
+                val url = ownedCatalogueUrl(raw, base, Regex("/movies/[^/]+")) ?: continue
                 val candidate = attemptOrNull { fetchDoc(url, base) } ?: continue
                 if (tvFilmoTitleMatches(candidate, media, allowMissingYear = false)) {
                     matches.clear()
@@ -393,12 +369,76 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         null
     }
 
+    /**
+     * Pure-HTTP Serienstream (`serienstream.to`) resolver for TV series using public VOE config decoding.
+     * Skips cleanly when human verification (`frameBridge` / HTTP 403) is required — never bypasses gates.
+     */
+    suspend fun resolveSerienstream(media: TvMedia, season: Int, episode: Int): TvDirectStreamHit? =
+        withContext(Dispatchers.IO) {
+            if (media.type != TvMediaType.TV) return@withContext null
+            val base = SERIENSTREAM_BASE
+            val cacheKey = "serienstream:${media.key}"
+            val slug = slugifyCatalogueTitle(media.title)
+            val titleUrl = titleCache[cacheKey] ?: run {
+                val direct = if (slug.isNotBlank()) "$base/serie/$slug" else null
+                val directOk = direct != null && attemptOrNull { fetchDoc(direct, base) }
+                    ?.let { tvSerienstreamTitleMatches(it, media) } == true
+                if (directOk) {
+                    direct
+                } else {
+                    val searchDoc = attemptOrNull { fetchDoc("$base/suche?term=${enc(media.title)}", base) }
+                        ?: return@withContext null
+                    val candidates = sharedSerienstreamTitleCandidates(searchDoc, media.title)
+                    var matched: String? = null
+                    for (url in candidates.take(6)) {
+                        currentCoroutineContext().ensureActive()
+                        val page = attemptOrNull { fetchDoc(url, base) } ?: continue
+                        if (tvSerienstreamTitleMatches(page, media)) {
+                            matched = url
+                            break
+                        }
+                    }
+                    matched ?: return@withContext null
+                }
+            }
+            titleCache[cacheKey] = titleUrl
+            val epUrl = "${titleUrl.trimEnd('/')}/staffel-${season.coerceAtLeast(1)}/episode-${episode.coerceAtLeast(1)}"
+            val epDoc = attemptOrNull { fetchDoc(epUrl, titleUrl) } ?: return@withContext null
+            val ordered = selectSerienstreamLinksByLanguage(sharedSerienstreamLinks(epDoc), media.originalLanguage)
+            for ((link, matchesOriginal) in ordered.take(2)) {
+                currentCoroutineContext().ensureActive()
+                val stream = attemptOrNull {
+                    val initial = fetchDoc(link.url, epDoc.location())
+                    if (initial.html().contains("frameBridge", ignoreCase = true)) return@attemptOrNull null
+                    val doc = followVoeRelay(initial, link.url)
+                    val config = decodeTvVoeConfig(doc) ?: return@attemptOrNull null
+                    val source = config.optString("source").takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                        ?: return@attemptOrNull null
+                    val mime = if (source.substringBefore('?').endsWith(".m3u8", true)) "application/x-mpegURL" else "video/mp4"
+                    TvStream(
+                        url = source,
+                        mime = mime,
+                        referer = doc.location(),
+                        userAgent = TV_BROWSER_UA,
+                    )
+                }
+                if (stream != null) {
+                    return@withContext TvDirectStreamHit(
+                        label = "Serienstream",
+                        stream = stream,
+                        matchesOriginalAudio = matchesOriginal,
+                    )
+                }
+            }
+            null
+        }
+
     suspend fun resolveAniWorld(media: TvMedia, season: Int, episode: Int): Pair<TvStream?, TvProviderCandidate?> =
         withContext(Dispatchers.IO) {
             if (!media.isJapaneseAnimeTv()) return@withContext null to null
             val base = ANIWORLD_BASE
             val cacheKey = "aniworld:${media.key}"
-            val slug = slugify(media.title)
+            val slug = slugifyCatalogueTitle(media.title)
             val index = titleCache[cacheKey]?.let { url ->
                 attemptOrNull { fetchDoc(url, base) }?.takeIf { tvAniWorldTitleMatches(it, media) }
             } ?: run {
@@ -421,25 +461,29 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             }
             titleCache[cacheKey] = index.location()
             val siteSeasons = index.select("a[href]").mapNotNull {
-                ownedUrl(it.absUrl("href"), base, Regex("/anime/(?:stream/)?[^/]+/staffel-[1-9][0-9]*"))
+                ownedCatalogueUrl(it.absUrl("href"), base, Regex("/anime/(?:stream/)?[^/]+/staffel-[1-9][0-9]*"))
             }.distinct().sortedBy { it.substringAfterLast("staffel-").toIntOrNull() ?: Int.MAX_VALUE }
             val sUrl = siteSeasons.firstOrNull { it.endsWith("/staffel-${season.coerceAtLeast(1)}") }
                 ?: siteSeasons.firstOrNull() ?: return@withContext null to null
             val sDoc = attemptOrNull { fetchDoc(sUrl, index.location()) } ?: return@withContext null to null
             val sPath = runCatching { URI(sUrl).path }.getOrNull().orEmpty()
             val epUrls = sDoc.select("a[href]").mapNotNull {
-                ownedUrl(it.absUrl("href"), base, Regex(Regex.escape(sPath) + "/episode-[1-9][0-9]*"))
+                ownedCatalogueUrl(it.absUrl("href"), base, Regex(Regex.escape(sPath) + "/episode-[1-9][0-9]*"))
             }.distinct().sortedBy { it.substringAfterLast("episode-").toIntOrNull() ?: Int.MAX_VALUE }
             val epUrl = epUrls.firstOrNull { it.endsWith("/episode-${episode.coerceAtLeast(1)}") }
                 ?: return@withContext null to null
             val epDoc = attemptOrNull { fetchDoc(epUrl, sUrl) } ?: return@withContext null to null
-            val links = tvAniWorldLinks(epDoc)
-            for (link in links.filter { it.server.equals("VOE", true) }.take(3)) {
+            // Prefer original Japanese audio (`ja-en` / `ja-de`) before German dub (`de`), and VOE first within each tier.
+            val orderedLinks = orderAniworldLinksByLanguage(
+                sharedAniworldPlaybackLinks(epDoc),
+                desiredLanguage = media.originalLanguage.ifBlank { "ja" },
+            )
+            for (link in orderedLinks.filter { it.server.equals("VOE", true) }.take(3)) {
                 currentCoroutineContext().ensureActive()
                 val stream = attemptOrNull { resolvePublicVoeStream(link.url, epDoc.location()) }
                 if (stream != null) return@withContext stream to null
             }
-            val fallback = links.firstOrNull()?.let {
+            val fallback = orderedLinks.firstOrNull()?.let {
                 TvProviderCandidate("AniWorld / ${it.server}", it.url, epDoc.location())
             }
             null to fallback
@@ -449,9 +493,9 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         if (!media.isJapaneseAnimeTv()) return@withContext null
         val entries = loadMiruroSitemap()
         if (entries.isEmpty()) return@withContext null
-        val targetNorm = normalizeText(media.title)
+        val targetNorm = normalizeCatalogueTitle(media.title)
         val candidates = entries.filter { (_, slug) ->
-            val sn = normalizeText(slug.replace('-', ' '))
+            val sn = normalizeCatalogueTitle(slug.replace('-', ' '))
             sn == targetNorm || (targetNorm.length >= 4 && (sn.contains(targetNorm) || targetNorm.contains(sn)))
         }.take(6)
         for ((id, slug) in candidates) {
@@ -459,9 +503,9 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             val infoHtml = attemptOrNull {
                 sessionHttp.fetch(getReq("$MIRURO_BASE/info/$id/$slug", "$MIRURO_BASE/")).toString(Charsets.UTF_8)
             } ?: continue
-            val normTitle = normalizeText(media.title)
+            val normTitle = normalizeCatalogueTitle(media.title)
             val h1 = Jsoup.parse(infoHtml).selectFirst("h1")?.text().orEmpty()
-            if (normalizeText(h1) != normTitle && !infoHtml.contains(media.title, ignoreCase = true)) continue
+            if (normalizeCatalogueTitle(h1) != normTitle && !infoHtml.contains(media.title, ignoreCase = true)) continue
             if (media.year.length == 4 && media.year !in infoHtml) continue
             val watchUrl = "$MIRURO_BASE/watch/$id/$slug?ep=${episode.coerceAtLeast(1)}"
             return@withContext TvProviderCandidate("Miruro", watchUrl, "$MIRURO_BASE/")
@@ -472,12 +516,24 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
     suspend fun resolveCatalogueEmbeds(media: TvMedia, season: Int, episode: Int): List<TvProviderCandidate> =
         withContext(Dispatchers.IO) {
             val out = mutableListOf<TvProviderCandidate>()
-            // HiMovies
+            // HiMovies — unified with Phone's festival-premiere ±2 year runtime fallback & AKCloud/UpCloud server ranking
             attemptOrNull {
                 val base = HIMOVIES_BASE
                 val q = enc(media.title.trim()).lowercase(Locale.ROOT).replace('+', '-')
                 val search = fetchDoc("$base/search/$q", base)
-                val titleUrl = tvFindIndianTitle(search, base, media, hiMovies = true) ?: return@attemptOrNull
+                val verified = tvFindIndianTitle(search, base, media, hiMovies = true)
+                val missingYear = if (verified == null) {
+                    tvFindIndianTitle(search, base, media, hiMovies = true, allowMissingYear = true)
+                } else null
+                val nearYear = if (verified == null && missingYear == null && media.type == TvMediaType.MOVIE) {
+                    tvFindIndianTitle(search, base, media, hiMovies = true, maxYearDelta = 2)
+                } else null
+                val titleUrl = verified ?: missingYear ?: nearYear ?: return@attemptOrNull
+                if (missingYear != null && media.year.take(4).length == 4 &&
+                    !sharedCatalogueReleaseMatches(fetchDoc(titleUrl, base), media.year, hiMovies = true)
+                ) {
+                    return@attemptOrNull
+                }
                 val id = URI(titleUrl).path.substringAfterLast('-').takeIf { it.matches(Regex("[A-Za-z0-9]{3,40}")) }
                     ?: return@attemptOrNull
                 val route = if (media.type == TvMediaType.MOVIE) "/ajax/episode/list/$id" else {
@@ -490,29 +546,36 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
                     "/ajax/episode/servers/$eId"
                 }
                 val sList = fetchDoc(base + route, titleUrl)
-                for (item in sList.select(".link-item[data-id]").take(3)) {
-                    val sid = item.attr("data-id").takeIf { it.matches(Regex("[A-Za-z0-9]{3,40}")) } ?: continue
-                    val name = item.text().trim().takeIf { it.length in 1..40 } ?: continue
-                    val raw = sessionHttp.fetch(getReq("$base/ajax/episode/sources/$sid", titleUrl)).toString(Charsets.UTF_8)
-                    val link = verifiedIndianPlayerUrl(JSONObject(raw).optString("link")) ?: continue
-                    out += TvProviderCandidate("HiMovies / $name", link, "$base/")
+                for (srv in sharedParseHiMoviesServers(sList, base, titleUrl).take(3)) {
+                    val raw = attemptOrNull { sessionHttp.fetch(getReq(srv.url, titleUrl)).toString(Charsets.UTF_8) } ?: continue
+                    val link = verifiedCataloguePlayerUrl(JSONObject(raw).optString("link"))
+                        ?.let { com.aliflix.app.player.normalizeNativeEmbedUrl(it) } ?: continue
+                    out += TvProviderCandidate("HiMovies / ${srv.server}", link, "$base/")
                 }
             }
-            // CineGo
+            // CineGo — unified with Phone's ±2 year runtime fallback & vixsrc/vidfast priority
             attemptOrNull {
                 val base = CINEGO_BASE
                 val search = fetchDoc("$base/search?keyword=${enc(media.title.trim())}", base)
-                val titleUrl = tvFindIndianTitle(search, base, media, hiMovies = false) ?: return@attemptOrNull
+                val verified = tvFindIndianTitle(search, base, media, hiMovies = false)
+                val missingYear = if (verified == null) {
+                    tvFindIndianTitle(search, base, media, hiMovies = false, allowMissingYear = true)
+                } else null
+                val nearYear = if (verified == null && missingYear == null && media.type == TvMediaType.MOVIE) {
+                    tvFindIndianTitle(search, base, media, hiMovies = false, maxYearDelta = 2)
+                } else null
+                val titleUrl = verified ?: missingYear ?: nearYear ?: return@attemptOrNull
                 val watch = if (media.type == TvMediaType.TV) "${titleUrl.trimEnd('/')}/${season.coerceAtLeast(1)}-${episode.coerceAtLeast(1)}/" else titleUrl
                 val detail = fetchDoc(watch, titleUrl)
-                val plRegex = Regex("""\bconst\s+pl_url\s*=\s*['"]([^'"]+)['"]""")
-                val action = detail.select("script").firstNotNullOfOrNull { plRegex.find(it.data())?.groupValues?.get(1) }
-                    ?.let { ownedUrl(it, base, Regex("/ajax/ajax\\.php")) } ?: return@attemptOrNull
+                if (missingYear != null && media.year.take(4).length == 4 &&
+                    !sharedCatalogueReleaseMatches(detail, media.year, hiMovies = false)
+                ) {
+                    return@attemptOrNull
+                }
+                val action = sharedExtractCinegoPlayersAction(detail, base) ?: return@attemptOrNull
                 val srvDoc = fetchDoc(action, watch)
-                for (item in srvDoc.select(".sv-item[data-id][data-srv]").take(3)) {
-                    val link = verifiedIndianPlayerUrl(item.attr("data-id")) ?: continue
-                    val label = item.attr("data-srv").trim().takeIf { it.length in 1..40 } ?: continue
-                    out += TvProviderCandidate("CineGo / $label", link, "$base/")
+                for (srv in sharedParseCinegoServers(srvDoc).take(3)) {
+                    out += TvProviderCandidate("CineGo / ${srv.server}", srv.url, "$base/")
                 }
             }
             out.distinctBy { it.embedUrl }
@@ -534,15 +597,8 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
     }
 
     private suspend fun followVoeRelay(initial: Document, referer: String): Document {
-        val from = runCatching { URI(initial.location()) }.getOrNull() ?: return initial
-        val fromHost = from.host?.lowercase()?.removePrefix("www.").orEmpty()
-        if (fromHost.isBlank()) return initial
-        val raw = Regex("window\\.location\\.href\\s*=\\s*['\"](https://[^'\"]+)['\"]")
-            .find(initial.html())?.groupValues?.get(1) ?: return initial
-        val to = runCatching { URI(raw) }.getOrNull() ?: return initial
-        val host = to.host?.lowercase().orEmpty()
-        if (to.scheme != "https" || to.userInfo != null || from.rawPath != to.rawPath || host.isBlank()) return initial
-        return fetchDoc(to.toString(), referer)
+        val target = extractSharedVoeRelayUrl(initial) ?: return initial
+        return fetchDoc(target, referer)
     }
 
     private suspend fun loadMiruroSitemap(): List<Pair<String, String>> {
@@ -586,34 +642,16 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
 
     private fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
 
-    private fun slugify(title: String): String =
-        Normalizer.normalize(title.lowercase(Locale.ROOT), Normalizer.Form.NFKD)
-            .replace(Regex("\\p{M}"), "")
-            .replace(Regex("[^a-z0-9]+"), "-")
-            .trim('-')
-
     private companion object {
         const val RAMOFLIX_BASE = "https://ramoflix.org"
         const val VIXSRC_BASE = "https://vixsrc.to"
         const val FILMO_BASE = "https://filmo.to"
+        const val SERIENSTREAM_BASE = "https://serienstream.to"
         const val ANIWORLD_BASE = "https://aniworld.to"
         const val MIRURO_BASE = "https://www.miruro.tv"
         const val HIMOVIES_BASE = "https://himovies.bz"
         const val CINEGO_BASE = "https://cinego.ws"
         const val TV_BROWSER_UA = TV_DIRECT_BROWSER_UA
-        val INDIAN_PLAYER_HOSTS = setOf(
-            "moviesapi.to", "megacloudx.net", "vidfast.vc", "vidfast.pro", "vixsrc.to",
-            "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "vidsrc.su", "vidlink.pro",
-            "primesrc.me", "player.vidlove.cc", "cinextream.cc", "ntwwju5fb.org",
-        )
-
-        fun verifiedIndianPlayerUrl(value: String): String? = runCatching {
-            val uri = URI(value)
-            value.takeIf {
-                uri.scheme == "https" && uri.userInfo == null &&
-                    uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") in INDIAN_PLAYER_HOSTS
-            }
-        }.getOrNull()
     }
 }
 
@@ -623,64 +661,19 @@ internal fun tvRamoflixEmbeds(
     season: Int,
     episode: Int,
 ): List<TvProviderCandidate> {
-    val series = media.type == TvMediaType.TV
-    val variable = if (series) "Episodes" else "Servers"
-    val script = page.getElementById(if (series) "episodes-js-extra" else "servers-js-extra")?.data()
-        ?: return emptyList()
-    val raw = Regex("""var\s+$variable\s*=\s*(\{.*?\})\s*;""", RegexOption.DOT_MATCHES_ALL)
-        .find(script)?.groupValues?.get(1) ?: return emptyList()
-    val config = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
-    if (config.optString(if (series) "tvid" else "id") != media.id.toString()) return emptyList()
-    val origin = URI(page.location())
+    val origin = runCatching { URI(page.location()) }.getOrNull() ?: return emptyList()
     if (origin.scheme != "https" || origin.host != "ramoflix.org" || origin.userInfo != null) return emptyList()
-    val seenUrls = mutableSetOf<String>()
-    fun priorityFor(host: String, key: String, name: String): Int = when {
-        key == "movieclub" || name.equals("111movies", true) -> 0
-        key == "vidlink" || name.equals("Videasy", true) || host.contains("vidy.st") -> 1
-        key == "superembed" || host.contains("vidfast") -> 2
-        key == "vidsrc2" || host.contains("vidzee") -> 3
-        key == "embedru" || host.contains("furniturebeast") -> 5
-        else -> 4
-    }
-    val fromButtons = page.select("#servers .server").mapNotNull { server ->
-        val name = server.text().trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-        val key: String
-        val link = if (series) {
-            val post = config.optString("post_id").takeIf { it.matches(Regex("[0-9]+")) } ?: return@mapNotNull null
-            key = server.attr("data-load-embed-host").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val encoded = URLEncoder.encode(key, "UTF-8")
-            "https://ramoflix.org/?player_tv=$post&s=$season&e=$episode&sv=$encoded&tv=true"
-        } else {
-            key = Regex("""loadServer\(\s*([A-Za-z0-9_]+)\s*\)""")
-                .find(server.attr("onclick"))?.groupValues?.get(1) ?: return@mapNotNull null
-            config.optString(key)
-        }
-        val normalizedLink = com.aliflix.app.player.normalizeNativeEmbedUrl(link)
-        val url = runCatching { URI(normalizedLink) }.getOrNull() ?: return@mapNotNull null
-        val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
-        if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||
-            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(normalizedLink)) {
-            return@mapNotNull null
-        }
-        priorityFor(host, key.lowercase(Locale.ROOT), name) to TvProviderCandidate("Ramoflix / $name", normalizedLink, page.location())
-    }
-    val fromConfig = if (series) emptyList() else listOf(
-        "superembed" to "VidFast",
-        "vidsrc2" to "VidZee",
-        "vidlink" to "Videasy",
-        "embedru" to "Vidsrc",
-        "movieclub" to "111movies",
-    ).mapNotNull { (key, fallbackName) ->
-        val link = com.aliflix.app.player.normalizeNativeEmbedUrl(config.optString(key))
-        val url = runCatching { URI(link) }.getOrNull() ?: return@mapNotNull null
-        val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
-        if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||
-            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(link)) {
-            return@mapNotNull null
-        }
-        priorityFor(host, key, fallbackName) to TvProviderCandidate("Ramoflix / $fallbackName", link, page.location())
-    }
-    return (fromButtons + fromConfig).sortedBy { it.first }.map { it.second }.distinctBy { it.embedUrl }
+    return sharedRamoflixPageEmbeds(
+        page = page,
+        tmdbId = media.id,
+        isTv = media.type == TvMediaType.TV,
+        season = season,
+        episode = episode,
+        fallbackBase = "https://ramoflix.org",
+        preferVidFastFirst = false,
+    ).map { (name, url) ->
+        TvProviderCandidate("Ramoflix / $name", url, page.location())
+    }.distinctBy { it.embedUrl }
 }
 
 internal fun TvMedia.isJapaneseAnimeTv(): Boolean =
@@ -692,144 +685,50 @@ internal fun TvMedia.isIndianTitle(): Boolean =
         "as", "bn", "bho", "gu", "hi", "kn", "kok", "ks", "mai", "ml", "mni", "mr", "ne", "or", "pa", "sa", "sd", "ta", "te", "ur",
     )
 
-internal fun normalizeText(value: String): String =
-    Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFKD)
-        .replace(Regex("\\p{M}"), "")
-        .replace(Regex("[^\\p{L}\\p{N}]"), "")
+internal fun normalizeText(value: String): String = normalizeCatalogueTitle(value)
 
-internal fun ownedUrl(raw: String, base: String, path: Regex): String? = runCatching {
-    val origin = URI(base)
-    val resolved = origin.resolve(raw)
-    resolved.takeIf {
-        it.scheme == "https" && it.host?.equals(origin.host, true) == true &&
-            it.userInfo == null && path.matches(it.path)
-    }?.toString()
-}.getOrNull()
+internal fun ownedUrl(raw: String, base: String, path: Regex): String? = ownedCatalogueUrl(raw, base, path)
 
-internal fun tvFilmoTitleMatches(page: Document, media: TvMedia, allowMissingYear: Boolean = false): Boolean {
-    val visible = normalizeText(page.selectFirst("h1")?.text().orEmpty())
-    if (visible.isBlank() || visible != normalizeText(media.title)) return false
-    val year = media.year.trim().take(4)
-    return if (year.length == 4 && year.all(Char::isDigit)) {
-        page.select(".ft-meta-label").any { it.text().trim() == year }
-    } else {
-        allowMissingYear
-    }
-}
+internal fun tvFilmoTitleMatches(page: Document, media: TvMedia, allowMissingYear: Boolean = false): Boolean =
+    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear)
 
-internal fun tvFilmoLinks(page: Document): List<TvDirectLink> = page.select(".provider-row").flatMap { row ->
-    val language = when (row.selectFirst(".provider-row__lang")?.text()?.lowercase(Locale.ROOT)) {
-        "english" -> "en"
-        "deutsch", "german" -> "de"
-        "español", "spanish" -> "es"
-        else -> return@flatMap emptyList()
-    }
-    row.select("[data-provider-chip][data-p]").mapNotNull { chip ->
-        val name = chip.selectFirst(".provider-chip__name")?.text().orEmpty()
-        val token = chip.attr("data-p").takeIf(String::isNotBlank) ?: return@mapNotNull null
-        if (name !in setOf("VOE", "Byse")) null else TvDirectLink(name, language, page.location(), token)
-    }
-}.distinctBy { "${it.language}:${it.server}:${it.token.take(12)}" }
+internal fun tvFilmoLinks(page: Document): List<TvDirectLink> =
+    sharedFilmoPlaybackLinks(page).map { TvDirectLink(it.server, it.language, it.url, it.token) }
+
+internal fun tvSerienstreamTitleMatches(page: Document, media: TvMedia): Boolean =
+    sharedSerienstreamTitleMatches(page, media.title, media.year, media.imdbId.ifBlank { null }, media.originalTitle)
 
 internal fun tvAniWorldSearchCandidates(page: Document, base: String): List<String> =
-    page.select("a.show-cover[href], .show-cover[href], a[href^=/anime/]").mapNotNull { anchor ->
-        ownedUrl(anchor.absUrl("href").ifBlank { anchor.attr("href") }, base, Regex("/anime/(?:stream/)?[^/]+"))
-    }.distinct()
+    sharedAniworldSearchCandidates(page, base)
 
-internal fun tvAniWorldTitleMatches(page: Document, media: TvMedia): Boolean {
-    val imdb = (page.select("a[data-imdb]").map { it.attr("data-imdb") } +
-        page.select("a[href*=imdb.com/title/]").mapNotNull { Regex("tt[0-9]+").find(it.attr("href"))?.value })
-        .filter { it.matches(Regex("tt[0-9]+")) }.distinct()
-    if (media.imdbId.isNotBlank() && imdb.isNotEmpty()) return media.imdbId in imdb
-    val title = page.selectFirst("h1") ?: return false
-    val matchesTitle = (listOf(title.text()) + title.attr("data-alternativeTitles").split(','))
-        .any { normalizeText(it) == normalizeText(media.title) }
-    val year = media.year.take(4)
-    return matchesTitle && (year.length != 4 || page.select("a[href*=/jahr/]").any { it.text().trim() == year })
-}
+internal fun tvAniWorldTitleMatches(page: Document, media: TvMedia): Boolean =
+    sharedAniworldTitleMatches(page, media.title, media.year, media.imdbId.ifBlank { null }, media.originalTitle)
 
-internal fun tvAniWorldLinks(page: Document): List<TvDirectLink> {
-    val supported = setOf("VOE", "Doodstream", "Filemoon", "Vidmoly")
-    val modern = page.select("#episode-links [data-play-url]").mapNotNull { button ->
-        val name = button.attr("data-provider-name").trim()
-        if (name !in supported) return@mapNotNull null
-        val audio = when (button.attr("data-track-key").lowercase(Locale.ROOT).trim()) {
-            "de" -> "de"
-            "ja+en" -> "ja-en"
-            "ja+de" -> "ja-de"
-            else -> when (button.attr("data-language-id").trim()) {
-                "1" -> "de"
-                "2" -> "ja-en"
-                "3" -> "ja-de"
-                else -> return@mapNotNull null
-            }
-        }
-        val url = ownedUrl(button.absUrl("data-play-url").ifBlank { button.attr("data-play-url") }, page.location(), Regex("/r"))
-            ?: return@mapNotNull null
-        TvDirectLink(name, audio, url)
-    }
-    if (modern.isNotEmpty()) return modern.distinctBy { "${it.language}:${it.server}" }.sortedBy { if (it.server.equals("VOE", true)) 0 else 1 }
-    return page.select(".hosterSiteVideo li[data-link-target]").mapNotNull { link ->
-        val name = link.selectFirst("h4")?.text().orEmpty()
-        val audio = when (link.attr("data-lang-key")) { "1" -> "de"; "2" -> "ja-en"; "3" -> "ja-de"; else -> return@mapNotNull null }
-        val url = ownedUrl(link.attr("data-link-target"), page.location(), Regex("/redirect/[0-9]+")) ?: return@mapNotNull null
-        if (name !in supported) null else TvDirectLink(name, audio, url)
-    }.distinctBy { "${it.language}:${it.server}" }
-}
+internal fun tvAniWorldLinks(page: Document): List<TvDirectLink> =
+    sharedAniworldPlaybackLinks(page).map { TvDirectLink(it.server, it.language, it.url, it.token) }
 
-internal fun tvFindIndianTitle(doc: Document, base: String, media: TvMedia, hiMovies: Boolean): String? {
-    val type = if (media.type == TvMediaType.MOVIE) "movie" else if (hiMovies) "tv" else "series"
-    val path = Regex("/$type/[^/]+/?")
-    val expected = normalizeText(media.title)
-    val year = media.year.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
-    val dates = if (hiMovies) ".fdi-item" else ".film-info .item"
-    return doc.select(if (hiMovies) ".flw-item" else ".item-film").mapNotNull { card ->
-        val anchor = card.selectFirst(".film-name a[href]") ?: return@mapNotNull null
-        if (normalizeText(anchor.text()) != expected) return@mapNotNull null
-        if (year != null) {
-            val years = card.select(dates).map { it.text().trim() }.filter { it.matches(Regex("(?:18|19|20)[0-9]{2}")) }
-            if (years.isNotEmpty() && year !in years) return@mapNotNull null
-        }
-        ownedUrl(anchor.attr("href"), base, path)
-    }.distinct().firstOrNull()
-}
+internal fun tvFindIndianTitle(
+    doc: Document,
+    base: String,
+    media: TvMedia,
+    hiMovies: Boolean,
+    allowMissingYear: Boolean = false,
+    maxYearDelta: Int = 0,
+): String? = sharedFindCatalogueTitle(
+    document = doc,
+    base = base,
+    title = media.title,
+    year = media.year,
+    runtimeMinutes = media.runtimeMinutes.takeIf { it > 0 },
+    isMovie = media.type == TvMediaType.MOVIE,
+    hiMovies = hiMovies,
+    allowMissingYear = allowMissingYear,
+    maxYearDelta = maxYearDelta,
+)
 
-internal fun tvHiMoviesNumberedId(doc: Document, selector: String, label: String, number: Int): String? {
-    val cue = Regex("^${Regex.escape(label)}\\s+([0-9]+)(?:\\s*:|\\s*$)", RegexOption.IGNORE_CASE)
-    return doc.select(selector).firstNotNullOfOrNull { item ->
-        val text = item.attr("title").ifBlank(item::text)
-        item.attr("data-id").takeIf {
-            cue.find(text)?.groupValues?.get(1)?.toIntOrNull() == number && it.matches(Regex("[A-Za-z0-9]{3,40}"))
-        }
-    }
-}
+internal fun tvHiMoviesNumberedId(doc: Document, selector: String, label: String, number: Int): String? =
+    sharedHiMoviesNumberedId(doc, selector, label, number)
 
 /** Decodes VOE's public JSON-in-script payload without executing remote JavaScript. */
-internal fun decodeTvVoeConfig(page: Document): JSONObject? {
-    val raw = page.select("script[type=application/json]").firstNotNullOfOrNull { script ->
-        val text = script.data().trim()
-        runCatching {
-            val arr = JSONArray(text)
-            if (arr.length() > 0) arr.optString(0).takeIf { it.length > 20 } else null
-        }.getOrNull()
-    } ?: return null
-    return runCatching {
-        val rot = buildString(raw.length) {
-            for (c in raw) {
-                append(
-                    when (c) {
-                        in 'A'..'Z' -> ('A'.code + (c.code - 'A'.code + 13) % 26).toChar()
-                        in 'a'..'z' -> ('a'.code + (c.code - 'a'.code + 13) % 26).toChar()
-                        else -> c
-                    },
-                )
-            }
-        }
-        val stripped = rot.replace(Regex("@\\$|\\^\\^|~@|%\\?|\\*~|!!|#&"), "")
-        val b1 = String(Base64.getDecoder().decode(stripped), Charsets.ISO_8859_1)
-        val shifted = buildString(b1.length) { for (c in b1) append((c.code - 3).toChar()) }
-        val reversed = shifted.reversed()
-        val jsonText = String(Base64.getDecoder().decode(reversed), Charsets.UTF_8)
-        JSONObject(jsonText)
-    }.getOrNull()
-}
+internal fun decodeTvVoeConfig(page: Document): JSONObject? =
+    runCatching { decodeSharedVoeConfig(page) }.getOrNull()
