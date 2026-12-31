@@ -29,13 +29,15 @@ enum class MobilePlaybackProvider(
     override val defaultBaseUrl: String,
 ) : PlaybackProvider {
     FLIXER("Flixer", "https://flixer.gd/"),
+    VIXSRC("VixSrc", "https://vixsrc.to/"),
+    PUNKFLIX("Punkflix", "https://punkflix.net/"),
     SERIENSTREAM("Serienstream", "https://serienstream.to/"),
     FILMO("Filmo", "https://filmo.to/"),
     ANIWORLD("AniWorld", "https://aniworld.to/"),
     ARROWTV("ArrowTV", "https://arrowtv.net/"),
     ATLANTIC("Atlantic", "https://atlantic.bz/"),
     SEVEN_MOVIES("7Movies", "https://7movies.la/"),
-    MOVY("Movy", "https://www.movy.sx/"),
+    MOVY("Movy", "https://www.movy.sc/"),
     HIMOVIES("HiMovies", "https://himovies.bz/"),
     CINEGO("CineGo", "https://cinego.ws/");
 
@@ -123,6 +125,8 @@ internal val PlaybackProvider.hasSourceEditions: Boolean get() = this in setOf(M
 
 internal fun mobileGeneralPlaybackProviders(): List<PlaybackProvider> = buildList {
     add(MobilePlaybackProvider.FLIXER)
+    add(MobilePlaybackProvider.VIXSRC)
+    add(MobilePlaybackProvider.PUNKFLIX)
     add(MobilePlaybackProvider.SERIENSTREAM)
     add(PlaybackProviderId.CINEJOY)
     add(PlaybackProviderId.MOVIEPIRE)
@@ -131,7 +135,16 @@ internal fun mobileGeneralPlaybackProviders(): List<PlaybackProvider> = buildLis
             provider.supportsGeneralPlayback && !provider.usesMoviepire && provider != PlaybackProviderId.CINEJOY
         },
     )
-    addAll(MobilePlaybackProvider.entries.filter { it.supportsGeneralPlayback && it !in setOf(MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.SERIENSTREAM) })
+    addAll(
+        MobilePlaybackProvider.entries.filter {
+            it.supportsGeneralPlayback && it !in setOf(
+                MobilePlaybackProvider.FLIXER,
+                MobilePlaybackProvider.VIXSRC,
+                MobilePlaybackProvider.PUNKFLIX,
+                MobilePlaybackProvider.SERIENSTREAM,
+            )
+        },
+    )
 }
 
 enum class SubtitleLanguage(
@@ -214,6 +227,12 @@ data class PlaybackSource(
         PlaybackProviderId.CINEJOY -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
             "/watch/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
         } else "/watch/movie/${media.id}"
+        MobilePlaybackProvider.VIXSRC -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
+            "/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
+        } else "/movie/${media.id}"
+        MobilePlaybackProvider.PUNKFLIX -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
+            "/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}.json"
+        } else "/movie/${media.id}.json"
         MobilePlaybackProvider.FLIXER -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
             "/watch/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
         } else "/watch/movie/${media.id}"
@@ -283,6 +302,8 @@ data class PlaybackPreferences(
         return when (provider) {
             PlaybackProviderId.CINEJOY -> PlaybackSource(PlaybackProviderId.CINEJOY)
             MobilePlaybackProvider.FLIXER -> PlaybackSource(MobilePlaybackProvider.FLIXER)
+            MobilePlaybackProvider.VIXSRC -> PlaybackSource(MobilePlaybackProvider.VIXSRC)
+            MobilePlaybackProvider.PUNKFLIX -> PlaybackSource(MobilePlaybackProvider.PUNKFLIX)
             MobilePlaybackProvider.SERIENSTREAM -> PlaybackSource(MobilePlaybackProvider.SERIENSTREAM)
             MobilePlaybackProvider.FILMO -> PlaybackSource(MobilePlaybackProvider.FILMO)
             MobilePlaybackProvider.ANIWORLD -> PlaybackSource(MobilePlaybackProvider.ANIWORLD)

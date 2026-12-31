@@ -207,5 +207,10 @@ internal fun normalizedAudioLanguage(value: String?): String = canonicalSubtitle
 
 internal fun supportedAudioLanguages(tracks: androidx.media3.common.Tracks): List<String> =
     tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
-        (0 until group.length).filter { group.isTrackSupported(it) }.map { normalizedAudioLanguage(group.getTrackFormat(it).language) }
+        (0 until group.length).filter { group.isTrackSupported(it) }.map { index ->
+            val format = group.getTrackFormat(index)
+            normalizedAudioLanguage(format.language).ifBlank {
+                normalizedAudioLanguage(format.label)
+            }
+        }
     }

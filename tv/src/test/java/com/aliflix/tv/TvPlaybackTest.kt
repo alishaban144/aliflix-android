@@ -131,7 +131,7 @@ class TvPlaybackTest {
         assertTrue(tvRamoflixEmbeds(page, title.copy(type = TvMediaType.MOVIE), 1, 2).isEmpty())
 
         val moviePage = Jsoup.parse("""
-            <script id="servers-js-extra">var Servers = {"id":"129","dead":"https://cinesrc.st/embed/movie/129","vidlink":"https://www.vidy.st/movie/129","movieclub":"https://embed.vidrift.net/embed/movie/129"};</script>
+            <script id="servers-js-extra">var Servers = {"id":"129","dead":"https://cinesrc.st/embed/movie/129","vidlink":"https://www.vidy.st/movie/129","superembed":"https://vidfast.pro/movie/129","movieclub":"https://embed.vidrift.net/embed/movie/129"};</script>
             <div id="servers">
               <button class="server" onclick="loadServer(dead)">Cinesrc</button>
               <button class="server" onclick="loadServer(vidlink)">Videasy</button>
@@ -139,7 +139,7 @@ class TvPlaybackTest {
             </div>
         """.trimIndent(), "https://ramoflix.org/spirited-away/")
         val movieMatches = tvRamoflixEmbeds(moviePage, TvMedia(129, TvMediaType.MOVIE, "Spirited Away"), 0, 0)
-        assertEquals(listOf("Ramoflix / 111movies", "Ramoflix / Videasy"), movieMatches.map { it.label })
+        assertEquals(listOf("Ramoflix / 111movies", "Ramoflix / Videasy", "Ramoflix / VidFast"), movieMatches.map { it.label })
     }
 
     @Test fun multiFileZipArchivePrefersExactOrNonHiAndRejectsUntaggedSeasonPack() {
@@ -221,8 +221,33 @@ class TvPlaybackTest {
             val url = candidate.embedUrl
             assertTrue(url, "tv/1396/2/3" in url || ("tv/1396" in url && "season=2&episode=3" in url))
         }
-        assertTrue(routes.any { it.embedUrl == "https://www.movy.sx/tv/1396/2/3?play=true" })
+        assertTrue(routes.any { it.embedUrl == "https://www.movy.sc/tv/1396/2/3?play=true" })
         assertTrue(tvRoutes(TvMedia(550, TvMediaType.MOVIE, "Fight Club"), 0, 0).all { "/movie/550" in it.embedUrl })
+    }
+
+    @Test fun providerCycleTrackerVisitsEveryFamilyOnceAndPreventsInfiniteRefresh() {
+        val tracker = TvProviderCycleTracker()
+        val key = "movie:14024"
+        assertEquals("CineJoy", tvProviderFamily("CineJoy / Light"))
+        assertEquals("Moviepire", tvProviderFamily("Moviepire / Mist"))
+        assertEquals("Flixer", tvProviderFamily("Flixer"))
+
+        val ex1 = tracker.nextManualExcludedFamilies(key, "Punkflix")
+        assertEquals(setOf("Punkflix"), ex1)
+        val ex2 = tracker.nextManualExcludedFamilies(key, "CineJoy / Light")
+        assertEquals(setOf("Punkflix", "CineJoy"), ex2)
+        val ex3 = tracker.nextManualExcludedFamilies(key, "Moviepire / Mist")
+        assertEquals(setOf("Punkflix", "CineJoy", "Moviepire"), ex3)
+        assertTrue(tracker.canWrapAround(key, "Moviepire / Mist"))
+
+        val wrapped = tracker.wrapAroundForManualSwitch(key, "Moviepire / Mist")
+        assertEquals(setOf("Moviepire"), wrapped)
+
+        // Stage-2 same-provider refresh fires at most once per label for a given title.
+        assertTrue(tracker.consumeSameProviderRefresh(key, "Flixer"))
+        assertFalse(tracker.consumeSameProviderRefresh(key, "Flixer"))
+        // Switching title resets state automatically.
+        assertTrue(tracker.consumeSameProviderRefresh("movie:550", "Flixer"))
     }
 
     @Test fun rejectsCaptionsPreviewsAndNonMedia() {

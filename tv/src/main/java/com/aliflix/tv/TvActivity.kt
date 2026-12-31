@@ -43,6 +43,8 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.size.Precision
 import com.aliflix.tv.data.*
+import com.aliflix.tv.playback.TvProviderCycleTracker
+import com.aliflix.tv.playback.tvProviderFamily
 import com.aliflix.tv.playback.TvStandaloneSubtitleSync
 import com.aliflix.tv.playback.TvSubtitleSyncStore
 import com.aliflix.tv.playback.TvStreamResolver
@@ -123,6 +125,7 @@ class TvActivity : ComponentActivity() {
     private lateinit var famelackRepository: com.aliflix.tvlink.livetv.FamelackRepository
     private lateinit var catalog: TvCatalogClient
     private val replay = TvReplayCache(SystemClock::elapsedRealtime)
+    private val providerCycle = TvProviderCycleTracker()
     private var activeStreamEntry: Pair<TvPlaybackKey, Pair<String, TvStream>>? = null
     private var warmup: Warmup? = null
     @Volatile private var resolverCreated = false
@@ -265,7 +268,7 @@ class TvActivity : ComponentActivity() {
     private var allSubtitleOptions = emptyList<TvSubtitleOption>()
     private var loadingSubtitles by mutableStateOf(false)
     private var hideControlsRunnable: Runnable? = null
-    internal lateinit var sources: (TvMedia, Int, Int, String?, Boolean, Set<String>) -> Flow<Pair<String, TvStream>>
+    internal lateinit var sources: (TvMedia, Int, Int, String?, Boolean, Set<String>, Set<String>) -> Flow<Pair<String, TvStream>>
     private var recover: (() -> Unit)? = null
     private var played = false
     private var playedState by mutableStateOf(false)
@@ -383,8 +386,8 @@ class TvActivity : ComponentActivity() {
         liveTvFavoritesStore = com.aliflix.tvlink.livetv.LiveTvFavoritesStore.get(applicationContext)
         famelackRepository = com.aliflix.tvlink.livetv.FamelackRepository(applicationContext)
         catalog = TvCatalogClient(this)
-        sources = { media, s, e, preferred, lowQuality, excluded ->
-            streamResolver.candidates(media, s, e, preferred, lowQuality, excluded) { item ->
+        sources = { media, s, e, preferred, lowQuality, excluded, excludedFamilies ->
+            streamResolver.candidates(media, s, e, preferred, lowQuality, excluded, excludedFamilies) { item ->
                 val detail = attemptOrNull { catalog.details(item, includeSeasons = false) }
                 if (detail != null) item.enrichWith(detail.media).copy(imdbId = item.imdbId.ifBlank { detail.imdbId }) else item
             }
@@ -1297,7 +1300,7 @@ class TvActivity : ComponentActivity() {
         val candidates = kotlinx.coroutines.flow.flow {
             // Moving focus across a row should not start a search for each card.
             withTimeoutOrNull(550L) { playNow.await() }
-            emitAll(sources(media, season, episode, prefs.preferredProvider, prefs.lowQuality, emptySet()))
+            emitAll(sources(media, season, episode, prefs.preferredProvider, prefs.lowQuality, emptySet(), emptySet()))
         }.buffer(1).produceIn(scope)
         val pending = Warmup(key, candidates, playNow)
         warmup = pending
@@ -1315,7 +1318,24 @@ class TvActivity : ComponentActivity() {
     }
 
     private fun switchToNextSource() {
-        recoverPlayback()
+        val media = activeMedia ?: run { recoverPlayback(); return }
+        val currentEntry = activeStreamEntry?.second
+        val currentLabel = currentEntry?.first
+        val currentPos = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs
+        val contentKey = if (media.type == TvMediaType.TV) "${media.key}:s$activeSeason:e$activeEpisodeNumber" else media.key
+        replay.clear()
+        activeStreamEntry = null
+        val excludedFamilies = providerCycle.nextManualExcludedFamilies(contentKey, currentLabel)
+        val epTitle = activeEpisodes.find { it.season == activeSeason && it.number == activeEpisodeNumber }?.title.orEmpty()
+        android.util.Log.i("AliflixTV", "manual_switch_source from=$currentLabel excludedFamilies=$excludedFamilies pos=$currentPos")
+        startStandaloneMedia(
+            media, activeSeason, activeEpisodeNumber, epTitle, activeEpisodes,
+            failed = emptySet(),
+            excludedFamilies = excludedFamilies,
+            manualSwitch = true,
+            rollbackStream = currentEntry,
+            recoveryPosition = currentPos,
+        )
     }
 
     internal fun startStandaloneMedia(
@@ -1326,6 +1346,10 @@ class TvActivity : ComponentActivity() {
         episodeList: List<TvEpisode> = emptyList(),
         restart: Boolean = false,
         failed: Set<String> = emptySet(),
+        excludedFamilies: Set<String> = emptySet(),
+        manualSwitch: Boolean = false,
+        manualWrapped: Boolean = false,
+        rollbackStream: Pair<String, TvStream>? = null,
         recoveryPosition: Long? = null,
     ) {
         val started = SystemClock.elapsedRealtime()
@@ -1335,6 +1359,8 @@ class TvActivity : ComponentActivity() {
         } else libraryStore.progressFor(media)
         val s = if (series) (season.takeIf { it > 0 } ?: saved?.season ?: 1).coerceAtLeast(1) else 0
         val e = if (series) (episode.takeIf { it > 0 } ?: saved?.episode ?: 1).coerceAtLeast(1) else 0
+        val contentKey = if (series) "${media.key}:s$s:e$e" else media.key
+        providerCycle.ensureOwner(contentKey)
         val resume = recoveryPosition ?: saved?.takeIf { !restart && it.canResume() }?.positionMs ?: 0L
         val prefs = libraryStore.state.value.preferences
         val title = if (series) "${media.title} · ${episodeTitle.ifBlank { "S$s E$e" }}" else media.title
@@ -1345,8 +1371,8 @@ class TvActivity : ComponentActivity() {
         positionMs = resume
         lastPlayRequest = { startStandaloneMedia(media, s, e, episodeTitle, activeEpisodes, restart, recoveryPosition = recoveryPosition) }
         val key = TvPlaybackKey(media.key, s, e, prefs.lowQuality)
-        val cached = replay.take(key)?.takeUnless { it.first in failed }
-        val warmed = warmup?.takeIf { it.key == key && failed.isEmpty() }
+        val cached = replay.take(key)?.takeUnless { it.first in failed || tvProviderFamily(it.first) in excludedFamilies || manualSwitch }
+        val warmed = warmup?.takeIf { it.key == key && failed.isEmpty() && excludedFamilies.isEmpty() && !manualSwitch }
         if (warmed == null) cancelWarmup() else {
             warmup = null
             warmed.playNow.complete(Unit)
@@ -1358,7 +1384,7 @@ class TvActivity : ComponentActivity() {
                 withTimeoutOrNull(65_000L) {
                     // Start fresh discovery even on replay. A stale signed URL must never
                     // prevent another server, including a fresh URL from the same server.
-                    val candidates = warmed?.candidates ?: sources(media, s, e, prefs.preferredProvider, prefs.lowQuality, failed)
+                    val candidates = warmed?.candidates ?: sources(media, s, e, prefs.preferredProvider, prefs.lowQuality, failed, excludedFamilies)
                         .buffer(2).produceIn(this)
                     try {
                         var next = cached
@@ -1367,6 +1393,7 @@ class TvActivity : ComponentActivity() {
                             next = null
                             val (label, stream) = source
                             if (!tried.add(stream) && source !== cached) continue
+                            if (manualSwitch && rollbackStream != null && stream.url == rollbackStream.second.url) continue
                             val payload = TvPlayback(
                                 stream = stream, title = title, positionMs = resume,
                                 speed = prefs.playbackSpeed, lowQuality = prefs.lowQuality, boostAudio = prefs.boostAudio,
@@ -1410,7 +1437,40 @@ class TvActivity : ComponentActivity() {
             }
             ensureActive()
             if (winner == null) {
-                if (failed.isNotEmpty()) {
+                if (manualSwitch && !manualWrapped && providerCycle.canWrapAround(contentKey, rollbackStream?.first)) {
+                    val wrapExcluded = providerCycle.wrapAroundForManualSwitch(contentKey, rollbackStream?.first)
+                    android.util.Log.i("AliflixTV", "manual_switch_wrap excluded=$wrapExcluded pos=$resume")
+                    startStandaloneMedia(
+                        media, s, e, episodeTitle, activeEpisodes,
+                        failed = emptySet(),
+                        excludedFamilies = wrapExcluded,
+                        manualSwitch = true,
+                        manualWrapped = true,
+                        rollbackStream = rollbackStream,
+                        recoveryPosition = resume,
+                    )
+                } else if (manualSwitch && rollbackStream != null) {
+                    val restorePayload = TvPlayback(
+                        stream = rollbackStream.second, title = title, positionMs = resume,
+                        speed = prefs.playbackSpeed, lowQuality = prefs.lowQuality, boostAudio = prefs.boostAudio,
+                        subtitleSize = prefs.subtitleSize, subtitleOpacity = prefs.subtitleOpacity,
+                        subtitleOffset = 0,
+                        subtitleLanguage = prefs.subtitleLanguage, originalLanguage = media.originalLanguage,
+                        tmdbId = media.id, mediaType = media.type.route, season = s, episode = e,
+                    )
+                    val minutes = if (series) activeEpisodes.find { it.season == s && it.number == e }?.runtimeMinutes ?: 0
+                    else media.runtimeMinutes
+                    val restoredOk = attemptOrNull {
+                        engine.prepare(restorePayload, minutes, 12_000L, autoPlay = foreground)
+                    } == true
+                    if (restoredOk) {
+                        currentPlayback = restorePayload
+                        activeStreamEntry = key to rollbackStream
+                        providerCycle.markPlaying(contentKey, rollbackStream.first)
+                        startReadyPlayer()
+                        startCaptions(restorePayload, fromPhone = false)
+                    } else failPlayback()
+                } else if (!manualSwitch && failed.isNotEmpty()) {
                     // Reacquire signed URLs after a midstream failure, even if the
                     // failed provider was the only one with a copy.
                     startStandaloneMedia(media, s, e, episodeTitle, activeEpisodes, recoveryPosition = resume)
@@ -1427,15 +1487,14 @@ class TvActivity : ComponentActivity() {
             val streamHost = runCatching { android.net.Uri.parse(winner.second.url).host }.getOrNull()
             android.util.Log.i("AliflixTV", "${media.key} S$s E$e winner=${winner.first} host=$streamHost firstFrameMs=$elapsed replay=${winner === cached} audio=[$audioDesc] text=[$textDesc]")
             streamResolver.record(winner.first, true, elapsed, titleKey = media.key)
+            providerCycle.markPlaying(contentKey, winner.first)
             activeStreamEntry = key to winner
             replay.remember(key, winner)
-            var sameProviderRefreshed = false
             recover = {
                 replay.clear()
                 activeStreamEntry = null
                 val position = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs
-                if (!sameProviderRefreshed && failed.isEmpty()) {
-                    sameProviderRefreshed = true
+                if (providerCycle.consumeSameProviderRefresh(contentKey, winner.first)) {
                     android.util.Log.i("AliflixTV", "recover_stage2_refresh provider=${winner.first} pos=$position")
                     startStandaloneMedia(
                         media, s, e, episodeTitle, activeEpisodes,

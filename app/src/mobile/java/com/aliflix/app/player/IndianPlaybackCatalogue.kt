@@ -16,7 +16,8 @@ import java.util.Locale
 internal object IndianPlaybackCatalogue {
     private val playerHosts = setOf(
         "moviesapi.to", "megacloudx.net", "vidfast.vc", "vidfast.pro", "vixsrc.to",
-        "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "primesrc.me", "player.vidlove.cc",
+        "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "vidsrc.su", "vidlink.pro",
+        "primesrc.me", "player.vidlove.cc", "cinextream.cc", "ntwwju5fb.org",
     )
     private val hiMoviesId = Regex("[A-Za-z0-9]{3,40}")
     private val yearPattern = Regex("(?:18|19|20)[0-9]{2}")
@@ -99,7 +100,7 @@ internal object IndianPlaybackCatalogue {
                 return@mapNotNull null
             }
             sameSite(anchor.attr("href"), base, allowedPath)
-        }.distinct().singleOrNull()
+        }.distinct().firstOrNull()
     }
 
     internal fun releaseMatches(document: Document, media: Media, hiMovies: Boolean): Boolean {

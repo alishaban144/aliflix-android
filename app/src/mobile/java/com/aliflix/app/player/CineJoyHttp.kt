@@ -16,11 +16,16 @@ internal object CineJoyHttp {
     suspend fun request(url: String, userAgent: String, body: ByteArray? = null, json: Boolean = false): ByteArray =
         suspendCancellableCoroutine { continuation ->
             val config = NetworkPlaybackProfile.current()
+            val isEncDec = url.startsWith("https://enc-dec.app/")
             val startedNs = System.nanoTime()
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = if (body == null) "GET" else "POST"
-                connectTimeout = config.httpConnectTimeoutMs
-                readTimeout = config.httpReadTimeoutMs.coerceAtLeast(8_000)
+                connectTimeout = if (isEncDec) config.httpConnectTimeoutMs.coerceAtMost(5_000) else config.httpConnectTimeoutMs
+                readTimeout = if (isEncDec) {
+                    if (config.tier == NetworkTier.SLOW) 8_000 else 5_500
+                } else {
+                    config.httpReadTimeoutMs.coerceAtLeast(8_000)
+                }
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Origin", CineJoyNativeCatalog.REFERER.trimEnd('/'))
                 setRequestProperty("Referer", CineJoyNativeCatalog.REFERER)

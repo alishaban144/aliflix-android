@@ -45,15 +45,7 @@ internal object StartupStreamCache {
     fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         if (request.isLocalMedia) return DefaultDataSource.Factory(context)
         val config = NetworkPlaybackProfile.current(context)
-        val referer = request.referer.trim()
-        val origin = referer.takeIf { it.isNotEmpty() }?.let { ref ->
-            runCatching { java.net.URI(ref) }.getOrNull()?.takeIf { !it.scheme.isNullOrBlank() && !it.rawAuthority.isNullOrBlank() }
-                ?.let { "${it.scheme}://${it.rawAuthority}" }
-        }
-        val headers = buildMap {
-            if (referer.isNotEmpty()) put("Referer", referer)
-            if (origin != null) put("Origin", origin)
-        }
+        val headers = PlaybackNavigationPolicy.streamRequestHeaders(request.url, request.referer)
         val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
             .setConnectTimeoutMs(config.httpConnectTimeoutMs).setReadTimeoutMs(config.httpReadTimeoutMs)
             .setAllowCrossProtocolRedirects(true)
@@ -71,9 +63,12 @@ internal object StartupStreamCache {
             if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyAudioPlaylistDataSource(source, request.url, fragments) else source
         }
         val upstream = factory(context, DefaultDataSource.Factory(context, playlists))
+        val isPunkflix = request.referer == PUNKFLIX_REFERER || request.url.contains("punkflix.net", ignoreCase = true)
         return androidx.media3.datasource.DataSource.Factory {
-            val source = HlsPlaylistCompatDataSource(upstream.createDataSource())
-            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(source, request.url, request.preferredVideoWidth, request.preferredVideoHeight, adaptiveVideo) else source
+            val cached = CachedPlaylistDataSource(upstream.createDataSource(), InMemoryManifestCache.shared)
+            val compat = HlsPlaylistCompatDataSource(cached)
+            val sanitized = if (isPunkflix) PunkflixPlaylistSanitizerDataSource(compat) else compat
+            if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyManifestDataSource(sanitized, request.url, request.preferredVideoWidth, request.preferredVideoHeight, adaptiveVideo) else sanitized
         }
     }
 
@@ -97,7 +92,7 @@ internal object StartupStreamCache {
                 val bandwidthMeter = bandwidthMeter(context)
                 val player = ExoPlayer.Builder(context.applicationContext)
                     .setBandwidthMeter(bandwidthMeter)
-                    .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request.referer == CineJoyNativeCatalog.REFERER }))
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(media).setLoadErrorHandlingPolicy(UniversalLoadErrorPolicy()))
                     .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(
                         // Sparse video keyframes can lie beyond a tiny seek buffer.
                         // Keep the fast READY threshold, but permit two HLS segments
@@ -143,14 +138,16 @@ internal object StartupStreamCache {
                     check(audioGroups.any { it.isSelected } || !expectsAudio && audioGroups.isEmpty()) { "No playable audio" }
                     if (requireAudioLanguage) {
                         val labels = supportedAudioLanguages(player.currentTracks)
-                        check(audioLanguage in labels || labels == listOf("")) { "Requested soundtrack unavailable" }
+                        check(audioLanguage in labels || labels.isEmpty() || labels.all { it.isBlank() }) {
+                            "Requested soundtrack unavailable"
+                        }
                     }
                     while (requireVideoFrame && !renderedFrame) {
                         player.playerError?.let { throw it }
                         delay(50)
                     }
                 } catch (error: Exception) {
-                    if (com.aliflix.app.BuildConfig.DEBUG) android.util.Log.w("AliflixStartup", "${error.javaClass.simpleName}: state=${player.playbackState}, position=${player.currentPosition}, buffered=${player.bufferedPosition}, duration=${player.duration}, tracks=${player.currentTracks.groups.size}, error=${player.playerError?.errorCodeName}")
+                    if (com.aliflix.app.BuildConfig.DEBUG) android.util.Log.w("AliflixStartup", "${error.javaClass.simpleName}: state=${player.playbackState}, position=${player.currentPosition}, buffered=${player.bufferedPosition}, duration=${player.duration}, tracks=${player.currentTracks.groups.size}, error=${player.playerError?.errorCodeName}, url=${request.url.take(140)}, mime=${request.mimeType}, ref=${request.referer.take(80)}")
                     throw error
                 } finally {
                     player.release()

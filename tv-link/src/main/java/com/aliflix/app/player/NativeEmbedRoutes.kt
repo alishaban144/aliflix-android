@@ -6,27 +6,29 @@ fun nativeEmbedRoutes(family: EmbedFamily, route: String, entryUrl: String?): Li
     if (family == EmbedFamily.ARROW) {
         return listOf(
             "Cinezo" to "https://player.cinezo.live/embed/$route",
+            "VidRift" to "https://embed.vidrift.net/embed/$route",
             "VidCine" to "https://player.vidcine.net/embed/$route",
-            "VidQueen" to "https://vidqueen.st/embed/$route",
+            "VidLink" to "https://vidlink.pro/$route",
             "Direct" to checkNotNull(entryUrl),
         )
     }
     if (family == EmbedFamily.SEVEN) {
         return listOf(
-            "Direct" to checkNotNull(entryUrl),
-            "Cinezo" to "https://player.cinezo.live/embed/$route?autoplay=true",
             "Atlantic" to "https://atlantic.st/embed/$route",
-            "VidQueen" to "https://player.vidqueen.st/embed/$route",
-            "Streamrip" to "https://streamrip.fun/$route",
+            "Cinezo" to "https://player.cinezo.live/embed/$route?autoplay=true",
+            "VidLink" to "https://vidlink.pro/$route",
+            "2Embed" to "https://www.2embed.stream/embed/$route",
+            "Direct" to checkNotNull(entryUrl),
         )
     }
     return listOf(
-        "Vid" to "https://embed.wplay.me/embed/$route",
         "Mist" to "https://play.xpass.top/e/$route",
-        "Mistify" to "https://vaplayer.ru/embed/$route",
         "Peach" to "https://peachify.net/embed/$route",
-        "Cine" to "https://cinesrc.st/embed/$route",
-        "Nero" to "https://vidfast.pro/$route",
+        "Nero" to "https://vidfast.vc/$route",
+        "VidLink" to "https://vidlink.pro/$route",
+        "Mistify" to "https://vaplayer.ru/embed/$route",
+        "VidZee" to "https://player.vidzee.wtf/embed/$route",
+        "2Embed" to "https://www.2embed.stream/embed/$route",
     )
 }
 
@@ -51,7 +53,7 @@ fun nativePreparationScript(): String = """
       const clicked = new WeakMap();
       const host = location.hostname;
       const isHost = name => host === name || host.endsWith('.' + name);
-      const selectors = ['.vjs-big-play-button', '.vjs-poster', '.jw-icon-display', '.jw-display-icon-container', '.plyr__control--overlaid', '#play', '.play-btn', '[data-play]', 'button[aria-label="Play"]', 'button[title="Play Video"]'];
+      const selectors = ['#bigPlay', '.jw-bigplay', '#pl_but', '#play_button', '.vjs-big-play-button', '.vjs-poster', '.jw-icon-display', '.jw-display-icon-container', '.plyr__control--overlaid', '#play', '.play-btn', '[data-play]', 'button[aria-label="Play"]', 'button[title="Play Video"]'];
       // Flix has an idle cover before mounting its video; other controls toggle playback.
       if (isHost('vidbolt.xyz')) selectors.unshift('.embed-idle__play-btn');
       // Peach uses an icon-only overlay with no accessible label; target that play cover only.

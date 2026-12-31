@@ -49,16 +49,9 @@ internal class PlayerTalkVideo(private val context: Context) {
             try { withTimeoutOrNull(12_000) {
                 val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
                     .setConnectTimeoutMs(4000).setReadTimeoutMs(4000)
-                    .setDefaultRequestProperties(buildMap {
-                        if (request.referer.isNotBlank()) {
-                            put("Referer", request.referer)
-                            runCatching { java.net.URI(request.referer) }.getOrNull()?.let { origin ->
-                                if (origin.scheme != null && origin.rawAuthority != null) {
-                                    put("Origin", "${origin.scheme}://${origin.rawAuthority}")
-                                }
-                            }
-                        }
-                    })
+                    .setDefaultRequestProperties(
+                        PlaybackNavigationPolicy.streamRequestHeaders(request.url, request.referer),
+                    )
                 val item = MediaItem.Builder().setUri(request.url)
                     .setMimeType(request.mimeType.takeIf { it.isNotBlank() })
                     .build()

@@ -108,9 +108,9 @@ internal class CastStreamRelay(
                     connectTimeout = 15_000; readTimeout = 30_000
                     requestMethod = if (head) "HEAD" else "GET"
                     setRequestProperty("User-Agent", request.userAgent)
-                    setRequestProperty("Referer", request.referer)
-                    val origin = URI(request.referer)
-                    setRequestProperty("Origin", "${origin.scheme}://${origin.rawAuthority}")
+                    PlaybackNavigationPolicy.streamRequestHeaders(url, request.referer).forEach { (k, v) ->
+                        setRequestProperty(k, v)
+                    }
                     setRequestProperty("Accept-Encoding", "identity")
                     if (URI(url).host == URI(request.url).host && request.cookie.isNotBlank()) setRequestProperty("Cookie", request.cookie)
                     headers["range"]?.takeIf { it.matches(Regex("bytes=\\d*-\\d*(,\\d*-\\d*)*")) }?.let { setRequestProperty("Range", it) }

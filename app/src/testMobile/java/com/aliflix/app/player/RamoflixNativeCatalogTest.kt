@@ -15,10 +15,19 @@ class RamoflixNativeCatalogTest {
 
     @Test fun moviesUseOnlyAdvertisedServersForTheExactTmdbIdentity() {
         val embeds = fmoviePageEmbeds(Jsoup.parse(movieHtml), movie)
-        assertEquals(listOf("Vidsrc", "Videasy"), embeds.map { it.first })
-        assertEquals("https://soap2night.cc/embed/movie/tt0137523", embeds.first().second)
+        assertEquals(listOf("Videasy", "Vidsrc"), embeds.map { it.first })
+        assertEquals("https://player.videasy.to/movie/550", embeds.first().second)
+        assertEquals("https://soap2night.cc/embed/movie/tt0137523", embeds[1].second)
         assertTrue(fmoviePageEmbeds(Jsoup.parse(movieHtml), movie.copy(media = movie.media.copy(id = 551))).isEmpty())
         assertTrue(fmoviePageEmbeds(Jsoup.parse(movieHtml), tv.copy(media = tv.media.copy(id = 550))).isEmpty())
+
+        // Also expose hidden working keys (`superembed` / `vidsrc2`) and exclude dead `cinesrc.st`.
+        val extraHtml = """<script id="servers-js-extra">var Servers = {"id":"14024","embedru":"https://furniturebeast.nl/embed/movie/tt0361696","superembed":"https://vidfast.pro/movie/14024","vidsrc2":"https://player.vidzee.wtf/embed/movie/tt0361696","vidsrc":"https://cinesrc.st/embed/movie/14024"};</script>
+            <section id="servers"><li class="server" onclick="loadServer(embedru)">Vidsrc</li><li class="server" onclick="loadServer(vidsrc)">Cinesrc</li></section>"""
+        val ryv = movie.copy(media = Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004"))
+        val extra = fmoviePageEmbeds(Jsoup.parse(extraHtml), ryv)
+        assertEquals(listOf("VidFast", "VidZee", "Vidsrc"), extra.map { it.first })
+        assertFalse(extra.any { it.second.contains("cinesrc.st") })
     }
 
     @Test fun exactEpisodeOverridesTheSitesDefaultAndPreservesTheConfiguredMirror() {

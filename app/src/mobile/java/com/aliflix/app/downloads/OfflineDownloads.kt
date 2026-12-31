@@ -248,15 +248,7 @@ internal class DownloadStorageException : IOException("Download storage limit re
 internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Factory {
     val config = NetworkPlaybackProfile.current()
     val referer = request.referer.trim()
-    val headers = buildMap {
-        if (referer.isNotBlank()) {
-            put("Referer", referer)
-            val uri = Uri.parse(referer)
-            if (!uri.scheme.isNullOrBlank() && !uri.authority.isNullOrBlank()) {
-                put("Origin", "${uri.scheme}://${uri.authority}")
-            }
-        }
-    }
+    val headers = PlaybackNavigationPolicy.streamRequestHeaders(request.url, referer)
     val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
         .setConnectTimeoutMs(config.httpConnectTimeoutMs.coerceAtLeast(10_000))
         .setReadTimeoutMs(config.httpReadTimeoutMs.coerceAtLeast(15_000))
@@ -267,7 +259,11 @@ internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Fac
         request.resolveStreamSpec(spec)
     }
     val compat = DataSource.Factory {
-        HlsPlaylistCompatDataSource(scoped.createDataSource())
+        val cached = CachedPlaylistDataSource(scoped.createDataSource(), InMemoryManifestCache.shared)
+        val hlsCompat = HlsPlaylistCompatDataSource(cached)
+        if (referer == PUNKFLIX_REFERER || request.url.contains("punkflix.net", ignoreCase = true)) {
+            PunkflixPlaylistSanitizerDataSource(hlsCompat)
+        } else hlsCompat
     }
     if (referer != CineJoyNativeCatalog.REFERER) return compat
     val fragments = DataSource.Factory {

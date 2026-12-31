@@ -37,11 +37,12 @@ class ArrowTvAndAtlanticProviderTest {
         assertEquals("https://arrowtv.net/watch/tv/1396?season=1&episode=1", arrowDefaultTv.entryUrl)
 
         val arrowEmbeds = preferredNativeEmbeds(arrowTv)
-        assertEquals(listOf("Cinezo", "VidCine", "VidQueen", "Direct"), arrowEmbeds.map { it.first })
+        assertEquals(listOf("Cinezo", "VidRift", "VidCine", "VidLink", "Direct"), arrowEmbeds.map { it.first })
         assertEquals("https://player.cinezo.live/embed/tv/1396/2/3", arrowEmbeds[0].second)
-        assertEquals("https://player.vidcine.net/embed/tv/1396/2/3", arrowEmbeds[1].second)
-        assertEquals("https://vidqueen.st/embed/tv/1396/2/3", arrowEmbeds[2].second)
-        assertEquals(arrowTv.entryUrl, arrowEmbeds[3].second)
+        assertEquals("https://embed.vidrift.net/embed/tv/1396/2/3", arrowEmbeds[1].second)
+        assertEquals("https://player.vidcine.net/embed/tv/1396/2/3", arrowEmbeds[2].second)
+        assertEquals("https://vidlink.pro/tv/1396/2/3", arrowEmbeds[3].second)
+        assertEquals(arrowTv.entryUrl, arrowEmbeds[4].second)
 
         val atlanticMovie = PlaybackSelection(movie, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC))
         val atlanticTv = PlaybackSelection(series, seasonNumber = 2, episodeNumber = 3, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC))

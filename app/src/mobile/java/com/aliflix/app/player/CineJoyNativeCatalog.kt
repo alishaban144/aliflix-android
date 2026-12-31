@@ -26,6 +26,9 @@ import java.net.URLEncoder
  * catalogue servers and handing off the master fixes both, for CineJoy and as the
  * reference for every other source.
  */
+internal class CineJoyApiUnavailableException(cause: Throwable? = null) :
+    Exception("CineJoy API unavailable", cause)
+
 internal object CineJoyNativeCatalog {
     const val ENTRY_BASE = "https://cinejoy.pk/"
     const val API_BASE = "https://api.wing.st"
@@ -34,6 +37,47 @@ internal object CineJoyNativeCatalog {
     const val REFERER = "https://cinejoy.pk/"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+
+    private const val ENC_DEC_COOLDOWN_MS = 90_000L
+    private val encDecLock = Any()
+    private var encDecConsecutiveFailures = 0
+    private var encDecOpenUntilMs = 0L
+
+    private fun isEncDecCircuitOpen(): Boolean = synchronized(encDecLock) {
+        val now = System.currentTimeMillis()
+        if (encDecOpenUntilMs > now) true else {
+            if (encDecOpenUntilMs > 0L) {
+                encDecOpenUntilMs = 0L
+                encDecConsecutiveFailures = 0
+            }
+            false
+        }
+    }
+
+    private fun recordEncDecSuccess() = synchronized(encDecLock) {
+        encDecConsecutiveFailures = 0
+        encDecOpenUntilMs = 0L
+    }
+
+    private fun recordEncDecFailure(error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) return
+        val isOutage = error is java.net.SocketTimeoutException ||
+            error is kotlinx.coroutines.TimeoutCancellationException ||
+            error is java.io.IOException ||
+            error.message.orEmpty().contains(Regex("HTTP\\s+5\\d\\d"))
+        if (!isOutage) return
+        synchronized(encDecLock) {
+            encDecConsecutiveFailures++
+            if (encDecConsecutiveFailures >= 2) {
+                encDecOpenUntilMs = System.currentTimeMillis() + ENC_DEC_COOLDOWN_MS
+            }
+        }
+    }
+
+    internal fun resetCircuitBreaker() = synchronized(encDecLock) {
+        encDecConsecutiveFailures = 0
+        encDecOpenUntilMs = 0L
+    }
 
     /** Live order from /servers; used when the catalogue is unreachable. */
     val FALLBACK_SERVERS = listOf("Light", "Lisbon", "Nebula", "Sirius", "Polaris")
@@ -178,8 +222,15 @@ internal object CineJoyNativeCatalog {
         userAgent: String,
     ): List<Playlist> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        if (isEncDecCircuitOpen()) throw CineJoyApiUnavailableException()
         val inner = innerUrl(selection, server)
-        val encPayload = httpGet("$ENC_ENDPOINT?url=${encode(inner)}", userAgent)
+        val encPayload = try {
+            httpGet("$ENC_ENDPOINT?url=${encode(inner)}", userAgent)
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            recordEncDecFailure(error)
+            throw CineJoyApiUnavailableException(error)
+        }
         val enc = JSONObject(encPayload)
         check(enc.optInt("status") == 200) { enc.optString("error").takeIf { it.isNotBlank() } ?: "CineJoy encrypt failed" }
         val result = enc.getJSONObject("result")
@@ -189,10 +240,17 @@ internal object CineJoyNativeCatalog {
         val encrypted = httpPostBytes("$API_BASE/g", raw, userAgent, json = false)
         val decBody = JSONObject().put("text", base64UrlEncode(encrypted)).put("state", state).toString()
             .toByteArray(Charsets.UTF_8)
-        val decPayload = httpPostBytes(DEC_ENDPOINT, decBody, userAgent, json = true)
-            .toString(Charsets.UTF_8)
+        val decPayload = try {
+            httpPostBytes(DEC_ENDPOINT, decBody, userAgent, json = true)
+                .toString(Charsets.UTF_8)
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            recordEncDecFailure(error)
+            throw CineJoyApiUnavailableException(error)
+        }
         val dec = JSONObject(decPayload)
         check(dec.optInt("status") == 200) { dec.optString("error").takeIf { it.isNotBlank() } ?: "CineJoy decrypt failed" }
+        recordEncDecSuccess()
         parsePlaylists(dec).map { Playlist(it,parseCaptionOptions(dec,it)) }
     }
 
@@ -215,6 +273,7 @@ internal object CineJoyNativeCatalog {
         onServer: (String) -> Unit,
     ): NativePlaybackRequest = withContext(Dispatchers.IO) {
         if (strictPreferredServer) require(!preferredServer.isNullOrBlank()) { "A server is required for pinned preparation." }
+        if (!strictPreferredServer && isEncDecCircuitOpen()) throw CineJoyApiUnavailableException()
         val preferred = serverFromLabel(preferredServer)
             ?: preferredServer?.takeIf { it in FALLBACK_SERVERS }
             ?: FALLBACK_SERVERS.firstOrNull { it.equals(preferredServer, ignoreCase = true) }
@@ -285,6 +344,9 @@ internal object CineJoyNativeCatalog {
             } }, parallelism = probeParallelism)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
+            if (isEncDecCircuitOpen() || generateSequence<Throwable>(error) { it.cause }.any { it is CineJoyApiUnavailableException }) {
+                throw CineJoyApiUnavailableException(error)
+            }
             throw (error as? NoNativeServersException ?: NoNativeServersException().apply { initCause(error) })
         }
         withContext(Dispatchers.Main.immediate) { onServer(serverLabel(winner.first)) }

@@ -25,6 +25,8 @@ internal enum class ProviderResolutionTier {
 }
 
 internal fun PlaybackProvider.resolutionTier(): ProviderResolutionTier = when (this) {
+    MobilePlaybackProvider.VIXSRC,
+    MobilePlaybackProvider.PUNKFLIX,
     PlaybackProviderId.CINEJOY,
     MobilePlaybackProvider.FILMO,
     MobilePlaybackProvider.SERIENSTREAM,
@@ -208,6 +210,7 @@ internal class ProviderHealthStore(
 
     fun clearAll() {
         records.clear()
+        embedHostCooldowns.clear()
         loaded = true
         storage.clear()
     }

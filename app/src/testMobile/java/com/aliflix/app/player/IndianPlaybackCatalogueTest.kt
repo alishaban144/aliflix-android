@@ -26,6 +26,16 @@ class IndianPlaybackCatalogueTest {
         val title = Media(1, MediaType.TV, "The Family Man", year = "2019")
         assertEquals("https://cinego.ws/series/the-family-man-2/", IndianPlaybackCatalogue.findTitle(search, "https://cinego.ws", title, false))
         assertNull(IndianPlaybackCatalogue.findTitle(search, "https://cinego.ws", title.copy(year = "2000"), false))
+
+        // Duplicate entries for the same title+year must pick the first valid match instead of returning null.
+        val dup = Jsoup.parse("""
+            <div class="flw-item"><div class="film-name"><a href="/movie/raise-your-voice-a">Raise Your Voice</a></div><span class="fdi-item">2004</span></div>
+            <div class="flw-item"><div class="film-name"><a href="/movie/raise-your-voice-b">Raise Your Voice</a></div><span class="fdi-item">2004</span></div>
+        """.trimIndent())
+        assertEquals(
+            "https://himovies.bz/movie/raise-your-voice-a",
+            IndianPlaybackCatalogue.findTitle(dup, "https://himovies.bz", Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004"), true),
+        )
     }
 
     @Test fun prioritizesMegacloudAndSelectsExactEpisodeNumber() {
@@ -67,15 +77,15 @@ class IndianPlaybackCatalogueTest {
         val media = Media(691633, MediaType.MOVIE, "Rana Vikrama", originalLanguage = "kn")
         val selection = PlaybackSelection(media, source = preferences.sourceFor(media))
         val candidates = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))
-        assertEquals(listOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO, MobilePlaybackProvider.FLIXER),
+        assertEquals(listOf(MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO, MobilePlaybackProvider.PUNKFLIX),
             candidates.take(3).map { it.source.identity })
         val winner = withTimeout(500) {
             racePlaybackSources(candidates) { candidate ->
-                if (candidate.source.identity == MobilePlaybackProvider.FLIXER) candidate else awaitCancellation()
+                if (candidate.source.identity == MobilePlaybackProvider.PUNKFLIX) candidate else awaitCancellation()
             }
         }
         assertEquals(media, winner.media)
-        assertEquals(MobilePlaybackProvider.FLIXER, winner.source.identity)
+        assertEquals(MobilePlaybackProvider.PUNKFLIX, winner.source.identity)
     }
 
     @Test fun cinegoAcceptsVidsrcShAndRejectsUnapprovedEmbeds() {

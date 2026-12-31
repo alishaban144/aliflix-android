@@ -1,0 +1,125 @@
+package com.aliflix.app.player
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DirectHttpStreamsTest {
+    @Test
+    fun videoPlaylistFilterRejectsSubtitlesAudioOnlyAndPreviews() {
+        assertTrue(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/master.m3u8?token=abc"))
+        assertTrue(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/hls/master"))
+        assertTrue(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/stream?format=m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/subtitles/en.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/subs/ar.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/audio_only.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/video_only.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/storyboard.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("https://cdn.test/preview/index.m3u8"))
+        assertFalse(PlaybackNavigationPolicy.isVideoPlaylistUrl("file:///local/video.m3u8"))
+        assertTrue(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://www.movy.sc/videos/intro-mobile.mp4"))
+        assertTrue(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://www.movy.sc/videos/intro.mp4"))
+        assertTrue(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://cdn.plyr.io/static/blank.mp4"))
+        assertTrue(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://artplayer.org/assets/sample/video.mp4"))
+        assertFalse(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://cdn.test/movies/raise-your-voice-1080p.mp4"))
+        assertFalse(PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl("https://cdn.test/hls/master.m3u8"))
+        assertTrue(PlaybackNavigationPolicy.shouldLoadEmbedDirectly("https://atlantic.st/embed/movie/14024"))
+        assertTrue(PlaybackNavigationPolicy.shouldLoadEmbedDirectly("https://www.2embed.stream/embed/movie/14024"))
+        assertTrue(PlaybackNavigationPolicy.shouldLoadEmbedDirectly("https://vidsrc.sh/embed/movie/tt0361696"))
+        assertFalse(PlaybackNavigationPolicy.shouldLoadEmbedDirectly("https://player.cinezo.live/embed/movie/14024"))
+        assertTrue(PlaybackNavigationPolicy.omitsRefererForStreamUrl("https://bcdnt.hakunaymatata.com/resource/abc.mp4?sign=1"))
+        assertTrue(PlaybackNavigationPolicy.streamRequestHeaders("https://bcdnt.hakunaymatata.com/resource/abc.mp4", "https://atlantic.bz/").isEmpty())
+        assertEquals(
+            mapOf("Referer" to "https://flixer.gd/watch", "Origin" to "https://flixer.gd"),
+            PlaybackNavigationPolicy.streamRequestHeaders("https://cdn.example/master.m3u8", "https://flixer.gd/watch"),
+        )
+    }
+
+    @Test
+    fun vixSrcParserAndAudioDetectionHandleDualAndSingleAudioMasters() {
+        val html = """
+            <script>
+              window.masterPlaylist = {
+                params: { 'token': 'tok1', 'expires': '999999' },
+                url: 'https://vixsrc.to/playlist/112430',
+              }
+              window.canPlayFHD = false
+            </script>
+        """.trimIndent()
+        assertEquals(
+            "https://vixsrc.to/playlist/112430?token=tok1&expires=999999",
+            parseVixSrcMasterUrl(html),
+        )
+
+        val singleAudio = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=2150000,RESOLUTION=1280x720
+            https://vixsrc.to/playlist/112430?type=video&rendition=720p
+        """.trimIndent()
+        assertFalse(hasVixSrcAudioTracks(singleAudio))
+        val (_, singleMatchesEn) = rewriteVixSrcMasterAudio(singleAudio, "en")
+        assertFalse(singleMatchesEn)
+        val (_, singleMatchesIt) = rewriteVixSrcMasterAudio(singleAudio, "it")
+        assertTrue(singleMatchesIt)
+
+        val dualAudio = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Italian",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ita",URI="https://vixsrc.to/a/ita"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="eng",URI="https://vixsrc.to/a/eng"
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="audio"
+            https://vixsrc.to/v/720p
+        """.trimIndent()
+        assertTrue(hasVixSrcAudioTracks(dualAudio))
+        val (rewritten, matchesEn) = rewriteVixSrcMasterAudio(dualAudio, "en")
+        assertTrue(matchesEn)
+        assertTrue(rewritten.contains("NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES"))
+        assertTrue(rewritten.contains("NAME=\"Italian\",DEFAULT=NO"))
+    }
+
+    @Test
+    fun punkflixParserAndSanitizerExtractCaptionsAndStripBrokenTracks() {
+        val json = """
+            {
+              "stream": {"hls": "https://media.punkflix.net/s/abc/index.m3u8"},
+              "audio": [{"language": "eng"}],
+              "duration_ms": 6420000,
+              "subtitles": [
+                {"url": "https://media.punkflix.net/s/abc/en.vtt", "language": "eng", "label": "English"},
+                {"url": "https://media.punkflix.net/s/abc/en_forced.vtt", "language": "eng", "label": "English Forced"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = requireNotNull(parsePunkflixJson(json, "en"))
+        assertTrue(parsed.matchesOriginalAudio)
+        assertTrue(parsed.hasExplicitAudioMetadata)
+        assertEquals(6_420_000L, parsed.durationMs)
+        assertEquals(1, parsed.subtitles.size)
+        assertEquals("eng", parsed.subtitles.single().rawLanguage)
+
+        val master = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="sub.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000000,SUBTITLES="subs"
+            v.m3u8
+        """.trimIndent()
+        val clean = stripPunkflixBrokenSubtitles(master)
+        assertFalse(clean.contains("SUBTITLES"))
+    }
+
+    @Test
+    fun manifestCacheHonorsLruAndTtl() {
+        var now = 0L
+        val cache = InMemoryManifestCache(maxEntries = 2, maxTotalBytes = 100, ttlMs = 1_000L, nowMs = { now })
+        cache.put("https://a.test/1", "https://a.test/1", ByteArray(20))
+        cache.put("https://a.test/2", "https://a.test/2", ByteArray(20))
+        assertNotNull(cache.get("https://a.test/1"))
+        cache.put("https://a.test/3", "https://a.test/3", ByteArray(20))
+        assertNotNull(cache.get("https://a.test/1"))
+        assertNull(cache.get("https://a.test/2"))
+        now = 1_000L
+        assertNull(cache.get("https://a.test/1"))
+    }
+}

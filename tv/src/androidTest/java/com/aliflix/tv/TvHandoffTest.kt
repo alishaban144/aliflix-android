@@ -248,7 +248,7 @@ class TvHandoffTest {
                 val opened = AtomicInteger()
                 val cancelled = AtomicInteger()
                 scenario.onActivity { activity ->
-                    activity.sources = { m, _, _, _, _, _ ->
+                    activity.sources = { m, _, _, _, _, _, _ ->
                         flow {
                             assertEquals(550, m.id)
                             val pass = opened.incrementAndGet()
@@ -298,7 +298,7 @@ class TvHandoffTest {
             ActivityScenario.launch(TvActivity::class.java).use { scenario ->
                 val downloads = mutableListOf<String>()
                 scenario.onActivity { activity ->
-                    activity.sources = { m, s, e, _, _, _ ->
+                    activity.sources = { m, s, e, _, _, _, _ ->
                         assertEquals(224377, m.id)
                         assertEquals(1, s)
                         assertEquals(2, e)

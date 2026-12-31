@@ -26,8 +26,9 @@ internal fun refreshablePlaybackFailure(error: Throwable, resolvedStream: Boolea
                     resolvedStream && cause.responseCode in setOf(401, 403, 404, 410)
             is PlaybackException -> cause.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                 cause.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+            is java.net.UnknownHostException -> resolvedStream
             is TimeoutCancellationException, is java.net.SocketException, is java.net.SocketTimeoutException,
-            is java.net.UnknownHostException, is java.io.EOFException -> true
+            is java.io.EOFException -> true
             else -> false
         }
     }
@@ -60,6 +61,8 @@ internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: 
         MobilePlaybackProvider.ANIWORLD,
         MobilePlaybackProvider.SERIENSTREAM,
         MobilePlaybackProvider.FILMO,
+        MobilePlaybackProvider.PUNKFLIX,
+        MobilePlaybackProvider.VIXSRC,
         MobilePlaybackProvider.FLIXER,
         PlaybackProviderId.MIRURO,
         PlaybackProviderId.MOVIEPIRE,
@@ -85,6 +88,7 @@ internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<Play
             anime + candidates.filterNot { it.source.identity.isAnimeNative }
         candidates.firstOrNull()?.media?.isIndianTitle == true -> candidates.sortedBy {
             when (val provider = it.source.identity) {
+                MobilePlaybackProvider.PUNKFLIX, MobilePlaybackProvider.VIXSRC,
                 MobilePlaybackProvider.FLIXER, PlaybackProviderId.MOVIEPIRE -> 1
                 else -> if (provider.isIndianCatalogue) 0 else 2
             }
@@ -92,12 +96,19 @@ internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<Play
         candidates.firstOrNull()?.source?.identity == MobilePlaybackProvider.FILMO -> candidates.sortedBy {
             when (it.source.identity) {
                 MobilePlaybackProvider.FILMO -> 0
-                PlaybackProviderId.CINEJOY -> 1
-                MobilePlaybackProvider.SEVEN_MOVIES -> 2
-                PlaybackProviderId.MOVIEPIRE -> 3
-                MobilePlaybackProvider.ARROWTV -> 4
-                MobilePlaybackProvider.ATLANTIC -> 5
-                else -> 6
+                MobilePlaybackProvider.PUNKFLIX -> 1
+                MobilePlaybackProvider.VIXSRC -> 2
+                MobilePlaybackProvider.FLIXER -> 3
+                PlaybackProviderId.CINEJOY -> 4
+                PlaybackProviderId.MOVIEPIRE -> 5
+                MobilePlaybackProvider.ARROWTV -> 6
+                MobilePlaybackProvider.ATLANTIC -> 7
+                MobilePlaybackProvider.HIMOVIES -> 8
+                MobilePlaybackProvider.CINEGO -> 9
+                PlaybackProviderId.RAMOFLIX -> 10
+                MobilePlaybackProvider.SEVEN_MOVIES -> 11
+                MobilePlaybackProvider.MOVY -> 12
+                else -> 13
             }
         }
         else -> candidates
@@ -124,6 +135,110 @@ internal fun alternativePlaybackSources(
             else -> 2
         }
     }
+}
+
+/**
+ * Tracks visited and unavailable providers for a single content key (movie or episode) so
+ * "Next provider" visits every available provider exactly once before wrapping cleanly in FIFO order.
+ */
+internal class MobileProviderCycleState {
+    private var ownerKey: String? = null
+    private val visited = linkedSetOf<PlaybackProvider>()
+    private val unavailable = linkedSetOf<PlaybackProvider>()
+
+    fun ensureOwner(contentKey: String) {
+        if (ownerKey != contentKey) {
+            ownerKey = contentKey
+            visited.clear()
+            unavailable.clear()
+        }
+    }
+
+    fun markVisited(contentKey: String, provider: PlaybackProvider) {
+        ensureOwner(contentKey)
+        unavailable.remove(provider)
+        // Move to MRU tail so wrap-around always revisits in strict LRU (oldest-visited-first) order.
+        visited.remove(provider)
+        visited.add(provider)
+    }
+
+    fun markUnavailable(contentKey: String, provider: PlaybackProvider) {
+        ensureOwner(contentKey)
+        unavailable.add(provider)
+    }
+
+    fun unvisitedCandidates(
+        current: PlaybackSelection,
+        preferences: PlaybackPreferences,
+        contentKey: String,
+    ): List<PlaybackSelection> {
+        ensureOwner(contentKey)
+        if (current.source.identity !in visited) visited.add(current.source.identity)
+        return alternativePlaybackSources(current, preferences)
+            .filter { it.source.identity !in visited && it.source.identity !in unavailable }
+    }
+
+    fun revisitCandidates(
+        current: PlaybackSelection,
+        preferences: PlaybackPreferences,
+        contentKey: String,
+    ): List<PlaybackSelection> {
+        ensureOwner(contentKey)
+        if (current.source.identity !in visited) visited.add(current.source.identity)
+        val byProvider = alternativePlaybackSources(current, preferences).associateBy { it.source.identity }
+        return visited
+            .filter { it != current.source.identity && it !in unavailable }
+            .mapNotNull { byProvider[it] }
+    }
+
+    fun resetUnavailableForRetry(
+        current: PlaybackSelection,
+        preferences: PlaybackPreferences,
+        contentKey: String,
+    ): List<PlaybackSelection> {
+        ensureOwner(contentKey)
+        val previouslyUnavailable = unavailable.toSet()
+        unavailable.clear()
+        val byProvider = alternativePlaybackSources(current, preferences).associateBy { it.source.identity }
+        return previouslyUnavailable
+            .filter { it != current.source.identity }
+            .mapNotNull { byProvider[it] }
+    }
+
+    fun nextCandidates(
+        current: PlaybackSelection,
+        preferences: PlaybackPreferences,
+        contentKey: String,
+    ): List<PlaybackSelection> =
+        unvisitedCandidates(current, preferences, contentKey)
+            .ifEmpty { revisitCandidates(current, preferences, contentKey) }
+
+    fun wrapAround(current: PlaybackSelection, preferences: PlaybackPreferences, contentKey: String): List<PlaybackSelection> =
+        revisitCandidates(current, preferences, contentKey)
+            .ifEmpty { resetUnavailableForRetry(current, preferences, contentKey) }
+
+    fun visitedSnapshot(): Set<PlaybackProvider> = visited.toSet()
+    fun unavailableSnapshot(): Set<PlaybackProvider> = unavailable.toSet()
+}
+
+/**
+ * Returns unvisited & available alternative providers first; once exhausted, wraps around
+ * through previously visited providers in FIFO order (excluding [current]).
+ */
+internal fun nextAlternativeProviders(
+    current: PlaybackSelection,
+    preferences: PlaybackPreferences,
+    visited: Set<PlaybackProvider>,
+    unavailable: Set<PlaybackProvider>,
+): List<PlaybackSelection> {
+    val all = alternativePlaybackSources(current, preferences)
+    val unvisited = all.filter { it.source.identity !in visited && it.source.identity !in unavailable }
+    if (unvisited.isNotEmpty()) return unvisited
+    // Wrap around through visited providers in FIFO order (excluding current and unavailable).
+    val byProvider = all.associateBy { it.source.identity }
+    return visited
+        .filter { it != current.source.identity && it !in unavailable }
+        .mapNotNull { byProvider[it] }
 }
 
 private val runtimeMinutes = Regex("""^(\d{1,3})\s*min(?:utes?)?$""", RegexOption.IGNORE_CASE)

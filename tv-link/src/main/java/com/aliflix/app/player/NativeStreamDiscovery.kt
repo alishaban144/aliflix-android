@@ -20,6 +20,13 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
       let master = null, variant = null, variantAt = 0, reportedUrl = '', reportedRank = 0, releaseHint = '';
       const startedAt = Date.now();
       const isHls = url => /\.m3u8(?:[?#]|$)/i.test(String(url || ''));
+      const isIgnoredMedia = url => {
+        const s = String(url || '').toLowerCase();
+        return /\/videos\/intro(?:-mobile)?\.mp4(?:[?#]|$)/i.test(s) ||
+            /cdn\.plyr\.io\/static\/blank\.mp4/i.test(s) ||
+            /artplayer\.org\/assets\/sample\//i.test(s);
+      };
+      const isStaticNonPlaylist = url => /\.(?:js|mjs|css|svg|woff2?|ttf|otf|ico|vtt|srt|json|html?|xml|wasm)(?:[?#]|$)/i.test(String(url || ''));
       const hasReleaseTags = text => /(?:2160p|1440p|1080p|720p|480p|webrip|web-?dl|bluray|bdrip|remux|x264|x265|hevc|10bit|ddp|dd\+|dts|atmos|galaxy|tigx|tgx|psa|mgb|rem-)/i.test(String(text || ''));
       const pickReleaseHint = candidate => {
         const clean = String(candidate || '').trim();
@@ -43,7 +50,7 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
       inspectDocHints();
       const reportStream = (url, mimeType, rank) => {
         const clean = String(url || '');
-        if (!/^https?:\/\//i.test(clean) || rank < reportedRank ||
+        if (!/^https?:\/\//i.test(clean) || isIgnoredMedia(clean) || rank < reportedRank ||
             (rank === reportedRank && clean === reportedUrl)) return;
         inspectDocHints();
         reportedRank = rank;
@@ -92,8 +99,16 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
         return originalFetch.apply(this, args).then(response => {
           inspectDisposition(response.headers.get('content-disposition'));
           const type = response.headers.get('content-type') || '';
-          if (/mpegurl/i.test(type) || isHls(response.url)) {
-            response.clone().text().then(text => remember(response.url, text)).catch(() => {});
+          const mayBePlaylist = /mpegurl/i.test(type) || isHls(response.url) ||
+              ((!type || /^(?:text\/plain|application\/octet-stream|application\/x-mpegurl|application\/vnd\.apple\.mpegurl)/i.test(type)) &&
+                  !isStaticNonPlaylist(response.url));
+          if (mayBePlaylist) {
+            const len = Number(response.headers.get('content-length') || '0');
+            if (!(len > 524288)) {
+              response.clone().text().then(text => {
+                if (text && text.length <= 524288) remember(response.url, text);
+              }).catch(() => {});
+            }
           } else if (/json/i.test(type)) {
             response.clone().text().then(inspectJsonHints).catch(() => {});
           }
@@ -120,7 +135,7 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
         if (master) return {url:master, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'master', releaseHint:releaseHint || ''};
         const src = video ? (video.currentSrc || video.src) : '';
         if (variant) return {url:variant, mimeType:'application/x-mpegURL', referer:location.href, manifestKind:'variant', releaseHint:releaseHint || ''};
-        if (/^https?:\/\//i.test(src)) return {
+        if (/^https?:\/\//i.test(src) && !isIgnoredMedia(src)) return {
           url:src, mimeType:isHls(src) ? 'application/x-mpegURL' : 'video/mp4',
           referer:location.href, manifestKind:isHls(src) ? 'variant' : 'direct', releaseHint:releaseHint || ''
         };

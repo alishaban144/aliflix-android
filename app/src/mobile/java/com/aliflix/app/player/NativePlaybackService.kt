@@ -161,6 +161,7 @@ class NativePlaybackService : MediaSessionService() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var relayWakeLock: PowerManager.WakeLock? = null
     private var releasing = false
+    private var promotedForeground = false
     private val handler = Handler(Looper.getMainLooper())
     private var sceneEndMessage: androidx.media3.exoplayer.PlayerMessage? = null
     private var sceneEndArmed = false
@@ -241,15 +242,18 @@ class NativePlaybackService : MediaSessionService() {
                         CineJoyAudioPlaylistDataSource(source, current.url, fragments) else source
                 }
                 val rawUpstream = StartupStreamCache.factory(this, DefaultDataSource.Factory(this, playlists)).createDataSource()
-                    val upstream = HlsPlaylistCompatDataSource(rawUpstream)
+                    val cachedUpstream = CachedPlaylistDataSource(rawUpstream, InMemoryManifestCache.shared)
+                    val compatUpstream = HlsPlaylistCompatDataSource(cachedUpstream)
                     val current = request
+                    val isPunkflix = current?.referer == PUNKFLIX_REFERER || current?.url?.contains("punkflix.net", ignoreCase = true) == true
+                    val sanitizedUpstream = if (isPunkflix) PunkflixPlaylistSanitizerDataSource(compatUpstream) else compatUpstream
                     if (current != null && current.referer == CineJoyNativeCatalog.REFERER)
-                        CineJoyManifestDataSource(upstream, current.url, current.preferredVideoWidth, current.preferredVideoHeight,
+                        CineJoyManifestDataSource(sanitizedUpstream, current.url, current.preferredVideoWidth, current.preferredVideoHeight,
                             adaptiveVideo = (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW,
-                        ) else upstream
+                        ) else sanitizedUpstream
                     }
                 }
-            }, ReferenceExtractorsFactory(embeddedSyncReference)).setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { request?.referer == CineJoyNativeCatalog.REFERER }))
+            }, ReferenceExtractorsFactory(embeddedSyncReference)).setLoadErrorHandlingPolicy(UniversalLoadErrorPolicy()))
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -402,11 +406,31 @@ class NativePlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
+    private fun ensureForegroundNotification(title: String) {
+        if (promotedForeground) return
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(com.aliflix.app.R.drawable.ic_cast_notification)
+                .setContentTitle(title.ifBlank { "Aliflix" })
+                .setContentText("Preparing video")
+                .setOnlyAlertOnce(true)
+                .build(),
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+        )
+        promotedForeground = true
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             saveProgress(true)
             player.stop(); player.clearMediaItems(); stopSelf()
             return START_NOT_STICKY
+        }
+        val foregroundStart = intent?.getBooleanExtra("foregroundStart", false) == true
+        if (foregroundStart || (intent != null && !intent.hasExtra("requestFile") && !promotedForeground)) {
+            ensureForegroundNotification(request?.title.orEmpty())
         }
         intent?.let { nativeRequestPayload(this, it, consume = true) }?.let { raw ->
             runCatching {
@@ -414,10 +438,7 @@ class NativePlaybackService : MediaSessionService() {
                 if (next.playing) {
                     // Android 15+ can reject audio focus before Media3's first playing event.
                     // Promote first; Media3 then replaces this with its real media notification.
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID,
-                        Notification.Builder(this, CHANNEL_ID).setSmallIcon(com.aliflix.app.R.drawable.ic_cast_notification)
-                            .setContentTitle(next.title).setContentText("Preparing video").setOnlyAlertOnce(true).build(),
-                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    ensureForegroundNotification(next.title)
                 }
                 activeRequestId = intent.getStringExtra("requestFile")
                 load(next, SharedSceneRange.from(intent))
@@ -507,16 +528,7 @@ class NativePlaybackService : MediaSessionService() {
                     json.getString("baseUrl"),
                 ))
         }.getOrNull()
-        val headers = buildMap {
-            if (next.referer.isNotBlank()) {
-                put("Referer", next.referer)
-                runCatching { java.net.URI(next.referer) }.getOrNull()?.let { uri ->
-                    if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
-                        put("Origin", "${uri.scheme}://${uri.rawAuthority}")
-                    }
-                }
-            }
-        }
+        val headers = PlaybackNavigationPolicy.streamRequestHeaders(next.url, next.referer)
         val networkConfig = NetworkPlaybackProfile.current(this)
         // Cookie forwarding for segmented streams is handled per origin by the relay.
         httpFactory.setUserAgent(next.userAgent)
@@ -560,13 +572,13 @@ class NativePlaybackService : MediaSessionService() {
         else {
             val adaptive = (application as AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality != PreferredVideoQuality.LOW
             val video = DefaultMediaSourceFactory(StartupStreamCache.mediaFactory(this, next, adaptive), ReferenceExtractorsFactory(embeddedSyncReference))
-                .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { next.referer == CineJoyNativeCatalog.REFERER })
+                .setLoadErrorHandlingPolicy(UniversalLoadErrorPolicy())
                 .createMediaSource(localItem)
             val audioItem = MediaItem.Builder().setUri(companion.url).setMimeType(companion.mimeType)
             if (next.companionAudioOffsetMs > 0) audioItem.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(next.companionAudioOffsetMs).build())
             val donor = DefaultMediaSourceFactory(StartupStreamCache.mediaFactory(this, companion))
-                .setLoadErrorHandlingPolicy(CineJoyLoadErrorPolicy { companion.referer == CineJoyNativeCatalog.REFERER })
+                .setLoadErrorHandlingPolicy(UniversalLoadErrorPolicy())
                 .createMediaSource(audioItem.build())
             localPlayer.setMediaSource(MergingMediaSource(true, false,
                 FilteringMediaSource(video, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
@@ -834,6 +846,7 @@ class NativePlaybackService : MediaSessionService() {
         wifiLock?.takeIf { it.isHeld }?.release(); wifiLock = null
         relayWakeLock?.takeIf { it.isHeld }?.release(); relayWakeLock = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        promotedForeground = false
         super.onDestroy()
     }
 

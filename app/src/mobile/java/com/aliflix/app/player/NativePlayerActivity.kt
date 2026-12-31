@@ -721,6 +721,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
     private var stalledSince = 0L
     private val triedServers = linkedSetOf<String>()
     private val exhaustedSources = linkedSetOf<com.aliflix.app.model.PlaybackProvider>()
+    private val providerCycle = MobileProviderCycleState()
+    internal val visitedProvidersSnapshot: Set<com.aliflix.app.model.PlaybackProvider>
+        get() = providerCycle.visitedSnapshot()
     private var regionalWatchLookup: Job? = null
     private lateinit var resolverHost: FrameLayout
     private lateinit var video: SurfaceView
@@ -1581,7 +1584,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (ui.checkingAlternativeProvider) ui = ui.copy(checkingAlternativeProvider = false)
     }
 
-    private fun tryAlternativeProvider() {
+    internal fun tryAlternativeProvider(allowHandoffRetry: Boolean = true) {
         val current = selection ?: return
         val player = controller ?: return
         val active = NativePlaybackService.activeRequest ?: return
@@ -1589,46 +1592,104 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (!ui.ready || ui.external || active.isLocalMedia || active.offlineDownloadId.isNotBlank() ||
             preparation?.isActive == true || audioEditionJob?.isActive == true || providerTrial?.isActive == true) return
 
+        val cycleKey = com.aliflix.app.data.playbackProgressKey(current)
         val preferences = com.aliflix.app.data.PlaybackProviderRepository(this).preferences.value
-        val candidates = alternativePlaybackSources(current, preferences)
-        if (candidates.isEmpty()) {
+        val unvisited = providerCycle.unvisitedCandidates(current, preferences, cycleKey)
+        if (unvisited.isEmpty() &&
+            providerCycle.revisitCandidates(current, preferences, cycleKey).isEmpty() &&
+            providerCycle.unavailableSnapshot().isEmpty()
+        ) {
             ui = ui.copy(message = "No other provider supports this title")
             return
         }
-        val audio = NativePlaybackService.selectedAudioLanguage()
+        val config = NetworkPlaybackProfile.current(this)
+        val waveParallelism = config.maxRaceParallelism.coerceIn(2, 3)
+        val perCandidateTimeout = if (config.tier == NetworkTier.SLOW) 35_000L else 28_000L
         val frameProbe = kotlinx.coroutines.sync.Semaphore(1)
+        val position = player.currentPosition.coerceAtLeast(0)
+        // Release any background companion-track discovery so it never competes for WebView slots during a switch.
+        companionDiscovery?.cancel(); companionOwner = null
         ui = ui.copy(checkingAlternativeProvider = true, message = null)
         providerTrial = lifecycleScope.launch {
+            suspend fun tryWave(candidates: List<PlaybackSelection>, parallelism: Int): VerifiedProvider? {
+                for (wave in candidates.chunked(parallelism)) {
+                    ensureActive()
+                    if (selection?.key != current.key || selection?.source != current.source ||
+                        controller !== player || ui.external || NativePlaybackService.activeRequestId != requestId) {
+                        return null
+                    }
+                    val waveWinner = try {
+                        firstSuccessful(wave.mapIndexed { index, candidate -> suspend {
+                            if (parallelism > 1 && index > 0) delay(250L * index)
+                            val adapter = NativeStreamResolver(this@NativePlayerActivity, progress, resolverHost)
+                            var server = candidate.source.identity.displayName
+                            var servers = emptyList<String>()
+                            try {
+                                withTimeout(perCandidateTimeout) {
+                                    val request = adapter.resolve(
+                                        candidate, position, emptySet(),
+                                        onServers = { servers = it },
+                                        validateSingle = false,
+                                        parallelism = 1,
+                                        audioLanguage = null,
+                                        automaticMovieAudio = false,
+                                        allowVerification = false,
+                                        onServer = { server = it },
+                                    )
+                                    check(request.url != active.url) { "Duplicate stream URL" }
+                                    frameProbe.acquire()
+                                    try {
+                                        StartupStreamCache.awaitPlayable(
+                                            this@NativePlayerActivity,
+                                            request.copy(positionMs = position),
+                                            audioLanguage = "",
+                                            requireVideoFrame = true,
+                                        )
+                                    } finally { frameProbe.release() }
+                                    VerifiedProvider(candidate, server, servers.ifEmpty { listOf(server) }, request)
+                                }
+                            } catch (error: Exception) {
+                                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                                currentCoroutineContext().ensureActive()
+                                if (com.aliflix.app.BuildConfig.DEBUG) {
+                                    android.util.Log.d(
+                                        "AliflixCycle",
+                                        "candidate_failed:${candidate.source.identity.name}:${error.javaClass.simpleName}:${error.message?.take(80)}",
+                                    )
+                                }
+                                // Skip a duplicate CDN URL for this tap without permanently blacklisting the provider.
+                                if (error.message != "Duplicate stream URL") {
+                                    providerCycle.markUnavailable(cycleKey, candidate.source.identity)
+                                }
+                                throw error
+                            } finally { adapter.close() }
+                        } }, parallelism = parallelism)
+                    } catch (cancelled: CancellationException) {
+                        if (cancelled is TimeoutCancellationException) null else throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (waveWinner != null) return waveWinner
+                }
+                return null
+            }
             try {
-                val winner = withTimeoutOrNull(65_000) {
-                    firstSuccessful(candidates.mapIndexed { index, candidate -> suspend {
-                        if (index > 0) delay(900)
-                        val adapter = NativeStreamResolver(this@NativePlayerActivity, progress, resolverHost)
-                        var server = candidate.source.identity.displayName
-                        var servers = emptyList<String>()
-                        try {
-                            withTimeout(resolveBudgetMillis(candidate.source.identity) + 12_000) {
-                                val request = adapter.resolve(
-                                    candidate, player.currentPosition.coerceAtLeast(0), emptySet(),
-                                    onServers = { servers = it }, parallelism = 1,
-                                    audioLanguage = audio.ifBlank { null }, allowVerification = false,
-                                    onServer = { server = it },
-                                )
-                                check(request.url != active.url)
-                                frameProbe.acquire()
-                                try {
-                                    StartupStreamCache.awaitPlayable(this@NativePlayerActivity,
-                                        request.copy(positionMs = player.currentPosition.coerceAtLeast(0)),
-                                        audio, requireVideoFrame = true)
-                                } finally { frameProbe.release() }
-                                VerifiedProvider(candidate, server, servers.ifEmpty { listOf(server) }, request)
-                            }
-                        } finally { adapter.close() }
-                    } }, parallelism = 2)
+                val winner = withTimeoutOrNull(120_000L) {
+                    val phase1 = if (unvisited.isNotEmpty()) tryWave(unvisited, waveParallelism) else null
+                    val phase2 = phase1 ?: tryWave(
+                        providerCycle.revisitCandidates(current, preferences, cycleKey),
+                        parallelism = 1,
+                    )
+                    if (phase2 == null && unvisited.isEmpty()) {
+                        tryWave(
+                            providerCycle.resetUnavailableForRetry(current, preferences, cycleKey),
+                            waveParallelism,
+                        )
+                    } else phase2
                 }
                 if (selection?.key != current.key || selection?.source != current.source || controller !== player ||
                     ui.external || NativePlaybackService.activeRequestId != requestId) return@launch
-                if (winner != null) handOffToProvider(winner, current, player)
+                if (winner != null) handOffToProvider(winner, current, player, allowAutoRetry = allowHandoffRetry)
                 else ui = ui.copy(message = "No alternate stream could be verified")
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
@@ -1642,7 +1703,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         }
     }
 
-    private fun handOffToProvider(winner: VerifiedProvider, current: PlaybackSelection, player: Player) {
+    private fun handOffToProvider(winner: VerifiedProvider, current: PlaybackSelection, player: Player, allowAutoRetry: Boolean = true) {
         val previous = NativePlaybackService.activeRequest ?: return
         val position = player.currentPosition.coerceAtLeast(0)
         val wasPlaying = player.playWhenReady
@@ -1671,6 +1732,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 }
             } catch (error: Exception) {
                 ensureActive()
+                providerCycle.markUnavailable(com.aliflix.app.data.playbackProgressKey(current), candidate.source.identity)
                 selection = current
                 ui = ui.copy(server = previousUi.server, availableServers = previousUi.availableServers,
                     subtitleTracks = previousUi.subtitleTracks, activeSubtitleTrack = previousUi.activeSubtitleTrack)
@@ -1685,7 +1747,14 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     }
                     ui = ui.copy(stage = null, ready = true, message = "Alternate stream failed. Restored ${current.source.identity.displayName}.")
                     if (wasPlaying) resumePreparedPlayback()
-                    warmCompanionTracks(current)
+                    val cycleKey = com.aliflix.app.data.playbackProgressKey(current)
+                    val prefs = com.aliflix.app.data.PlaybackProviderRepository(this@NativePlayerActivity).preferences.value
+                    if (allowAutoRetry && providerCycle.unvisitedCandidates(current, prefs, cycleKey).isNotEmpty()) {
+                        preparation = null
+                        tryAlternativeProvider(allowHandoffRetry = false)
+                    } else {
+                        warmCompanionTracks(current)
+                    }
                 } catch (rollbackError: Exception) {
                     ensureActive()
                     ui = ui.copy(stage = null, ready = false, error = "Couldn't restore the previous stream. Retry playback.")
@@ -1696,6 +1765,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             triedServers.clear()
             exhaustedSources.clear()
             recoveryCount = 0
+            providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(candidate), candidate.source.identity)
             resolvedServerNames[serverCatalogueKey(candidate)] = winner.servers
             intent.putExtra("selection", candidate.nativeJson())
             rememberSuccessfulRoute(candidate, winner.server, request)
@@ -1762,7 +1832,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 CineJoyNativeCatalog.fetchServers().map(CineJoyNativeCatalog::serverLabel)
             com.aliflix.app.model.MobilePlaybackProvider.MOVY,
             com.aliflix.app.model.MobilePlaybackProvider.ATLANTIC,
-            com.aliflix.app.model.MobilePlaybackProvider.FLIXER -> listOf(provider.displayName)
+            com.aliflix.app.model.MobilePlaybackProvider.FLIXER,
+            com.aliflix.app.model.MobilePlaybackProvider.VIXSRC,
+            com.aliflix.app.model.MobilePlaybackProvider.PUNKFLIX -> listOf(provider.displayName)
             com.aliflix.app.model.PlaybackProviderId.MOVIEPIRE,
             com.aliflix.app.model.MobilePlaybackProvider.ARROWTV,
             com.aliflix.app.model.MobilePlaybackProvider.SEVEN_MOVIES -> preferredNativeEmbeds(probe).map { it.first }
@@ -1927,6 +1999,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 }
                 if (!ownsPlayback()) return@launch
             }
+            // Brief grace window so rapid manual Next Provider switches never fight background WebViews.
+            delay(4_000L)
+            if (!ownsPlayback()) return@launch
             launch {
                 val captions = FlixerSubtitleRepository.tracks(current)
                 if (ownsPlayback()) publishCompanionCaptions(captions)
@@ -2351,8 +2426,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 }
                 val excludedBySource = mutableMapOf<com.aliflix.app.model.PlaybackProvider, MutableSet<String>>()
                 excludedBySource[current.source.identity] = triedServers.toMutableSet()
+                val attemptsBySource = mutableMapOf<com.aliflix.app.model.PlaybackProvider, Int>()
                 val refreshable = listOfNotNull(refreshProvider).toMutableSet()
+                val audioMismatchSources = mutableSetOf<com.aliflix.app.model.PlaybackProvider>()
                 var refreshPass = false
+                var relaxedAudioPass = false
                 val cineJoyRetries = mutableMapOf<String, Int>()
                 var cineJoyRetryServer: String? = null
                 var cineJoyLowQuality = false
@@ -2366,6 +2444,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         val attempt = startNative(request)
                         withTimeout(4_000) { awaitNativeReady(request.url, attempt, restored.expectsAudio()) }
                         verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(restored))
+                        providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(restored), restored.source.identity)
                         intent.putExtra("selection", restored.nativeJson())
                         exhaustedSources.clear()
                         ui = ui.copy(stage = null, ready = true, error = null)
@@ -2394,6 +2473,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         }
                         cineJoyRetryServer = null
                     }
+                    if (candidates.isEmpty() && !relaxedAudioPass && !strictPreferredServer && audioMismatchSources.isNotEmpty()) {
+                        relaxedAudioPass = true
+                        candidates = orderedSources.filter { it.source.identity in audioMismatchSources }
+                        for (candidate in candidates) {
+                            exhaustedSources.remove(candidate.source.identity)
+                            excludedBySource.remove(candidate.source.identity)
+                            attemptsBySource.remove(candidate.source.identity)
+                        }
+                    }
                     if (candidates.isEmpty()) break
                     val pinned = tryPinnedServer && preferredServer != null
                     val batch = if (pinned) listOf(candidates.first { it.source == startingSource }) else initialPlaybackRace(candidates)
@@ -2403,7 +2491,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         if (nextEpisodeWarmup?.isActive == true) nextEpisodeWarmup?.cancel()
                     }
                     val warmed = (detailWarm ?: warmedEpisode?.takeIf { it.first.key == current.key && preferredServer == null && android.os.SystemClock.elapsedRealtime() - warmedAt < 120_000 }?.let { it.copy(third = it.third.copy(positionMs = resume)) })
-                        ?.takeIf { pinned || acceptsAutomaticMovieAudio(it.first, it.third) }
+                        ?.takeIf { pinned || relaxedAudioPass || acceptsAutomaticMovieAudio(it.first, it.third) }
                     detailWarm = null
                     warmedEpisode = null
                     val winner = try {
@@ -2422,7 +2510,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         MobilePlaybackProvider.ANIWORLD,
                                         com.aliflix.app.model.PlaybackProviderId.MIRURO,
                                     ) -> 30_000
-                                    batch.size > 1 && !pinned -> 24_000
+                                    batch.size > 1 && !pinned && candidate.source.identity in setOf(
+                                        MobilePlaybackProvider.VIXSRC,
+                                        MobilePlaybackProvider.PUNKFLIX,
+                                    ) -> 12_000
+                                    batch.size > 1 && !pinned -> 28_000
                                     candidate.source.identity in setOf(
                                         com.aliflix.app.model.MobilePlaybackProvider.SERIENSTREAM,
                                         MobilePlaybackProvider.FILMO,
@@ -2445,9 +2537,9 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     adapter.resolve(candidate, resume, excluded, strictPreferredServer = pinned || (candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.CINEJOY && cineJoyRetryServer != null),
                                         validateSingle = true,
                                         parallelism = if (batch.size > 1) 1 else 2,
-                                        automaticMovieAudio = !pinned,
+                                        automaticMovieAudio = !pinned && !relaxedAudioPass,
                                         allowVerification = pinned,
-                                        audioLanguage = if (candidate.source.identity.hasSourceEditions && preferredServer == null)
+                                        audioLanguage = if (!relaxedAudioPass && candidate.source.identity.hasSourceEditions && preferredServer == null)
                                             getSharedPreferences("serienstream-audio", MODE_PRIVATE).getString(candidate.media.key, null) else null,
                                         forceLowQuality = candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.CINEJOY && cineJoyLowQuality,
                                         preferredServer = (if (candidate.source.identity == com.aliflix.app.model.PlaybackProviderId.CINEJOY) cineJoyRetryServer else null) ?: (if (candidate.source == startingSource) preferredServer?.takeUnless { it in excluded } else null) ?: savedServer?.takeUnless { it in excluded },
@@ -2460,8 +2552,15 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                 )
                                 Triple(candidate, server, request)
                             } catch (error: Exception) {
-                                ensureActive()
-                                ProviderHealthTracker.recordFailure(candidate.source.identity, server = "", error = error)
+                                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                                currentCoroutineContext().ensureActive()
+                                val isAudioMismatch = error is DirectAudioLanguageMismatchException ||
+                                    error.message?.contains("Requested soundtrack unavailable", ignoreCase = true) == true
+                                if (isAudioMismatch && !relaxedAudioPass) {
+                                    audioMismatchSources.add(candidate.source.identity)
+                                } else {
+                                    ProviderHealthTracker.recordFailure(candidate.source.identity, server = "", error = error)
+                                }
                                 if (error is SerienstreamVerificationRequired) {
                                     providerVerification = error
                                     throw error
@@ -2474,7 +2573,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                     excluded.add(checkNotNull(cineJoyRetryServer))
                                     cineJoyRetryServer = null
                                 } else {
-                                    if (!refreshPass && refreshablePlaybackFailure(error, resolvedStream = false)) {
+                                    if (!refreshPass && !isAudioMismatch &&
+                                        refreshablePlaybackFailure(error, resolvedStream = false)) {
                                         refreshable.add(candidate.source.identity)
                                     }
                                     exhaustedSources.add(candidate.source.identity)
@@ -2502,11 +2602,12 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                     hideSystemBars()
                     PlaybackStartupTiming.mark("stream_resolved")
                     try {
-                        val request = if (pinned) resolved else resolved.withMovieStartupAudio(candidate)
+                        val request = if (pinned || relaxedAudioPass) resolved else resolved.withMovieStartupAudio(candidate)
                         val attempt = startNative(request.copy(positionMs = resume, playing = false, preferEmbeddedSubtitles = auto, subtitleLanguage = language.lowercase()))
                         awaitNativeReady(resolved.url, attempt, candidate.expectsAudio())
                         verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(candidate))
                         rememberSuccessfulRoute(candidate, server, resolved)
+                        providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(candidate), candidate.source.identity)
                         applyPreparedCaptions(candidate, resolved, auto, language)
                         intent.putExtra("selection", candidate.nativeJson())
                         exhaustedSources.clear()
@@ -2537,7 +2638,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         } else {
                             cineJoyRetryServer = null
                             excludedBySource.getOrPut(candidate.source.identity) { mutableSetOf() }.add(server)
-                            if (!pinned && candidate.source.identity in SINGLE_ROUTE_PROVIDERS) exhaustedSources.add(candidate.source.identity)
+                            val count = (attemptsBySource[candidate.source.identity] ?: 0) + 1
+                            attemptsBySource[candidate.source.identity] = count
+                            if (!pinned && (candidate.source.identity in SINGLE_ROUTE_PROVIDERS || count >= 2)) {
+                                exhaustedSources.add(candidate.source.identity)
+                            }
                         }
                         controller?.stop()
                     }
@@ -2810,7 +2915,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         java.io.File(cacheDir, name).writeText(playbackRequest.toJson())
         val service = Intent(this, NativePlaybackService::class.java).putExtra("requestFile", name)
         sceneRange?.putInto(service)
-        if (playbackRequest.playing) ContextCompat.startForegroundService(this, service) else startService(service)
+        if (playbackRequest.playing) {
+            service.putExtra("foregroundStart", true)
+            ContextCompat.startForegroundService(this, service)
+        } else startService(service)
         return name
     }
 

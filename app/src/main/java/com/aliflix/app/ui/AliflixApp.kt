@@ -1551,7 +1551,7 @@ private fun AliflixAppContent(
 
         urlDialogProvider?.let { provider ->
             val currentUrl = when (provider) {
-                MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                 MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> provider.defaultBaseUrl
                 PlaybackProviderId.MIRURO -> provider.defaultBaseUrl
                 PlaybackProviderId.RAMOFLIX -> ramoflixConfig.baseUrl
@@ -1564,7 +1564,7 @@ private fun AliflixAppContent(
                 defaultUrl = provider.defaultBaseUrl,
                 onSave = { newUrl ->
                     when (provider) {
-                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                         MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit
                         PlaybackProviderId.MIRURO -> Unit
                         PlaybackProviderId.RAMOFLIX -> viewModel.updateRamoflixUrl(newUrl)
@@ -1574,7 +1574,7 @@ private fun AliflixAppContent(
                 },
                 onReset = {
                     when (provider) {
-                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
+                        MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY,
                         MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit
                         PlaybackProviderId.MIRURO -> Unit
                         PlaybackProviderId.RAMOFLIX -> viewModel.resetRamoflixUrl()

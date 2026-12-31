@@ -198,7 +198,8 @@ internal class TvWebResolver(private val activity: Activity) {
                 if (url.isBlank() || ref.isBlank()) return
                 val source = runCatching { URI(ref) }.getOrNull() ?: return
                 if (source.scheme != "https" || source.host != originHost ||
-                    PlaybackNavigationPolicy.isBlockedAdResource(url)) return
+                    PlaybackNavigationPolicy.isBlockedAdResource(url) ||
+                    PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url)) return
                 val mime = stream.optString("mimeType")
                 if (mime == "video/mp4" || mime == "application/x-mpegURL") {
                     accept(url, mime, ref, stream.optString("manifestKind") == "master")
@@ -240,8 +241,9 @@ internal class TvWebResolver(private val activity: Activity) {
             // while remaining hidden behind the opaque Compose UI (alpha = 0f).
             root.addView(host, 0, ViewGroup.LayoutParams(640, 360))
             host.addView(view, FrameLayout.LayoutParams(640, 360))
-            if (parent == null) {
-                view.loadUrl(top, mapOf("Referer" to candidate.referer))
+            if (parent == null || (batch.size == 1 && PlaybackNavigationPolicy.shouldLoadEmbedDirectly(candidate.embedUrl))) {
+                val loadUrl = if (parent == null) top else candidate.embedUrl
+                view.loadUrl(loadUrl, mapOf("Referer" to candidate.referer))
                 if (!bridge || !documentScript || topHost == "flixer.gd") domProbeJob = launch {
                     while (isActive && !result.isCompleted && !rendererGone) {
                         delay(300L)

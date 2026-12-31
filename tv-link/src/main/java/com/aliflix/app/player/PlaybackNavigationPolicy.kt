@@ -33,6 +33,35 @@ object PlaybackNavigationPolicy {
         "nontongo.win",
         "soap2night.cc",
         "cloudorchestranova.com",
+        "movy.sc",
+        "cinejoy.pk",
+        "vixsrc.to",
+        "punkflix.net",
+        "2embed.stream",
+        "vidsrc.sh",
+        "vidsrc.su",
+        "vidsrcme.ru",
+        "primesrc.me",
+        "vidfast.vc",
+        "vidfast.pro",
+        "vidcore.to",
+        "vidnest.org",
+        "mapple.fun",
+        "vidrock.net",
+        "moviepire.co",
+        "cinextream.cc",
+        "embedbandit.com",
+        "frembed.blog",
+        "ntwwju5fb.org",
+        "hls.lol",
+        "lightspeed.hls.lol",
+        "aurora.hls.lol",
+        "stellarconductornexus.com",
+        "vidy.st",
+        "vidzee.wtf",
+        "player.vidzee.wtf",
+        "vidrift.net",
+        "embed.vidrift.net",
     )
 
     /**
@@ -214,7 +243,92 @@ object PlaybackNavigationPolicy {
         "miruro.tv",
         "strm.cx",
         "keeply.top",
+        "movy.sc",
+        "cinejoy.pk",
+        "vixsrc.to",
+        "punkflix.net",
+        "cinextream.cc",
+        "vidfast.vc",
+        "vidcore.to",
+        "vidnest.org",
+        "mapple.fun",
+        "vidrock.net",
+        "moviepire.co",
+        "embedbandit.com",
+        "frembed.blog",
+        "ntwwju5fb.org",
+        "2embed.stream",
+        "vidsrc.sh",
+        "vidsrc.su",
+        "vidsrcme.ru",
+        "primesrc.me",
+        "vidlink.pro",
+        "hls.lol",
+        "lightspeed.hls.lol",
+        "aurora.hls.lol",
+        "stellarconductornexus.com",
+        "vidy.st",
+        "vidzee.wtf",
+        "player.vidzee.wtf",
+        "vidrift.net",
+        "embed.vidrift.net",
     )
+
+    val noRefererStreamHosts: Set<String> = setOf(
+        "hakunaymatata.com",
+    )
+
+    fun omitsRefererForStreamUrl(url: String): Boolean = runCatching {
+        val host = URI(url).cleanHost() ?: return false
+        host.matchesAnySuffix(noRefererStreamHosts)
+    }.getOrDefault(false)
+
+    /** Builds Referer/Origin headers for media requests, omitting them on CDNs that 429 on hotlink headers. */
+    fun streamRequestHeaders(streamUrl: String, referer: String): Map<String, String> {
+        val cleanRef = referer.trim()
+        if (cleanRef.isEmpty() || omitsRefererForStreamUrl(streamUrl)) return emptyMap()
+        return buildMap {
+            put("Referer", cleanRef)
+            runCatching { URI(cleanRef) }.getOrNull()?.let { uri ->
+                if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
+                    put("Origin", "${uri.scheme}://${uri.rawAuthority}")
+                }
+            }
+        }
+    }
+
+    val directEmbedHosts: Set<String> = setOf(
+        "atlantic.st",
+        "atlantic.bz",
+        "2embed.stream",
+        "vidsrc.sh",
+        "furniturebeast.nl",
+        "vidy.st",
+        "vidqueen.st",
+        "player.vidzee.wtf",
+        "ntwwju5fb.org",
+        "primesrc.me",
+    )
+
+    fun shouldLoadEmbedDirectly(url: String): Boolean = runCatching {
+        val uri = URI(url)
+        val host = uri.cleanHost() ?: return false
+        uri.scheme.equals("https", ignoreCase = true) && host.matchesAnySuffix(directEmbedHosts)
+    }.getOrDefault(false)
+
+    /** Rejects site intro bumpers and stock sample/blank videos that players mount before the real feature. */
+    fun isIgnoredNonFeatureMediaUrl(raw: String): Boolean = runCatching {
+        val uri = URI(raw)
+        val host = uri.cleanHost().orEmpty()
+        val path = uri.rawPath.orEmpty().lowercase()
+        if (host.matchesAnySuffix(setOf("cdn.plyr.io", "artplayer.org"))) return true
+        listOf(
+            "/videos/intro-mobile.mp4",
+            "/videos/intro.mp4",
+            "/static/blank.mp4",
+            "/assets/sample/video.mp4",
+        ).any(path::contains)
+    }.getOrDefault(false)
 
     fun isAllowedTopLevel(url: String, customHosts: Set<String> = emptySet()): Boolean = runCatching {
         val uri = URI(url)
@@ -312,6 +426,33 @@ object PlaybackNavigationPolicy {
             ?.value?.trim()?.lowercase()
         fetchDest in setOf("image", "font", "style", "manifest")
     }.getOrDefault(false)
+
+    /** Strict playlist URL filter shared by Phone and TV sniffers to ignore subtitles, audio-only, previews, and storyboards. */
+    fun isVideoPlaylistUrl(raw: String): Boolean {
+        if (isIgnoredNonFeatureMediaUrl(raw)) return false
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme !in setOf("https", "http") || uri.host.isNullOrBlank() || uri.userInfo != null) return false
+        val path = uri.rawPath.orEmpty().lowercase()
+        if (listOf(
+                "/sub/",
+                "/subs/",
+                "/subtitle",
+                "/captions",
+                "audio_only",
+                "audio-only",
+                "video_only",
+                "iframe",
+                "storyboard",
+                "preview",
+                "trickplay",
+            ).any { it in path }
+        ) {
+            return false
+        }
+        return path.endsWith(".m3u8") || path.endsWith("/master") ||
+            uri.rawQuery.orEmpty().split('&').any { it.equals("format=m3u8", ignoreCase = true) }
+    }
 
     private fun URI.cleanHost(): String? = host?.lowercase()?.removePrefix("www.")
 

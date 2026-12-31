@@ -237,7 +237,11 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
 
 internal fun filmoTitleMatches(page:Document,media:Media):Boolean {
     val visibleTitle = siteTitle(page.selectFirst("h1")?.text().orEmpty())
-    return visibleTitle == siteTitle(media.title) &&
+    val acceptedTitles = listOf(media.title, media.originalTitle)
+        .filter { it.isNotBlank() }
+        .map(::siteTitle)
+        .toSet()
+    return visibleTitle in acceptedTitles &&
         media.year.take(4).matches(Regex("[0-9]{4}")) &&
         page.select(".ft-meta-label").any { it.text().trim()==media.year.take(4) }
 }

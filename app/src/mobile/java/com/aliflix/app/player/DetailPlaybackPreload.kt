@@ -85,7 +85,12 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
             val preferred = ranked.firstOrNull { it.source.identity == preferences.effectiveGeneralProvider }
             val candidates = if (config.detailPreloadAllowWebView) {
                 buildList {
-                    addAll(ranked.take(config.detailPreloadMaxSources))
+                    val fastHttp = ranked.filter { it.source.identity.resolutionTier() == ProviderResolutionTier.LIGHTWEIGHT_HTTP }
+                    addAll(fastHttp.take(config.detailPreloadMaxSources))
+                    if (size < config.detailPreloadMaxSources) {
+                        addAll(ranked.filterNot { existing -> any { it.source.identity == existing.source.identity } }
+                            .take(config.detailPreloadMaxSources - size))
+                    }
                     if (preferred != null && none { it.source.identity == preferred.source.identity } &&
                         !ProviderHealthTracker.store.isInCooldown(preferred.source.identity)) {
                         add(preferred)

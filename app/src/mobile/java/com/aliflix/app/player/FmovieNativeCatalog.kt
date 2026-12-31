@@ -73,19 +73,54 @@ internal fun fmoviePageEmbeds(page: Document, selection: PlaybackSelection): Lis
         val loc = URI(page.location())
         if (loc.scheme == "https" && !loc.rawAuthority.isNullOrBlank()) "https://${loc.rawAuthority}" else null
     }.getOrNull() ?: selection.source.baseUrl.trimEnd('/')
-    return page.select("#servers .server").mapNotNull { server ->
+    val seenUrls = mutableSetOf<String>()
+    fun validEmbed(url: String): Boolean {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = parsed.host?.lowercase()?.removePrefix("www.").orEmpty()
+        return isNativeStreamUrl(url) && parsed.scheme == "https" && parsed.path != "/api/movie.php" &&
+            host.isNotBlank() && host != "cinesrc.st"
+    }
+    fun priorityFor(host: String, key: String): Int = when {
+        host.contains("vidfast") || key == "superembed" -> 0
+        host.contains("vidy.st") || key == "vidlink" -> 1
+        host.contains("vidrift") || key == "movieclub" -> 2
+        host.contains("vidzee") || key == "vidsrc2" -> 3
+        host.contains("furniturebeast") || key == "embedru" -> 5
+        else -> 4
+    }
+    val fromButtons = page.select("#servers .server").mapNotNull { server ->
         val name = server.text().trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val key: String
         val url = if (tv) {
-            val key = server.attr("data-load-embed-host").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            key = server.attr("data-load-embed-host").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val post = config.optString("post_id").takeIf { it.matches(Regex("[0-9]+")) } ?: return@mapNotNull null
             // The selected provider's own episode endpoint; no season-menu race or default S1E1.
             "$activeBase/?player_tv=$post&s=${selection.seasonNumber ?: 1}&e=${selection.episodeNumber ?: 1}&sv=${URLEncoder.encode(key, "UTF-8")}&tv=true"
         } else {
-            val key = Regex("loadServer\\(\\s*([A-Za-z0-9_]+)\\s*\\)")
+            key = Regex("loadServer\\(\\s*([A-Za-z0-9_]+)\\s*\\)")
                 .find(server.attr("onclick"))?.groupValues?.get(1) ?: return@mapNotNull null
             config.optString(key)
         }
-        val parsed = runCatching { URI(url) }.getOrNull() ?: return@mapNotNull null
-        if (isNativeStreamUrl(url) && parsed.scheme == "https" && parsed.path != "/api/movie.php") name to url else null
-    }.distinctBy { it.first }
+        if (!validEmbed(url) || !seenUrls.add(url)) return@mapNotNull null
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        Triple(priorityFor(host, key.lowercase()), name, url)
+    }
+    // Ramoflix's `var Servers = {...}` also exposes working mirrors (superembed/vidfast, vidsrc2/vidzee)
+    // that may not have visible button elements in the theme HTML.
+    val fromConfig = if (tv) emptyList() else listOf(
+        "superembed" to "VidFast",
+        "vidsrc2" to "VidZee",
+        "vidlink" to "Videasy",
+        "embedru" to "Vidsrc",
+        "movieclub" to "111movies",
+    ).mapNotNull { (key, fallbackName) ->
+        val url = config.optString(key)
+        if (!validEmbed(url) || !seenUrls.add(url)) return@mapNotNull null
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        Triple(priorityFor(host, key), fallbackName, url)
+    }
+    return (fromButtons + fromConfig)
+        .sortedBy { it.first }
+        .map { it.second to it.third }
+        .distinctBy { it.first }
 }

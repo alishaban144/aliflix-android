@@ -15,6 +15,7 @@ class PlaybackSourceFallbackTest {
     @Test fun onlyTransientConnectionsQualifyForProviderRefresh() {
         assertTrue(refreshablePlaybackFailure(java.net.SocketTimeoutException(), resolvedStream = false))
         assertTrue(refreshablePlaybackFailure(IllegalStateException(java.net.UnknownHostException()), resolvedStream = true))
+        assertFalse(refreshablePlaybackFailure(java.net.UnknownHostException(), resolvedStream = false))
         assertFalse(refreshablePlaybackFailure(NoNativeServersException(), resolvedStream = false))
         assertFalse(refreshablePlaybackFailure(IllegalArgumentException("Video identity mismatch"), resolvedStream = true))
     }
@@ -73,7 +74,7 @@ class PlaybackSourceFallbackTest {
         assertEquals(MobilePlaybackProvider.SERIENSTREAM, preferences.sourceFor(anime.copy(genres = listOf("Drama"))).identity)
     }
     @Test fun otherSourcesFallBackWithoutChangingEpisodeIdentity() {
-        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO)
+        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO)
         for (provider in (PlaybackProviderId.entries + MobilePlaybackProvider.entries)) {
             val preferences = PlaybackPreferences(moviepireBaseUrl = "https://moviepire.example")
             val episode = PlaybackSelection(Media(1396, MediaType.TV, "Breaking Bad"), 2, 3, "Bit by a Dead Bee",
@@ -137,16 +138,16 @@ class PlaybackSourceFallbackTest {
 
     @Test fun newSourcesPreserveExactEpisodeRoutes() {
         val series = Media(615, MediaType.TV, "Futurama")
-        assertEquals("https://www.movy.sx/tv/615/2/3?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(series, 2, 3))
+        assertEquals("https://www.movy.sc/tv/615/2/3?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(series, 2, 3))
         assertEquals("https://7movies.la/tv/615/watch?season=2&episode=3", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(series, 2, 3))
         val episode = PlaybackSelection(series, 2, 3, source = PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES))
         val embeds = preferredNativeEmbeds(episode)
         assertEquals(5, embeds.size)
-        assertEquals(episode.entryUrl, embeds.first().second)
-        assertTrue(embeds.drop(1).all { it.second.contains("/tv/615/2/3") })
+        assertEquals(episode.entryUrl, embeds.last().second)
+        assertTrue(embeds.dropLast(1).all { it.second.contains("/tv/615/2/3") })
         assertTrue(embeds.map { it.second }.distinct().size == embeds.size)
         val movie = Media(550, MediaType.MOVIE, "Fight Club")
-        assertEquals("https://www.movy.sx/movie/550?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(movie))
+        assertEquals("https://www.movy.sc/movie/550?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(movie))
         assertEquals("https://7movies.la/movie/550/watch", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(movie))
     }
 
@@ -205,7 +206,7 @@ class PlaybackSourceFallbackTest {
         val selection=PlaybackSelection(Media(180,MediaType.MOVIE,"Minority Report"),source=PlaybackSource(MobilePlaybackProvider.FILMO))
         val candidates=initialPlaybackRace(playbackSourceFallbacks(selection,PlaybackPreferences()))
         assertEquals(selection,candidates.first())
-        assertEquals(listOf(PlaybackProviderId.CINEJOY, MobilePlaybackProvider.SEVEN_MOVIES, PlaybackProviderId.MOVIEPIRE),
+        assertEquals(listOf(MobilePlaybackProvider.PUNKFLIX, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.FLIXER),
             candidates.drop(1).take(3).map { it.source.identity })
         assertTrue(candidates.size>1)
         var cleaned=false
@@ -248,5 +249,73 @@ class PlaybackSourceFallbackTest {
             }
         }
         assertNotEquals(MobilePlaybackProvider.FILMO, winner); val baseLegacy = PlaybackSelection(Media(550, MediaType.MOVIE, "Fight Club"), source = PlaybackSource(MobilePlaybackProvider.FLIXER)); listOf("DORABY", "ANIKURO").forEach { assertEquals(defaultGeneralPlaybackProvider(), nativeSelection(org.json.JSONObject(baseLegacy.nativeJson()).put("provider", it).toString()).source.identity) }
+    }
+
+
+    @Test fun nextProviderCyclesThroughEveryAvailableProviderWithoutPingPong() {
+        val movie = Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004", originalLanguage = "en")
+        val prefs = PlaybackPreferences()
+        val state = MobileProviderCycleState()
+        val key = playbackProgressKey(PlaybackSelection(movie))
+        val total = playbackSourceFallbacks(PlaybackSelection(movie, source = PlaybackSource(MobilePlaybackProvider.FLIXER)), prefs).size
+        val sequence = mutableListOf<PlaybackProvider>()
+        var current = PlaybackSelection(movie, source = PlaybackSource(MobilePlaybackProvider.FLIXER))
+        sequence.add(current.source.identity)
+        repeat(total - 1) {
+            val next = state.nextCandidates(current, prefs, key).first()
+            assertFalse("Ping-pong repeated ${next.source.identity} in $sequence", next.source.identity in sequence)
+            sequence.add(next.source.identity)
+            current = next
+            state.markVisited(key, current.source.identity)
+        }
+        assertEquals(total, sequence.distinct().size)
+        val wrapped = state.nextCandidates(current, prefs, key)
+        assertEquals(MobilePlaybackProvider.FLIXER, wrapped.first().source.identity)
+
+        state.markUnavailable(key, MobilePlaybackProvider.FILMO)
+        assertFalse(state.nextCandidates(current, prefs, key).any { it.source.identity == MobilePlaybackProvider.FILMO })
+
+        val otherKey = "movie:169813"
+        val other = PlaybackSelection(Media(169813, MediaType.MOVIE, "Short Term 12"), source = PlaybackSource(MobilePlaybackProvider.FLIXER))
+        assertTrue(state.nextCandidates(other, prefs, otherKey).any { it.source.identity == MobilePlaybackProvider.FILMO })
+    }
+
+    @Test fun nextProviderWrapsInStrictLruOrderWhenUnvisitedExhausted() {
+        val movie = Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004", originalLanguage = "en")
+        val prefs = PlaybackPreferences()
+        val state = MobileProviderCycleState()
+        val key = playbackProgressKey(PlaybackSelection(movie))
+        val providerA = MobilePlaybackProvider.FLIXER
+        val providerB = MobilePlaybackProvider.ATLANTIC
+        val providerC = MobilePlaybackProvider.ARROWTV
+        val selectionC = PlaybackSelection(movie, source = PlaybackSource(providerC))
+
+        // Simulate having visited A -> B -> C in that order.
+        state.markVisited(key, providerA)
+        state.markVisited(key, providerB)
+        state.markVisited(key, providerC)
+
+        // All remaining unvisited providers fail on tap 3 while on C.
+        val unvisited = state.unvisitedCandidates(selectionC, prefs, key)
+        assertTrue(unvisited.isNotEmpty())
+        unvisited.forEach { state.markUnavailable(key, it.source.identity) }
+
+        // Same-tap fallback returns [A, B] in strict oldest-visited-first (LRU) order.
+        assertTrue(state.unvisitedCandidates(selectionC, prefs, key).isEmpty())
+        assertEquals(
+            listOf(providerA, providerB),
+            state.revisitCandidates(selectionC, prefs, key).map { it.source.identity },
+        )
+
+        // Full round-robin after wrap-around: C -> A -> B -> C -> A (never A <-> B ping-pong).
+        val transitions = mutableListOf<PlaybackProvider>()
+        var current = selectionC
+        repeat(4) {
+            val next = state.revisitCandidates(current, prefs, key).first()
+            transitions.add(next.source.identity)
+            current = next
+            state.markVisited(key, current.source.identity)
+        }
+        assertEquals(listOf(providerA, providerB, providerC, providerA), transitions)
     }
 }

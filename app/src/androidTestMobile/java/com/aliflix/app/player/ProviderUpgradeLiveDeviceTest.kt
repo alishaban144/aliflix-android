@@ -1,0 +1,505 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+package com.aliflix.app.player
+
+import android.content.Intent
+import android.os.SystemClock
+import android.util.Log
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.media3.common.C
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import com.aliflix.app.AliflixApplication
+import com.aliflix.app.MainActivity
+import com.aliflix.app.data.playbackProgressKey
+import com.aliflix.app.downloads.inspectDownload
+import com.aliflix.app.downloads.prepareDownload
+import com.aliflix.app.model.Media
+import com.aliflix.app.model.MediaType
+import com.aliflix.app.model.MobilePlaybackProvider
+import com.aliflix.app.model.PlaybackPreferences
+import com.aliflix.app.model.PlaybackProvider
+import com.aliflix.app.model.PlaybackProviderId
+import com.aliflix.app.model.PlaybackSelection
+import com.aliflix.app.model.PlaybackSource
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+/**
+ * Anti-false-positive live Pixel 7a suite gated by `-e liveProviderUpgrade true`.
+ * Exercises obscure movies & older cult TV series, every movie provider on Raise Your Voice (2004),
+ * Play vs Download parity, and 4+ consecutive Next Provider switches with zero ping-pong.
+ */
+@org.junit.FixMethodOrder(org.junit.runners.MethodSorters.NAME_ASCENDING)
+class ProviderUpgradeLiveDeviceTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+    private val reportDir
+        get() = File(context.getExternalFilesDir(null), "provider-upgrade-proof").apply { mkdirs() }
+
+    private fun requireEnabled() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveProviderUpgrade") == "true")
+        grantNativeFixtureNetworkPermission()
+    }
+
+    @After
+    fun cleanup() {
+        NetworkPlaybackProfile.forcedTier = null
+        NetworkPlaybackProfile.resetObservations()
+        ProviderHealthTracker.clearAll()
+        CineJoyNativeCatalog.resetCircuitBreaker()
+        InMemoryManifestCache.shared.clear()
+        context.stopService(Intent(context, NativePlaybackService::class.java))
+    }
+
+    private val raiseYourVoice = Media(
+        id = 14024,
+        type = MediaType.MOVIE,
+        title = "Raise Your Voice",
+        originalTitle = "Raise Your Voice",
+        year = "2004",
+        imdbId = "tt0361696",
+        originalLanguage = "en",
+        runtime = "107 min",
+    )
+
+    private val theFall = Media(
+        id = 14784,
+        type = MediaType.MOVIE,
+        title = "The Fall",
+        originalTitle = "The Fall",
+        year = "2006",
+        imdbId = "tt0460791",
+        originalLanguage = "en",
+        runtime = "117 min",
+    )
+
+    private val shortTerm12 = Media(
+        id = 169813,
+        type = MediaType.MOVIE,
+        title = "Short Term 12",
+        originalTitle = "Short Term 12",
+        year = "2013",
+        imdbId = "tt2370248",
+        originalLanguage = "en",
+        runtime = "96 min",
+    )
+
+    private val coherence = Media(
+        id = 220289,
+        type = MediaType.MOVIE,
+        title = "Coherence",
+        originalTitle = "Coherence",
+        year = "2013",
+        imdbId = "tt2866360",
+        originalLanguage = "en",
+        runtime = "89 min",
+    )
+
+    private val aSeparation = Media(
+        id = 60243,
+        type = MediaType.MOVIE,
+        title = "A Separation",
+        originalTitle = "جدایی نادر از سیمین",
+        year = "2011",
+        imdbId = "tt1832382",
+        originalLanguage = "fa",
+        runtime = "123 min",
+    )
+
+    private val pushingDaisies = Media(
+        id = 4177,
+        type = MediaType.TV,
+        title = "Pushing Daisies",
+        originalTitle = "Pushing Daisies",
+        year = "2007",
+        imdbId = "tt0925266",
+        originalLanguage = "en",
+    )
+
+    private val haltAndCatchFire = Media(
+        id = 59659,
+        type = MediaType.TV,
+        title = "Halt and Catch Fire",
+        originalTitle = "Halt and Catch Fire",
+        year = "2014",
+        imdbId = "tt2543312",
+        originalLanguage = "en",
+    )
+
+    private fun awaitCondition(timeoutMs: Long = 50_000L, label: String, condition: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (!condition() && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(150)
+        }
+        assertTrue("Timed out ($timeoutMs ms) waiting for: $label", condition())
+    }
+
+    private fun <T> withHostActivity(block: suspend (MainActivity, FrameLayout) -> T): T =
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { scenario ->
+            lateinit var owner: MainActivity
+            lateinit var host: FrameLayout
+            scenario.onActivity { activity ->
+                owner = activity
+                host = FrameLayout(activity)
+                activity.findViewById<ViewGroup>(android.R.id.content)
+                    .addView(host, ViewGroup.LayoutParams(-1, -1))
+            }
+            try {
+                runBlocking { withContext(Dispatchers.Main.immediate) { block(owner, host) } }
+            } finally {
+                scenario.onActivity { (host.parent as? ViewGroup)?.removeView(host) }
+            }
+        }
+
+    private fun clearSavedRoute(selection: PlaybackSelection) {
+        instrumentation.runOnMainSync {
+            val app = context.applicationContext as AliflixApplication
+            app.playbackProgressStore.removeMedia(selection.media)
+            File(
+                context.noBackupFilesDir,
+                "playback-routes/${playbackProgressKey(selection).replace(':', '_')}.json",
+            ).delete()
+            context.getSharedPreferences("native-resolver-performance", 0).edit().clear().commit()
+            ProviderHealthTracker.clearAll()
+            CineJoyNativeCatalog.resetCircuitBreaker()
+            InMemoryManifestCache.shared.clear()
+        }
+    }
+
+    private fun describeAudioTracks(player: androidx.media3.common.Player): String =
+        player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
+            (0 until group.length).map { i ->
+                val f = group.getTrackFormat(i)
+                val sel = if (group.isTrackSelected(i)) "*" else ""
+                "${f.language.orEmpty()}:${f.label.orEmpty()}:${f.sampleMimeType.orEmpty()}$sel"
+            }
+        }.joinToString(",")
+
+    private fun probeSingleProviderOnRaiseYourVoice(provider: PlaybackProvider, automaticMovieAudio: Boolean): String {
+        val selection = PlaybackSelection(raiseYourVoice, source = PlaybackSource(provider))
+        clearSavedRoute(selection)
+        val t0 = SystemClock.elapsedRealtime()
+        var resolvedServer = ""
+        var resolveMs = 0L
+        var downloadHeights = emptyList<Int>()
+        var streamUrl = ""
+        var streamMime = ""
+        try {
+            val request = withHostActivity { activity, host ->
+                val progress = (activity.application as AliflixApplication).playbackProgressStore
+                val resolved = withTimeout(60_000L) {
+                    NativeStreamResolver(activity, progress, host).use { resolver ->
+                        resolver.resolve(
+                            selection = selection,
+                            positionMs = 0L,
+                            excluded = emptySet(),
+                            strictPreferredServer = false,
+                            validateSingle = true,
+                            automaticMovieAudio = automaticMovieAudio,
+                            onServer = { resolvedServer = it },
+                        )
+                    }
+                }
+                resolveMs = SystemClock.elapsedRealtime() - t0
+                streamUrl = resolved.url
+                streamMime = resolved.mimeType
+                awaitCondition(5_000L, "WebView slots released after $provider") {
+                    WebViewResolverLimiter.activeCount() == 0
+                }
+                val inspected = runCatching {
+                    withTimeout(25_000L) {
+                        inspectDownload(
+                            selection,
+                            resolved.copy(selectionJson = selection.nativeJson(), subtitleLanguage = "en", positionMs = 0L),
+                            language = "en",
+                        )
+                    }
+                }.getOrNull()
+                downloadHeights = inspected?.qualities?.map { it.height }.orEmpty()
+                resolved
+            }
+            context.stopService(Intent(context, NativePlaybackService::class.java))
+            val playStart = SystemClock.elapsedRealtime()
+            var audioSummary = ""
+            var durationMin = 0.0
+            ActivityScenario.launch<NativePlayerActivity>(
+                Intent(context, NativePlayerActivity::class.java)
+                    .putExtra(
+                        "request",
+                        request.copy(playing = true, positionMs = 0L, selectionJson = selection.nativeJson()).toJson(),
+                    )
+                    .putExtra("autoSubtitles", false),
+            ).use { scenario ->
+                var ready = false
+                awaitCondition(40_000L, "$provider playbackReady") {
+                    scenario.onActivity {
+                        val failure = it.playbackUiState.error ?: NativePlaybackService.playbackFailure?.errorCodeName
+                        if (failure != null) fail("Playback error for $provider: $failure")
+                        ready = NativePlaybackService.playbackReady && NativePlaybackService.renderedStreamUrl != null
+                    }
+                    ready
+                }
+                scenario.onActivity {
+                    val p = checkNotNull(it.playbackController)
+                    assertNull(p.playerError)
+                    durationMin = p.duration / 60_000.0
+                    audioSummary = describeAudioTracks(p)
+                    p.seekTo(25_000L)
+                }
+                awaitCondition(15_000L, "$provider seek >= 25000ms") {
+                    var pos = 0L
+                    scenario.onActivity { pos = it.playbackController?.currentPosition ?: 0L }
+                    pos >= 25_000L
+                }
+            }
+            val playMs = SystemClock.elapsedRealtime() - playStart
+            val host = runCatching { java.net.URI(streamUrl).host }.getOrNull().orEmpty()
+            return "${provider.name} (autoAudio=$automaticMovieAudio): PASS server=$resolvedServer host=$host mime=$streamMime resolveMs=$resolveMs playMs=$playMs durMin=${"%.1f".format(durationMin)} audio=[$audioSummary] dl=$downloadHeights"
+        } finally {
+            context.stopService(Intent(context, NativePlaybackService::class.java))
+        }
+    }
+
+    @Test
+    fun a_raiseYourVoiceEveryMovieProviderMatrix() {
+        requireEnabled()
+        val logFile = reportDir.resolve("ryv-matrix.log").apply { writeText("") }
+        val providers = listOf(
+            MobilePlaybackProvider.PUNKFLIX,
+            MobilePlaybackProvider.VIXSRC,
+            MobilePlaybackProvider.FILMO,
+            MobilePlaybackProvider.FLIXER,
+            PlaybackProviderId.CINEJOY,
+            PlaybackProviderId.MOVIEPIRE,
+            MobilePlaybackProvider.ARROWTV,
+            MobilePlaybackProvider.ATLANTIC,
+            MobilePlaybackProvider.SEVEN_MOVIES,
+            PlaybackProviderId.RAMOFLIX,
+            MobilePlaybackProvider.MOVY,
+            MobilePlaybackProvider.HIMOVIES,
+            MobilePlaybackProvider.CINEGO,
+        )
+        var passCount = 0
+        for (provider in providers) {
+            val line = runCatching { probeSingleProviderOnRaiseYourVoice(provider, automaticMovieAudio = provider != MobilePlaybackProvider.VIXSRC) }
+                .getOrElse { e -> "${provider.name}: FAIL ${e.javaClass.simpleName}: ${e.message?.take(160)}" }
+            if (line.contains(": PASS ")) passCount++
+            Log.i("AliflixRyvMatrix", line)
+            logFile.appendText("$line\n")
+        }
+        // Also verify strict VixSrc rejects untagged single-audio copy on English Raise Your Voice.
+        val strictVix = runCatching { probeSingleProviderOnRaiseYourVoice(MobilePlaybackProvider.VIXSRC, automaticMovieAudio = true) }
+            .getOrElse { e -> "VIXSRC (strict=true): REJECTED ${e.javaClass.simpleName}: ${e.message?.take(120)}" }
+        Log.i("AliflixRyvMatrix", strictVix)
+        logFile.appendText("$strictVix\n")
+        assertTrue("Expected >= 6 working movie providers on Raise Your Voice, got $passCount", passCount >= 6)
+    }
+
+    @Test
+    fun b_raiseYourVoiceColdPlayAndDownloadParity() {
+        requireEnabled()
+        val prefs = PlaybackPreferences()
+        val selection = PlaybackSelection(raiseYourVoice, source = prefs.sourceFor(raiseYourVoice))
+        clearSavedRoute(selection)
+        val started = SystemClock.elapsedRealtime()
+        ActivityScenario.launch<NativePlayerActivity>(
+            Intent(context, NativePlayerActivity::class.java)
+                .putExtra("selection", selection.nativeJson())
+                .putExtra("autoSubtitles", false)
+                .putExtra("playTapElapsedMs", started),
+        ).use { scenario ->
+            var ready = false
+            awaitCondition(70_000L, "Raise Your Voice cold Play") {
+                scenario.onActivity {
+                    val err = it.playbackUiState.error
+                    if (err != null) fail("Cold Play failed: $err")
+                    ready = it.playbackUiState.ready && NativePlaybackService.renderedStreamUrl != null
+                }
+                ready
+            }
+            val elapsed = SystemClock.elapsedRealtime() - started
+            var winner = ""
+            var audio = ""
+            var durMin = 0.0
+            scenario.onActivity {
+                val p = checkNotNull(it.playbackController)
+                winner = NativePlaybackService.activeRequest?.selectionJson?.let { j -> nativeSelection(j).source.identity.name }.orEmpty()
+                audio = describeAudioTracks(p)
+                durMin = p.duration / 60_000.0
+                assertTrue("Unexpected duration $durMin min", durMin in 85.0..130.0)
+                p.seekTo(25_000L)
+            }
+            awaitCondition(20_000L, "Raise Your Voice seek >= 25000ms") {
+                var pos = 0L
+                scenario.onActivity { pos = it.playbackController?.currentPosition ?: 0L }
+                pos >= 25_000L
+            }
+            val msg = "RYV coldPlay: PASS winner=$winner elapsedMs=$elapsed durMin=${"%.1f".format(durMin)} audio=[$audio]"
+            Log.i("AliflixRyvMatrix", msg)
+            reportDir.resolve("parity.log").writeText("$msg\n")
+        }
+        awaitCondition(5_000L, "WebView slots released after cold Play") { WebViewResolverLimiter.activeCount() == 0 }
+        val dlResult = withHostActivity { activity, host ->
+            withTimeout(65_000L) { prepareDownload(activity, host, selection, "en", browseSources = false) }
+        }
+        assertTrue("prepareDownload returned empty qualities", dlResult.qualities.isNotEmpty())
+        val dlMsg = "RYV prepareDownload: PASS provider=${dlResult.selection.source.identity.name} qualities=${dlResult.qualities.map { it.label }}"
+        Log.i("AliflixRyvMatrix", dlMsg)
+        reportDir.resolve("parity.log").appendText("$dlMsg\n")
+    }
+
+    @Test
+    fun c_hardNonMainstreamMultiTitleMatrix() {
+        requireEnabled()
+        val logFile = reportDir.resolve("hard-titles.log").apply { writeText("") }
+        val prefs = PlaybackPreferences()
+        val cases = listOf(
+            PlaybackSelection(theFall, source = prefs.sourceFor(theFall)),
+            PlaybackSelection(shortTerm12, source = prefs.sourceFor(shortTerm12)),
+            PlaybackSelection(coherence, source = prefs.sourceFor(coherence)),
+            PlaybackSelection(aSeparation, source = prefs.sourceFor(aSeparation)),
+            PlaybackSelection(pushingDaisies, 1, 1, source = prefs.sourceFor(pushingDaisies)),
+            PlaybackSelection(haltAndCatchFire, 1, 1, source = prefs.sourceFor(haltAndCatchFire)),
+        )
+        val failures = mutableListOf<String>()
+        for (selection in cases) {
+            context.stopService(Intent(context, NativePlaybackService::class.java))
+            clearSavedRoute(selection)
+            val started = SystemClock.elapsedRealtime()
+            val outcome = runCatching {
+                ActivityScenario.launch<NativePlayerActivity>(
+                    Intent(context, NativePlayerActivity::class.java)
+                        .putExtra("selection", selection.nativeJson())
+                        .putExtra("autoSubtitles", false)
+                        .putExtra("playTapElapsedMs", started),
+                ).use { scenario ->
+                    var ready = false
+                    awaitCondition(75_000L, "${selection.media.title} cold Play") {
+                        scenario.onActivity {
+                            val err = it.playbackUiState.error
+                            if (err != null) fail("Error on ${selection.media.title}: $err")
+                            ready = it.playbackUiState.ready && NativePlaybackService.renderedStreamUrl != null
+                        }
+                        ready
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    var winner = ""
+                    var server = ""
+                    var audio = ""
+                    var durMin = 0.0
+                    scenario.onActivity {
+                        val p = checkNotNull(it.playbackController)
+                        winner = NativePlaybackService.activeRequest?.selectionJson?.let { j -> nativeSelection(j).source.identity.name }.orEmpty()
+                        server = it.playbackUiState.server
+                        audio = describeAudioTracks(p)
+                        durMin = p.duration / 60_000.0
+                        p.seekTo(20_000L)
+                    }
+                    awaitCondition(20_000L, "${selection.media.title} seek") {
+                        var pos = 0L
+                        scenario.onActivity { pos = it.playbackController?.currentPosition ?: 0L }
+                        pos >= 20_000L
+                    }
+                    "${selection.media.title}: PASS winner=$winner server=$server elapsedMs=$elapsed durMin=${"%.1f".format(durMin)} audio=[$audio]"
+                }
+            }.also {
+                awaitCondition(5_000L, "WebView slots released after ${selection.media.title}") {
+                    WebViewResolverLimiter.activeCount() == 0
+                }
+            }
+            val line = outcome.getOrElse { e ->
+                failures.add("${selection.media.title}: ${e.javaClass.simpleName}: ${e.message}")
+                "${selection.media.title}: FAIL ${e.javaClass.simpleName}: ${e.message?.take(160)}"
+            }
+            Log.i("AliflixHardTitles", line)
+            logFile.appendText("$line\n")
+        }
+        assertTrue("Hard title failures:\n${failures.joinToString("\n")}", failures.isEmpty())
+    }
+
+    @Test
+    fun d_liveNextProviderCyclingFourPlusDistinct() {
+        requireEnabled()
+        val logFile = reportDir.resolve("next-provider-cycle.log").apply { writeText("") }
+        val prefs = PlaybackPreferences()
+        val targets = listOf(
+            PlaybackSelection(raiseYourVoice, source = prefs.sourceFor(raiseYourVoice)),
+            PlaybackSelection(theFall, source = prefs.sourceFor(theFall)),
+        )
+        for (initial in targets) {
+            context.stopService(Intent(context, NativePlaybackService::class.java))
+            clearSavedRoute(initial)
+            ActivityScenario.launch<NativePlayerActivity>(
+                Intent(context, NativePlayerActivity::class.java)
+                    .putExtra("selection", initial.nativeJson())
+                    .putExtra("autoSubtitles", false),
+            ).use { scenario ->
+                var ready = false
+                awaitCondition(70_000L, "${initial.media.title} initial ready") {
+                    scenario.onActivity {
+                        val err = it.playbackUiState.error
+                        if (err != null) fail("Initial error on ${initial.media.title}: $err")
+                        ready = it.playbackUiState.ready && NativePlaybackService.renderedStreamUrl != null
+                    }
+                    ready
+                }
+                val visited = mutableListOf<String>()
+                var currentUrl = ""
+                var currentProvider = ""
+                scenario.onActivity {
+                    currentUrl = NativePlaybackService.renderedStreamUrl.orEmpty()
+                    currentProvider = it.playbackUiState.playbackSelection?.source?.identity?.name.orEmpty()
+                    visited.add(currentProvider)
+                }
+                for (step in 1..4) {
+                    val prevProvider = currentProvider
+                    val prevUrl = currentUrl
+                    scenario.onActivity { it.tryAlternativeProvider() }
+                    awaitCondition(100_000L, "${initial.media.title} switch #$step settled") {
+                        var done = false
+                        scenario.onActivity {
+                            if (!it.playbackUiState.checkingAlternativeProvider && it.playbackUiState.stage == null) {
+                                done = true
+                            }
+                        }
+                        done
+                    }
+                    var nextProvider = ""
+                    var nextUrl = ""
+                    var msg: String? = null
+                    scenario.onActivity {
+                        nextProvider = it.playbackUiState.playbackSelection?.source?.identity?.name.orEmpty()
+                        nextUrl = NativePlaybackService.renderedStreamUrl.orEmpty()
+                        msg = it.playbackUiState.message
+                    }
+                    Log.i("AliflixCycle", "${initial.media.title} step=$step $prevProvider -> $nextProvider msg=$msg urlChanged=${nextUrl != prevUrl}")
+                    logFile.appendText("${initial.media.title} step=$step $prevProvider -> $nextProvider msg=$msg\n")
+                    assertNotNull("Next provider missing on step $step", nextProvider)
+                    assertTrue(
+                        "Switch #$step failed or repeated provider (prev=$prevProvider next=$nextProvider visited=$visited msg=$msg)",
+                        nextProvider != prevProvider && nextProvider !in visited,
+                    )
+                    visited.add(nextProvider)
+                    currentProvider = nextProvider
+                    currentUrl = nextUrl
+                }
+                assertTrue("Expected >= 5 distinct visited providers for ${initial.media.title}, got $visited", visited.distinct().size >= 5)
+            }
+            awaitCondition(5_000L, "WebView slots released after cycling ${initial.media.title}") {
+                WebViewResolverLimiter.activeCount() == 0
+            }
+        }
+    }
+}

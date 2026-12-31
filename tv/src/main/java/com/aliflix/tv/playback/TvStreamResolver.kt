@@ -57,11 +57,10 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
         "https://moviepire.ru/watch/$id" + if (series) "?s=$s&e=$e" else "")
     val sevenRoutes = routes(EmbedFamily.SEVEN, "7Movies", seven, seven + direct)
     val tail = listOfNotNull(
-        arrowRoutes.firstOrNull { it.label.endsWith("VidQueen") },
-        sevenRoutes.firstOrNull { it.label.endsWith("VidQueen") },
-        sevenRoutes.firstOrNull { it.label.endsWith("Streamrip") },
-        moviepire.firstOrNull { it.label.endsWith("Cine") },
-        TvProviderCandidate("Movy", "https://www.movy.sx/$route?play=true", "https://www.movy.sx/"),
+        sevenRoutes.firstOrNull { it.label.endsWith("Direct") },
+        arrowRoutes.firstOrNull { it.label.endsWith("Direct") },
+        moviepire.firstOrNull { it.label.endsWith("2Embed") },
+        TvProviderCandidate("Movy", "https://www.movy.sc/$route?play=true", "https://www.movy.sc/"),
     )
     return listOfNotNull(
         TvProviderCandidate("Flixer", "https://flixer.gd/watch/$route", "https://flixer.gd/"),
@@ -69,27 +68,21 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
         moviepire.firstOrNull { it.label.endsWith("Mist") },
         moviepire.firstOrNull { it.label.endsWith("Peach") },
         moviepire.firstOrNull { it.label.endsWith("Nero") },
+        moviepire.firstOrNull { it.label.endsWith("VidLink") },
         moviepire.firstOrNull { it.label.endsWith("Mistify") },
+        moviepire.firstOrNull { it.label.endsWith("VidZee") },
         arrowRoutes.firstOrNull { it.label.endsWith("Cinezo") },
         arrowRoutes.firstOrNull { it.label.endsWith("VidCine") },
         sevenRoutes.firstOrNull { it.label.endsWith("Cinezo") },
         sevenRoutes.firstOrNull { it.label.endsWith("Atlantic") },
-        moviepire.firstOrNull { it.label.endsWith("Vid") },
     ).plus(arrowRoutes).plus(sevenRoutes).plus(moviepire)
         .filterNot { candidate -> tail.any { it.embedUrl == candidate.embedUrl } }
         .plus(tail)
         .distinctBy { it.embedUrl }
 }
 
-internal fun isVideoPlaylist(raw: String): Boolean {
-    val uri = runCatching { URI(raw) }.getOrNull() ?: return false
-    if (uri.scheme !in setOf("https", "http") || uri.host == null || uri.userInfo != null) return false
-    val path = uri.path.orEmpty().lowercase()
-    if (listOf("/sub/", "/subs/", "/subtitle", "/captions", "audio_only", "audio-only", "video_only",
-            "iframe", "storyboard", "preview", "trickplay").any { it in path }) return false
-    return path.endsWith(".m3u8") || path.endsWith("/master") ||
-        uri.query.orEmpty().split('&').any { it.equals("format=m3u8", true) }
-}
+internal fun isVideoPlaylist(raw: String): Boolean =
+    com.aliflix.app.player.PlaybackNavigationPolicy.isVideoPlaylistUrl(raw)
 
 internal suspend fun <T> attemptOrNull(block: suspend () -> T): T? = try {
     block()
@@ -203,14 +196,8 @@ internal suspend fun preProbeStreamWithClient(
                 .header("User-Agent", stream.userAgent.ifBlank {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
                 })
-            if (stream.referer.isNotBlank()) {
-                builder.header("Referer", stream.referer)
-                runCatching { URI(stream.referer) }.getOrNull()?.let { ref ->
-                    if (ref.scheme != null && ref.rawAuthority != null) {
-                        builder.header("Origin", "${ref.scheme}://${ref.rawAuthority}")
-                    }
-                }
-            }
+            com.aliflix.app.player.PlaybackNavigationPolicy.streamRequestHeaders(url, stream.referer)
+                .forEach { (k, v) -> builder.header(k, v) }
             if (stream.cookie.isNotBlank() && URI(url).host.equals(URI(stream.url).host, true)) {
                 builder.header("Cookie", stream.cookie)
             }
@@ -360,6 +347,32 @@ class TvStreamResolver(private val context: Activity) {
     private val streamSubtitles = java.util.concurrent.ConcurrentHashMap<String, List<com.aliflix.tv.data.TvSubtitleOption>>()
     @Volatile private var lastSuccess = ""
     @Volatile private var cachedCineJoyServers: Pair<Long, List<String>>? = null
+    private val encDecLock = Any()
+    private var encDecFailures = 0
+    private var encDecOpenUntilMs = 0L
+
+    private fun isEncDecCircuitOpen(): Boolean = synchronized(encDecLock) {
+        val now = System.currentTimeMillis()
+        if (encDecOpenUntilMs > now) true else {
+            if (encDecOpenUntilMs > 0L) {
+                encDecOpenUntilMs = 0L
+                encDecFailures = 0
+            }
+            false
+        }
+    }
+
+    private fun recordEncDecSuccess() = synchronized(encDecLock) {
+        encDecFailures = 0
+        encDecOpenUntilMs = 0L
+    }
+
+    private fun recordEncDecFailure() = synchronized(encDecLock) {
+        encDecFailures++
+        if (encDecFailures >= 2) {
+            encDecOpenUntilMs = System.currentTimeMillis() + 90_000L
+        }
+    }
 
     fun streamSubtitlesFor(streamUrl: String): List<com.aliflix.tv.data.TvSubtitleOption> =
         if (streamUrl.isBlank()) emptyList() else streamSubtitles[streamUrl].orEmpty()
@@ -405,15 +418,18 @@ class TvStreamResolver(private val context: Activity) {
         preferredProvider: String?,
         lowQuality: Boolean,
         excluded: Set<String>,
+        excludedFamilies: Set<String> = emptySet(),
         enrichMedia: (suspend (TvMedia) -> TvMedia)? = null,
     ): Flow<Pair<String, TvStream>> = channelFlow {
+        fun isExcluded(label: String): Boolean =
+            label in excluded || tvProviderFamily(label) in excludedFamilies
         val titleKey = if (media.type == TvMediaType.TV) "${media.key}:s$season:e$episode" else media.key
         val preferLow = lowQuality || profile.isConstrainedTv
         val emittedAny = AtomicBoolean(false)
         val originalAudioHit = CompletableDeferred<Unit>()
         val fastPhaseDone = CompletableDeferred<Unit>()
         val punkflixMissed = AtomicBoolean(false)
-        val fastCount = (if ("Punkflix" !in excluded) 1 else 0) + (if ("VixSrc" !in excluded) 1 else 0)
+        val fastCount = (if (!isExcluded("Punkflix")) 1 else 0) + (if (!isExcluded("VixSrc")) 1 else 0)
         val fastRemaining = AtomicInteger(fastCount)
         if (fastCount == 0) fastPhaseDone.complete(Unit)
 
@@ -441,7 +457,7 @@ class TvStreamResolver(private val context: Activity) {
         }
 
         // PHASE 1A: Punkflix pure-HTTP direct HLS (~100-300ms, zero WebView!)
-        if ("Punkflix" !in excluded) {
+        if (!isExcluded("Punkflix")) {
             launch(Dispatchers.IO) {
                 var fastReleased = false
                 fun releaseFast() {
@@ -499,7 +515,7 @@ class TvStreamResolver(private val context: Activity) {
         }
 
         // PHASE 1B: VixSrc pure-HTTP direct HLS (~550-800ms, multi-bitrate 480p/720p + multi-audio!)
-        if ("VixSrc" !in excluded) {
+        if (!isExcluded("VixSrc")) {
             launch(Dispatchers.IO) {
                 try {
                     val started = SystemClock.elapsedRealtime()
@@ -534,7 +550,7 @@ class TvStreamResolver(private val context: Activity) {
         }
 
         // PHASE 1C: Filmo direct HTTP (Movies — zero WebView, fast VOE HLS/MP4!)
-        if (media.type == TvMediaType.MOVIE && "Filmo" !in excluded) {
+        if (media.type == TvMediaType.MOVIE && !isExcluded("Filmo")) {
             launch(Dispatchers.IO) {
                 val started = SystemClock.elapsedRealtime()
                 val stream = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveFilmo(metadata.await()) } }
@@ -552,7 +568,7 @@ class TvStreamResolver(private val context: Activity) {
 
         // PHASE 1D: AniWorld direct HTTP & Miruro fallback (Japanese Anime TV)
         if (media.isJapaneseAnimeTv()) {
-            if ("AniWorld" !in excluded) {
+            if (!isExcluded("AniWorld")) {
                 launch(Dispatchers.IO) {
                     val started = SystemClock.elapsedRealtime()
                     val (directStream, fallbackEmbed) = attemptOrNull {
@@ -563,7 +579,7 @@ class TvStreamResolver(private val context: Activity) {
                         emittedAny.set(true)
                         android.util.Log.i("AliflixTvResolve", "AniWorld OK ${elapsed}ms")
                         send("AniWorld" to directStream)
-                    } else if (fallbackEmbed != null && fallbackEmbed.label !in excluded) {
+                    } else if (fallbackEmbed != null && !isExcluded(fallbackEmbed.label)) {
                         android.util.Log.i("AliflixTvResolve", "AniWorld EMBED ${elapsed}ms")
                         awaitWebViewSlotReady()
                         webGate.withPermit {
@@ -579,10 +595,10 @@ class TvStreamResolver(private val context: Activity) {
                     }
                 }
             }
-            if ("Miruro" !in excluded) {
+            if (!isExcluded("Miruro")) {
                 launch(Dispatchers.IO) {
                     val miruro = attemptOrNull { withTimeoutOrNull(7_000L) { directCatalogs.resolveMiruroEmbed(media, episode) } }
-                    if (miruro != null && miruro.label !in excluded) {
+                    if (miruro != null && !isExcluded(miruro.label)) {
                         awaitWebViewSlotReady()
                         webGate.withPermit {
                             val started = SystemClock.elapsedRealtime()
@@ -602,12 +618,15 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
-        // PHASE 2A: HiMovies / CineGo direct HTTP lookup (Indian titles)
-        if (media.isIndianTitle()) {
+        // PHASE 2A: HiMovies / CineGo direct HTTP lookup (ALL titles — prioritized early for Indian titles!)
+        if (!isExcluded("HiMovies") || !isExcluded("CineGo")) {
             launch(Dispatchers.IO) {
-                val indian = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveIndianEmbeds(metadata.await(), season, episode) } }
-                    .orEmpty().filterNot { it.label in excluded }
-                for (cand in indian.take(3)) {
+                if (!media.isIndianTitle()) {
+                    withTimeoutOrNull(1_800L) { fastPhaseDone.await() }
+                }
+                val embeds = attemptOrNull { withTimeoutOrNull(9_000L) { directCatalogs.resolveCatalogueEmbeds(metadata.await(), season, episode) } }
+                    .orEmpty().filterNot { isExcluded(it.label) }
+                for (cand in embeds.take(4)) {
                     launch {
                         awaitWebViewSlotReady()
                         webGate.withPermit {
@@ -628,17 +647,32 @@ class TvStreamResolver(private val context: Activity) {
             }
         }
 
-        // PHASE 1E/2B: CineJoy serialized (Semaphore(1)) so enc-dec.app is never throttled.
-        launch(Dispatchers.IO) {
+        // PHASE 1E/2B: CineJoy serialized (Semaphore(1)) with circuit breaker + direct WebView fallback.
+        if (!isExcluded("CineJoy")) launch(Dispatchers.IO) {
             withTimeoutOrNull(900L) { fastPhaseDone.await() }
             if (emittedAny.get()) {
                 preparingState.first { !it }
                 delay(400L)
             }
+            if (isEncDecCircuitOpen()) {
+                val route = if (media.type == TvMediaType.TV) "tv/${media.id}/${season.coerceAtLeast(1)}/${episode.coerceAtLeast(1)}" else "movie/${media.id}"
+                val webCand = TvProviderCandidate("CineJoy", "https://cinejoy.pk/watch/$route", CINEJOY_REFERER)
+                awaitWebViewSlotReady()
+                webGate.withPermit {
+                    preparingState.first { !it }
+                    val hit = attemptOrNull { web.resolve(listOf(webCand), 9_000L) { preProbeStream(it, preferLow) } }
+                    if (hit != null) {
+                        emittedAny.set(true)
+                        send(hit)
+                    }
+                }
+                return@launch
+            }
             val gate = Semaphore(1)
             val requested = mutableSetOf<String>()
+            val webFallbackStarted = AtomicBoolean(false)
             fun orderedServers(names: List<String>) = names.distinct()
-                .filterNot { "CineJoy / $it" in excluded }
+                .filterNot { isExcluded("CineJoy / $it") }
                 .sortedBy { rank("CineJoy / $it", preferredProvider, titleKey = titleKey) }
             fun enqueue(servers: List<String>) {
                 for (server in servers.take(6)) {
@@ -646,10 +680,26 @@ class TvStreamResolver(private val context: Activity) {
                     val label = "CineJoy / $server"
                     launch {
                         gate.withPermit {
+                            if (isEncDecCircuitOpen()) {
+                                if (webFallbackStarted.compareAndSet(false, true)) {
+                                    val route = if (media.type == TvMediaType.TV) "tv/${media.id}/${season.coerceAtLeast(1)}/${episode.coerceAtLeast(1)}" else "movie/${media.id}"
+                                    val webCand = TvProviderCandidate("CineJoy", "https://cinejoy.pk/watch/$route", CINEJOY_REFERER)
+                                    awaitWebViewSlotReady()
+                                    webGate.withPermit {
+                                        preparingState.first { !it }
+                                        val hit = attemptOrNull { web.resolve(listOf(webCand), 9_000L) { preProbeStream(it, preferLow) } }
+                                        if (hit != null) {
+                                            emittedAny.set(true)
+                                            send(hit)
+                                        }
+                                    }
+                                }
+                                return@withPermit
+                            }
                             preparingState.first { !it }
                             val started = SystemClock.elapsedRealtime()
                             val stream = attemptOrNull {
-                                withTimeoutOrNull(14_000L) { resolveCineJoyServer(media, season, episode, server, lowQuality) }
+                                withTimeoutOrNull(7_000L) { resolveCineJoyServer(media, season, episode, server, lowQuality) }
                             }
                             val elapsed = SystemClock.elapsedRealtime() - started
                             if (stream == null || !preProbeStream(stream, preferLowBitrate = preferLow)) {
@@ -673,14 +723,14 @@ class TvStreamResolver(private val context: Activity) {
         // PHASE 2C: WebView fallback queue — NEVER spawns Chromium while Phase 1 runs or Media3 prepares.
         val queueLock = Any()
         val queue = tvRoutes(media, season, episode)
-            .filterNot { it.label in excluded }
+            .filterNot { isExcluded(it.label) }
             .sortedBy { rank(it.label, preferredProvider, it.embedUrl, titleKey) }
             .toMutableList()
         val discovery = async(Dispatchers.IO) {
-            attemptOrNull {
+            if (isExcluded("Ramoflix")) emptyList() else attemptOrNull {
                 withTimeoutOrNull(8_000L) { directCatalogs.resolveRamoflix(media, season, episode) }
-            }.orEmpty().filterNot { it.label in excluded }
-                .take(3)
+            }.orEmpty().filterNot { isExcluded(it.label) }
+                .take(4)
         }
         var addedMirrors = false
         var slot = 0
@@ -770,7 +820,10 @@ class TvStreamResolver(private val context: Activity) {
             append("&tmdb=${media.id}&server=${enc(server)}")
             if (media.type == TvMediaType.TV) append("&season=${season.coerceAtLeast(1)}&episode=${episode.coerceAtLeast(1)}")
         }
-        val encPayload = httpGetText("$CINEJOY_ENC?url=${enc(inner)}") ?: return null
+        val encPayload = withTimeoutOrNull(4_500L) { httpGetText("$CINEJOY_ENC?url=${enc(inner)}") } ?: run {
+            recordEncDecFailure()
+            return null
+        }
         val encJson = JSONObject(encPayload)
         if (encJson.optInt("status") != 200) return null
         val encResult = encJson.getJSONObject("result")
@@ -792,8 +845,13 @@ class TvStreamResolver(private val context: Activity) {
             .header("Origin", CINEJOY_REFERER.trimEnd('/'))
             .header("User-Agent", CINEJOY_UA)
             .build()
-        val decJson = JSONObject(cineJoyHttp.fetch(decReq).toString(Charsets.UTF_8))
+        val decBytes = withTimeoutOrNull(4_500L) { attemptOrNull { cineJoyHttp.fetch(decReq) } } ?: run {
+            recordEncDecFailure()
+            return null
+        }
+        val decJson = JSONObject(decBytes.toString(Charsets.UTF_8))
         if (decJson.optInt("status") != 200) return null
+        recordEncDecSuccess()
         val streams = decJson.optJSONObject("result")?.optJSONObject("data")?.optJSONArray("stream") ?: return null
         for (i in 0 until streams.length()) {
             val item = streams.optJSONObject(i) ?: continue

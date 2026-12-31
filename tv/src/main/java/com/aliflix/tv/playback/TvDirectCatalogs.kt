@@ -52,161 +52,50 @@ internal data class TvDirectStreamHit(
     val durationMs: Long = 0L,
 )
 
-private val ISO_LANG_GROUPS: List<Set<String>> = listOf(
-    setOf("en", "eng"),
-    setOf("de", "ger", "deu"),
-    setOf("ko", "kor"),
-    setOf("ja", "jpn"),
-    setOf("fr", "fre", "fra"),
-    setOf("es", "spa"),
-    setOf("it", "ita"),
-    setOf("pt", "por"),
-    setOf("ru", "rus"),
-    setOf("zh", "zho", "chi"),
-    setOf("ar", "ara"),
-    setOf("hi", "hin"),
-    setOf("te", "tel"),
-    setOf("ta", "tam"),
-    setOf("tr", "tur"),
-    setOf("nl", "dut", "nld"),
-    setOf("pl", "pol"),
-    setOf("sv", "swe"),
-    setOf("da", "dan"),
-    setOf("no", "nor"),
-    setOf("fi", "fin"),
-    setOf("id", "ind"),
-    setOf("th", "tha"),
-    setOf("vi", "vie"),
-)
-
-internal fun languageMatches(candidate: String, originalLanguage: String): Boolean {
-    val c = candidate.trim().lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
-    val o = originalLanguage.trim().lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
-    if (c.isBlank() || o.isBlank()) return false
-    if (c == o) return true
-    return ISO_LANG_GROUPS.any { c in it && o in it }
-}
+internal fun languageMatches(candidate: String, originalLanguage: String): Boolean =
+    com.aliflix.app.player.languageMatches(candidate, originalLanguage)
 
 internal fun parsePunkflixResponse(jsonText: String, originalLanguage: String): TvDirectStreamHit? {
-    val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
-    val streamObj = root.optJSONObject("stream") ?: return null
-    val url = streamObj.optString("hls").ifBlank { streamObj.optString("original") }.trim()
-    val uri = runCatching { URI(url) }.getOrNull() ?: return null
-    if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return null
-    val audioArr = root.optJSONArray("audio")
-    val langs = if (audioArr != null) {
-        (0 until audioArr.length()).mapNotNull { i ->
-            audioArr.optJSONObject(i)?.optString("language")?.trim()?.lowercase(Locale.ROOT)
-                ?.takeIf { it.isNotBlank() }
-        }
-    } else emptyList()
-    val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
-    val matchesOriginal = normOrig.isBlank() || normOrig == "und" || langs.isEmpty() ||
-        langs.any { it == "und" || languageMatches(it, normOrig) }
-    val subArr = root.optJSONArray("subtitles")
-    val subtitles = if (subArr != null) {
-        (0 until subArr.length()).mapNotNull { i ->
-            val sub = subArr.optJSONObject(i) ?: return@mapNotNull null
-            val subUrl = sub.optString("url").trim()
-            val subUri = runCatching { URI(subUrl) }.getOrNull() ?: return@mapNotNull null
-            if (subUri.scheme != "https" || subUri.host.isNullOrBlank() || subUri.userInfo != null) return@mapNotNull null
-            val rawLang = sub.optString("language").trim()
-            val langCode = subtitleLanguage(rawLang)
-            if (langCode.length !in 2..3) return@mapNotNull null
-            val title = sub.optString("title").ifBlank { sub.optString("label") }.trim()
-            if (isPartialSubtitleName(title) || isPartialSubtitleName(subUrl)) return@mapNotNull null
-            val hi = isHearingImpairedName(title)
-            TvSubtitleOption(
-                id = "punkflix:$subUrl",
-                languageCode = langCode,
-                languageName = title.ifBlank { langCode.uppercase(Locale.ROOT) },
-                releaseName = "Stream · ${title.ifBlank { langCode.uppercase(Locale.ROOT) }}",
-                fileName = subUri.path.substringAfterLast('/').ifBlank { "$langCode.vtt" },
-                hearingImpaired = hi,
-                downloadToken = "",
-                hashMatched = true,
-                directUrl = subUrl,
-                referer = "https://player.vidcine.net/",
-                exactMuxed = true,
-                source = "punkflix",
-            )
-        }.distinctBy { it.directUrl }
-    } else emptyList()
+    val parsed = com.aliflix.app.player.parsePunkflixJson(jsonText, originalLanguage) ?: return null
+    val subtitles = parsed.subtitles.mapNotNull { sub ->
+        val subUri = runCatching { URI(sub.url) }.getOrNull() ?: return@mapNotNull null
+        val langCode = subtitleLanguage(sub.rawLanguage)
+        if (langCode.length !in 2..3) return@mapNotNull null
+        if (isPartialSubtitleName(sub.title) || isPartialSubtitleName(sub.url)) return@mapNotNull null
+        TvSubtitleOption(
+            id = "punkflix:${sub.url}",
+            languageCode = langCode,
+            languageName = sub.title.ifBlank { langCode.uppercase(Locale.ROOT) },
+            releaseName = "Stream · ${sub.title.ifBlank { langCode.uppercase(Locale.ROOT) }}",
+            fileName = subUri.path.substringAfterLast('/').ifBlank { "$langCode.vtt" },
+            hearingImpaired = sub.hearingImpaired || isHearingImpairedName(sub.title),
+            downloadToken = "",
+            hashMatched = true,
+            directUrl = sub.url,
+            referer = com.aliflix.app.player.PUNKFLIX_REFERER,
+            exactMuxed = true,
+            source = "punkflix",
+        )
+    }.distinctBy { it.directUrl }
     return TvDirectStreamHit(
         label = "Punkflix",
         stream = TvStream(
-            url = url,
-            mime = "application/x-mpegURL",
-            referer = "https://player.vidcine.net/",
+            url = parsed.url,
+            mime = parsed.mimeType,
+            referer = parsed.referer,
             userAgent = TV_DIRECT_BROWSER_UA,
         ),
-        matchesOriginalAudio = matchesOriginal,
+        matchesOriginalAudio = parsed.matchesOriginalAudio,
         subtitles = subtitles,
-        durationMs = root.optLong("duration_ms", 0L).coerceAtLeast(0L),
+        durationMs = parsed.durationMs,
     )
 }
 
-internal fun parseVixSrcMasterUrl(embedHtml: String): String? {
-    val idx = embedHtml.indexOf("window.masterPlaylist")
-    if (idx < 0) return null
-    val slice = embedHtml.substring(idx, minOf(embedHtml.length, idx + 800))
-    val rawUrl = Regex("""url\s*:\s*['"]([^'"]+)['"]""").find(slice)?.groupValues?.get(1)?.trim() ?: return null
-    val token = Regex("""['"]token['"]\s*:\s*['"]([^'"]+)['"]""").find(slice)?.groupValues?.get(1)?.trim() ?: return null
-    val expires = Regex("""['"]expires['"]\s*:\s*['"]([^'"]+)['"]""").find(slice)?.groupValues?.get(1)?.trim() ?: return null
-    val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
-    if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return null
-    val canPlayFhd = Regex("""window\.canPlayFHD\s*=\s*true\b""").containsMatchIn(embedHtml)
-    val sep = if ('?' in rawUrl) '&' else '?'
-    val encToken = URLEncoder.encode(token, "UTF-8")
-    val encExpires = URLEncoder.encode(expires, "UTF-8")
-    return "$rawUrl${sep}token=$encToken&expires=$encExpires${if (canPlayFhd) "&h=1" else ""}"
-}
+internal fun parseVixSrcMasterUrl(embedHtml: String): String? =
+    com.aliflix.app.player.parseVixSrcMasterUrl(embedHtml)
 
-private val hlsLanguageAttrRegex = Regex("""LANGUAGE="([^"]+)"""", RegexOption.IGNORE_CASE)
-private val hlsDefaultAttrRegex = Regex("""DEFAULT=(YES|NO)""", RegexOption.IGNORE_CASE)
-private val hlsAutoSelectAttrRegex = Regex("""AUTOSELECT=(YES|NO)""", RegexOption.IGNORE_CASE)
-
-internal fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<String, Boolean> {
-    val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
-    if (normOrig.isBlank() || normOrig == "und" || languageMatches("it", normOrig)) {
-        return playlist to true
-    }
-    val lines = playlist.split('\n')
-    var matchIdx = -1
-    for (i in lines.indices) {
-        val clean = lines[i].trim()
-        if (!clean.startsWith("#EXT-X-MEDIA:", ignoreCase = true) || !clean.contains("TYPE=AUDIO", ignoreCase = true)) continue
-        val lang = hlsLanguageAttrRegex.find(clean)?.groupValues?.get(1).orEmpty()
-        if (languageMatches(lang, normOrig)) {
-            matchIdx = i
-            break
-        }
-    }
-    if (matchIdx < 0) return playlist to false
-    val out = ArrayList<String>(lines.size)
-    for (i in lines.indices) {
-        val line = lines[i]
-        val cr = if (line.endsWith('\r')) "\r" else ""
-        val clean = line.trimEnd('\r')
-        if (!clean.trimStart().startsWith("#EXT-X-MEDIA:", ignoreCase = true) || !clean.contains("TYPE=AUDIO", ignoreCase = true)) {
-            out.add(line)
-            continue
-        }
-        val updated = if (i == matchIdx) {
-            var next = if (hlsDefaultAttrRegex.containsMatchIn(clean)) {
-                hlsDefaultAttrRegex.replace(clean, "DEFAULT=YES")
-            } else "$clean,DEFAULT=YES"
-            next = if (hlsAutoSelectAttrRegex.containsMatchIn(next)) {
-                hlsAutoSelectAttrRegex.replace(next, "AUTOSELECT=YES")
-            } else "$next,AUTOSELECT=YES"
-            next
-        } else {
-            hlsDefaultAttrRegex.replace(clean, "DEFAULT=NO")
-        }
-        out.add(updated + cr)
-    }
-    return out.joinToString("\n") to true
-}
+internal fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<String, Boolean> =
+    com.aliflix.app.player.rewriteVixSrcMasterAudio(playlist, originalLanguage)
 
 private const val TV_DIRECT_BROWSER_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
@@ -558,9 +447,8 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         null
     }
 
-    suspend fun resolveIndianEmbeds(media: TvMedia, season: Int, episode: Int): List<TvProviderCandidate> =
+    suspend fun resolveCatalogueEmbeds(media: TvMedia, season: Int, episode: Int): List<TvProviderCandidate> =
         withContext(Dispatchers.IO) {
-            if (!media.isIndianTitle()) return@withContext emptyList()
             val out = mutableListOf<TvProviderCandidate>()
             // HiMovies
             attemptOrNull {
@@ -693,7 +581,8 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         const val TV_BROWSER_UA = TV_DIRECT_BROWSER_UA
         val INDIAN_PLAYER_HOSTS = setOf(
             "moviesapi.to", "megacloudx.net", "vidfast.vc", "vidfast.pro", "vixsrc.to",
-            "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "primesrc.me", "player.vidlove.cc",
+            "vidsrcme.ru", "vidsrc.cc", "vidsrc.sh", "vidsrc.su", "vidlink.pro",
+            "primesrc.me", "player.vidlove.cc", "cinextream.cc", "ntwwju5fb.org",
         )
 
         fun verifiedIndianPlayerUrl(value: String): String? = runCatching {
@@ -722,33 +611,53 @@ internal fun tvRamoflixEmbeds(
     if (config.optString(if (series) "tvid" else "id") != media.id.toString()) return emptyList()
     val origin = URI(page.location())
     if (origin.scheme != "https" || origin.host != "ramoflix.org" || origin.userInfo != null) return emptyList()
-    return page.select("#servers .server").mapNotNull { server ->
+    val seenUrls = mutableSetOf<String>()
+    fun priorityFor(host: String, key: String, name: String): Int = when {
+        key == "movieclub" || name.equals("111movies", true) -> 0
+        key == "vidlink" || name.equals("Videasy", true) || host.contains("vidy.st") -> 1
+        key == "superembed" || host.contains("vidfast") -> 2
+        key == "vidsrc2" || host.contains("vidzee") -> 3
+        key == "embedru" || host.contains("furniturebeast") -> 5
+        else -> 4
+    }
+    val fromButtons = page.select("#servers .server").mapNotNull { server ->
         val name = server.text().trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val key: String
         val link = if (series) {
             val post = config.optString("post_id").takeIf { it.matches(Regex("[0-9]+")) } ?: return@mapNotNull null
-            val key = server.attr("data-load-embed-host").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            key = server.attr("data-load-embed-host").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val encoded = URLEncoder.encode(key, "UTF-8")
             "https://ramoflix.org/?player_tv=$post&s=$season&e=$episode&sv=$encoded&tv=true"
         } else {
-            val key = Regex("""loadServer\(\s*([A-Za-z0-9_]+)\s*\)""")
+            key = Regex("""loadServer\(\s*([A-Za-z0-9_]+)\s*\)""")
                 .find(server.attr("onclick"))?.groupValues?.get(1) ?: return@mapNotNull null
             config.optString(key)
         }
         val url = runCatching { URI(link) }.getOrNull() ?: return@mapNotNull null
         val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||
-            url.path == "/api/movie.php" || host == "cinesrc.st") {
+            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(link)) {
             return@mapNotNull null
         }
-        val key = if (series) server.attr("data-load-embed-host").lowercase(Locale.ROOT)
-        else Regex("""loadServer\(\s*([A-Za-z0-9_]+)\s*\)""").find(server.attr("onclick"))?.groupValues?.get(1)?.lowercase(Locale.ROOT).orEmpty()
-        val priority = when {
-            key == "movieclub" || name.equals("111movies", true) -> 0
-            key == "vidlink" || name.equals("Videasy", true) -> 1
-            else -> 2
+        priorityFor(host, key.lowercase(Locale.ROOT), name) to TvProviderCandidate("Ramoflix / $name", link, page.location())
+    }
+    val fromConfig = if (series) emptyList() else listOf(
+        "superembed" to "VidFast",
+        "vidsrc2" to "VidZee",
+        "vidlink" to "Videasy",
+        "embedru" to "Vidsrc",
+        "movieclub" to "111movies",
+    ).mapNotNull { (key, fallbackName) ->
+        val link = config.optString(key)
+        val url = runCatching { URI(link) }.getOrNull() ?: return@mapNotNull null
+        val host = url.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+        if (url.scheme != "https" || host.isNullOrBlank() || url.userInfo != null ||
+            url.path == "/api/movie.php" || host == "cinesrc.st" || !seenUrls.add(link)) {
+            return@mapNotNull null
         }
-        priority to TvProviderCandidate("Ramoflix / $name", link, page.location())
-    }.sortedBy { it.first }.map { it.second }.distinctBy { it.embedUrl }
+        priorityFor(host, key, fallbackName) to TvProviderCandidate("Ramoflix / $fallbackName", link, page.location())
+    }
+    return (fromButtons + fromConfig).sortedBy { it.first }.map { it.second }.distinctBy { it.embedUrl }
 }
 
 internal fun TvMedia.isJapaneseAnimeTv(): Boolean =

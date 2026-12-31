@@ -130,6 +130,8 @@ class MediaTest {
         assertEquals(
             listOf(
                 MobilePlaybackProvider.FLIXER,
+                MobilePlaybackProvider.VIXSRC,
+                MobilePlaybackProvider.PUNKFLIX,
                 MobilePlaybackProvider.SERIENSTREAM,
                 PlaybackProviderId.CINEJOY,
                 PlaybackProviderId.MOVIEPIRE,

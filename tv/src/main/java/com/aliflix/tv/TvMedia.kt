@@ -36,95 +36,11 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 
-/** Strip broken relative #EXT-X-MEDIA:TYPE=SUBTITLES entries and dangling SUBTITLES= attrs from Punkflix masters. */
-internal fun stripPunkflixBrokenSubtitles(playlist: String): String {
-    if (!playlist.contains("SUBTITLES", ignoreCase = true)) return playlist
-    val lines = playlist.lines()
-    var changed = false
-    val filtered = ArrayList<String>(lines.size)
-    for (line in lines) {
-        val clean = line.trimStart()
-        if (clean.startsWith("#EXT-X-MEDIA:", ignoreCase = true) &&
-            clean.contains("TYPE=SUBTITLES", ignoreCase = true)
-        ) {
-            changed = true
-            continue
-        }
-        if (clean.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) &&
-            clean.contains("SUBTITLES=", ignoreCase = true)
-        ) {
-            val updated = line
-                .replace(Regex(""",?\s*SUBTITLES="[^"]*"""", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("""#EXT-X-STREAM-INF:\s*,\s*""", RegexOption.IGNORE_CASE), "#EXT-X-STREAM-INF:")
-            if (updated != line) changed = true
-            filtered += updated
-        } else {
-            filtered += line
-        }
-    }
-    return if (!changed) playlist else filtered.joinToString("\n")
-}
+internal fun stripPunkflixBrokenSubtitles(playlist: String): String =
+    com.aliflix.app.player.stripPunkflixBrokenSubtitles(playlist)
 
-private class PunkflixPlaylistSanitizerDataSource(
-    private val upstream: DataSource,
-) : DataSource {
-    private var buffered: ByteArrayInputStream? = null
-    private var resolvedUri: Uri? = null
-    private var resolvedHeaders: Map<String, List<String>> = emptyMap()
-    private var upstreamOpen = false
-
-    override fun addTransferListener(transferListener: TransferListener) =
-        upstream.addTransferListener(transferListener)
-
-    override fun open(dataSpec: DataSpec): Long {
-        upstreamOpen = true
-        val len = upstream.open(dataSpec)
-        resolvedUri = upstream.uri ?: dataSpec.uri
-        resolvedHeaders = upstream.responseHeaders
-        val uriText = (resolvedUri ?: dataSpec.uri).toString()
-        val isMaster = dataSpec.position == 0L &&
-            (len <= 1_000_000L || len == C.LENGTH_UNSET.toLong()) &&
-            (uriText.contains(".m3u8", ignoreCase = true) || resolvedHeaders.entries.any { (k, v) ->
-                k.equals("Content-Type", true) && v.any { it.contains("mpegurl", true) }
-            })
-        if (!isMaster) return len
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
-        while (true) {
-            val n = upstream.read(buf, 0, buf.size)
-            if (n < 0) break
-            if (n > 0) out.write(buf, 0, n)
-        }
-        upstreamOpen = false
-        runCatching { upstream.close() }
-        val raw = out.toByteArray()
-        val text = raw.toString(Charsets.UTF_8)
-        val clean = stripPunkflixBrokenSubtitles(text)
-        val finalBytes = if (clean == text) raw else clean.toByteArray(Charsets.UTF_8)
-        buffered = ByteArrayInputStream(finalBytes)
-        return finalBytes.size.toLong()
-    }
-
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        return buffered?.read(buffer, offset, length) ?: upstream.read(buffer, offset, length)
-    }
-
-    override fun getUri(): Uri? = resolvedUri ?: upstream.uri
-    override fun getResponseHeaders(): Map<String, List<String>> =
-        if (buffered != null) resolvedHeaders else upstream.responseHeaders
-
-    override fun close() {
-        buffered?.close()
-        buffered = null
-        resolvedUri = null
-        resolvedHeaders = emptyMap()
-        if (upstreamOpen) {
-            upstreamOpen = false
-            upstream.close()
-        }
-    }
-}
+private typealias PunkflixPlaylistSanitizerDataSource =
+    com.aliflix.app.player.PunkflixPlaylistSanitizerDataSource
 
 /**
  * Universal retry policy across ALL TV streaming providers:
@@ -132,57 +48,10 @@ private class PunkflixPlaylistSanitizerDataSource(
  * - Fails fast on expired signed URLs (401, 403, 410) so TvActivity immediately refreshes the URL.
  * - Never lets a subtitle/text segment error abort playback.
  */
-internal class TvLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
-    private fun isTransientSocketOrPlaylistError(error: Throwable?): Boolean {
-        var cur: Throwable? = error
-        var depth = 0
-        while (cur != null && depth < 6) {
-            if (cur is java.io.EOFException ||
-                cur is java.net.SocketException ||
-                cur is java.net.SocketTimeoutException ||
-                cur is java.io.InterruptedIOException ||
-                cur is HlsPlaylistTracker.PlaylistStuckException
-            ) {
-                return true
-            }
-            cur = cur.cause
-            depth++
-        }
-        return false
-    }
-
-    override fun isEligibleForFallback(exception: IOException): Boolean {
-        val code = (exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-        return code in setOf(502, 504) || isTransientSocketOrPlaylistError(exception) || super.isEligibleForFallback(exception)
-    }
-
-    override fun getMinimumLoadableRetryCount(dataType: Int): Int =
-        if (dataType == C.DATA_TYPE_MEDIA) 6 else 4
-
-    override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-        val code = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-        if (code in setOf(401, 403, 410)) return C.TIME_UNSET
-        if (info.errorCount > 6) return C.TIME_UNSET
-        if (isTransientSocketOrPlaylistError(info.exception)) {
-            return (300L shl (info.errorCount - 1).coerceIn(0, 3)).coerceAtMost(2_500L)
-        }
-        if (code != null && code !in setOf(408, 429, 500, 502, 503, 504)) {
-            return super.getRetryDelayMsFor(info)
-        }
-        return (300L shl (info.errorCount - 1).coerceIn(0, 3)).coerceAtMost(2_500L)
-    }
-}
+internal class TvLoadErrorPolicy : com.aliflix.app.player.UniversalLoadErrorPolicy()
 
 internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): DataSource.Factory {
-    val headers = buildMap {
-        if (referer.isNotBlank()) {
-            put("Referer", referer)
-            val ref = runCatching { Uri.parse(referer) }.getOrNull()
-            if (ref?.scheme != null && ref.encodedAuthority != null) {
-                put("Origin", "${ref.scheme}://${ref.encodedAuthority}")
-            }
-        }
-    }
+    val headers = com.aliflix.app.player.PlaybackNavigationPolicy.streamRequestHeaders(url, referer)
     val factory = OkHttpDataSource.Factory(TvPlaybackHttp.streamingClient)
         .setUserAgent(userAgent.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36" })
         .setDefaultRequestProperties(headers)

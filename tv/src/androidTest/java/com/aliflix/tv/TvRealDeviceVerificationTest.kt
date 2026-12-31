@@ -193,7 +193,7 @@ class TvRealDeviceVerificationTest {
             scenario.onActivity { act ->
                 if (excludedProviders.isNotEmpty()) {
                     val origSources = act.sources
-                    act.sources = { m, s, e, pref, low, failed ->
+                    act.sources = { m, s, e, pref, low, failed, _ ->
                         origSources(m, s, e, pref, low, failed + excludedProviders)
                     }
                 }

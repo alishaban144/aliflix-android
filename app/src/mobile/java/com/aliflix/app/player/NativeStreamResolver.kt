@@ -122,6 +122,30 @@ internal class NativeStreamResolver(
         reportServers = onServers
         startupAudioLanguage = if (automaticMovieAudio && selection.media.type == com.aliflix.app.model.MediaType.MOVIE)
             filmoStartupLanguage(selection.media) else ""
+        if (selection.source.identity == MobilePlaybackProvider.VIXSRC) {
+            if ("VixSrc" in excluded) throw NoNativeServersException()
+            onServers(listOf("VixSrc")); onServer("VixSrc")
+            return VixSrcNativeCatalog.resolve(
+                selection = selection,
+                positionMs = positionMs,
+                requireOriginalAudio = automaticMovieAudio,
+            ).also {
+                close()
+                if (validateSingle) validateStream(selection, it)
+            }
+        }
+        if (selection.source.identity == MobilePlaybackProvider.PUNKFLIX) {
+            if ("Punkflix" in excluded) throw NoNativeServersException()
+            onServers(listOf("Punkflix")); onServer("Punkflix")
+            return PunkflixNativeCatalog.resolve(
+                selection = selection,
+                positionMs = positionMs,
+                requireOriginalAudio = automaticMovieAudio,
+            ).also {
+                close()
+                if (validateSingle) validateStream(selection, it)
+            }
+        }
         if (selection.source.identity.isIndianCatalogue) {
             val servers = try { IndianPlaybackCatalogue.resolveServers(selection) } catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -130,25 +154,53 @@ internal class NativeStreamResolver(
             }
             android.util.Log.d("AliflixSite", "${selection.source.identity.name}: ${servers.size} listed servers")
             onServers(servers.map { it.server })
+            val titleKey = selection.key
             val candidates = servers.filter { it.server !in excluded && (!strictPreferredServer || it.server == preferredServer) }
-                .sortedBy { it.server != preferredServer }
+                .sortedWith(
+                    compareBy<SitePlaybackLink>(
+                        { it.server != preferredServer },
+                        { if (ProviderHealthTracker.store.isInCooldown(selection.source.identity, it.server)) 1 else 0 },
+                    ),
+                )
             if (candidates.isEmpty()) throw NoNativeServersException()
-            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 32_000 else 24_000) {
+            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 45_000 else 36_000) {
                 firstSuccessful(candidates.mapIndexed { index, link -> suspend {
                     if (index > 0 && !strictPreferredServer) delay(450)
                     val child = NativeStreamResolver(activity, progress, host)
                     children.add(child)
+                    var resolvedTarget = ""
                     try {
-                        withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 18_000 else 13_000) {
+                        withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 28_000 else 22_000) {
                             val target = IndianPlaybackCatalogue.playerUrl(link)
-                            val resolved = child.resolveSingle(selection, positionMs, emptySet(), link.server,
-                                listOf(link.server to target), true) {}
+                            resolvedTarget = target
+                            val targetHost = runCatching { java.net.URI(target).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+                            val resolved = if (targetHost == "vixsrc.to") {
+                                try {
+                                    VixSrcNativeCatalog.resolve(
+                                        selection = selection,
+                                        positionMs = positionMs,
+                                        requireOriginalAudio = automaticMovieAudio,
+                                    )
+                                } catch (directError: Exception) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (directError is DirectAudioLanguageMismatchException) throw directError
+                                    child.resolveSingle(selection, positionMs, emptySet(), link.server,
+                                        listOf(link.server to target), true) {}
+                                }
+                            } else {
+                                child.resolveSingle(selection, positionMs, emptySet(), link.server,
+                                    listOf(link.server to target), true) {}
+                            }
                             child.close()
                             if (validateSingle) validateStream(selection, resolved)
+                            ProviderHealthTracker.store.recordEmbedHostSuccess(target, titleKey)
                             link.server to resolved
                         }
                     } catch (error: Exception) {
                         currentCoroutineContext().ensureActive()
+                        if (resolvedTarget.isNotBlank() && error !is DirectAudioLanguageMismatchException) {
+                            ProviderHealthTracker.store.recordEmbedHostFailure(resolvedTarget, titleKey)
+                        }
                         android.util.Log.d("AliflixSite", "${selection.source.identity.name}: ${link.server} ${error.javaClass.simpleName}")
                         throw error
                     } finally {
@@ -203,14 +255,34 @@ internal class NativeStreamResolver(
             } finally { adapter.close(); miruro = null }
         }
         if (selection.source.identity == PlaybackProviderId.CINEJOY) {
-            return CineJoyNativeCatalog.resolve(
-                selection, positionMs, excluded, preferredServer,
-                onServers, strictPreferredServer,
-                lowQuality = forceLowQuality || (respectPlaybackQualityPreference &&
-                    (activity.application as com.aliflix.app.AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality == PreferredVideoQuality.LOW),
-                validate = { request -> if (validateSingle && !strictPreferredServer) validateStream(selection, request) },
-                onServer = onServer,
-            ).also { close() }
+            return try {
+                CineJoyNativeCatalog.resolve(
+                    selection, positionMs, excluded, preferredServer,
+                    onServers, strictPreferredServer,
+                    lowQuality = forceLowQuality || (respectPlaybackQualityPreference &&
+                        (activity.application as com.aliflix.app.AliflixApplication).playerSettingsStore.settings.value.preferredVideoQuality == PreferredVideoQuality.LOW),
+                    validate = { request -> if (validateSingle && !strictPreferredServer) validateStream(selection, request) },
+                    onServer = onServer,
+                ).also { close() }
+            } catch (apiDown: CineJoyApiUnavailableException) {
+                if (strictPreferredServer || "CineJoy" in excluded) throw apiDown
+                android.util.Log.w("AliflixSite", "CineJoy API unavailable; falling back to direct WebView route")
+                val fallback = listOf("CineJoy" to checkNotNull(selection.entryUrl))
+                onServers(listOf("CineJoy"))
+                resolveSingle(
+                    selection = selection,
+                    positionMs = positionMs,
+                    excluded = excluded,
+                    preferredServer = "CineJoy",
+                    allDirect = fallback,
+                    strictPreferredServer = false,
+                    budgetOverrideMs = if (networkConfig.tier == NetworkTier.SLOW) 28_000L else 20_000L,
+                    onServer = onServer,
+                ).also {
+                    close()
+                    if (validateSingle) validateStream(selection, it)
+                }
+            }
         }
         if (selection.source.identity == MobilePlaybackProvider.FLIXER) {
             if ("Flixer" in excluded) throw NoNativeServersException()
@@ -250,17 +322,17 @@ internal class NativeStreamResolver(
             val singleRaceCap = if (!strictPreferredServer &&
                 selection.source.identity in SINGLE_ROUTE_PROVIDERS && parallelism == 1) {
                 when (networkConfig.tier) {
-                    NetworkTier.SLOW -> 22_000L
-                    NetworkTier.MODERATE -> 15_000L
-                    NetworkTier.FAST -> 12_000L
+                    NetworkTier.SLOW -> 28_000L
+                    NetworkTier.MODERATE -> 22_000L
+                    NetworkTier.FAST -> 18_000L
                 }
             } else null
             return resolveSingle(selection, positionMs, excluded, preferredServer, embeds, strictPreferredServer, budgetOverrideMs = singleRaceCap, onServer = onServer)
                 .also { close(); if (validateSingle) validateStream(selection, it) }
         }
-        val hedgeMultiRoute = !strictPreferredServer && candidates.size > 1 && networkConfig.maxWebViewResolvers >= 2
-        val effectiveParallelism = if (hedgeMultiRoute) minOf(maxOf(parallelism, 2), networkConfig.maxWebViewResolvers)
-            else minOf(parallelism.coerceAtLeast(1), networkConfig.maxWebViewResolvers)
+        // Respect caller parallelism during multi-provider races so one provider never starves siblings of WebView slots.
+        val effectiveParallelism = minOf(parallelism.coerceAtLeast(1), networkConfig.maxWebViewResolvers)
+        val hedgeMultiRoute = effectiveParallelism >= 2 && candidates.size > 1
         val perServerBudget = if (candidates.size > 1 && !strictPreferredServer) {
             perServerHedgeBudgetMillis(selection.source.identity, networkConfig)
         } else null
@@ -315,9 +387,11 @@ internal class NativeStreamResolver(
     private suspend fun resolveFlixer(selection: PlaybackSelection, positionMs: Long): NativePlaybackRequest {
         val config = NetworkPlaybackProfile.current(activity)
         val budget = if (config.tier == NetworkTier.SLOW) 40_000L else 30_000L
-        val staleTimeoutMs = if (config.tier == NetworkTier.SLOW) 15_000L else 9_000L
-        return WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
-            withTimeout(budget) {
+        val staleTimeoutMs = if (config.tier == NetworkTier.SLOW) 18_000L else 12_000L
+        val queueCapMs = if (config.tier == NetworkTier.SLOW) 75_000L else 55_000L
+        return withTimeout(queueCapMs) {
+            WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
+                withTimeout(budget) {
                 val controller = WebPlayerController(activity, progress, nativePreparation = true)
                 web = controller
                 view = controller.viewFor(selection)
@@ -352,6 +426,7 @@ internal class NativeStreamResolver(
                 } finally {
                     close()
                 }
+                }
             }
         }
     }
@@ -371,8 +446,10 @@ internal class NativeStreamResolver(
             ?: if (selection.source.identity == PlaybackProviderId.MIRURO) maxOf(resolveBudgetMillis(selection.source.identity), 25_000L)
             else resolveBudgetMillis(selection.source.identity)
         val budget = if (budgetOverrideMs == null && config.tier == NetworkTier.SLOW) maxOf(baseBudget, 35_000L) else baseBudget
-        return WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
-            withTimeout(budget) {
+        val queueCapMs = if (config.tier == NetworkTier.SLOW) 75_000L else 55_000L
+        return withTimeout(queueCapMs) {
+            WebViewResolverLimiter.withSlot(config.maxWebViewResolvers) {
+                withTimeout(budget) {
                 val direct = if (strictPreferredServer) {
                     allDirect.firstOrNull { it.first == preferredServer && it.first !in excluded }
                 } else if (preferredServer != null) {
@@ -427,6 +504,7 @@ internal class NativeStreamResolver(
                     @Suppress("UNREACHABLE_CODE") error("No playable stream")
                 } finally {
                     close()
+                }
                 }
             }
         }

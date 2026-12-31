@@ -73,7 +73,9 @@ class WebPlayerController(
     @Volatile internal var nativeLoadFailed: Boolean = false
 
     private fun rememberNativeStream(candidate: JSONObject?) {
-        if (candidate != null && shouldReplaceNativeStream(nativeStream, candidate)) {
+        val url = candidate?.optString("url").orEmpty()
+        if (candidate != null && !PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url) &&
+            shouldReplaceNativeStream(nativeStream, candidate)) {
             nativeStream = candidate
             nativeStreamReceivedAt = SystemClock.elapsedRealtime()
         }
@@ -88,7 +90,9 @@ class WebPlayerController(
         val url = stream.optString("url")
         if (!isNativeStreamUrl(url)) return null
         val rawReferer = stream.optString("referer")
-        val requestReferer = if (selection.source.identity == MobilePlaybackProvider.FLIXER) {
+        val requestReferer = if (PlaybackNavigationPolicy.omitsRefererForStreamUrl(url)) {
+            ""
+        } else if (selection.source.identity == MobilePlaybackProvider.FLIXER) {
             runCatching { URI(rawReferer) }.getOrNull()
                 ?.takeIf { !it.scheme.isNullOrBlank() && !it.rawAuthority.isNullOrBlank() }
                 ?.let { "${it.scheme}://${it.rawAuthority}/" }
@@ -138,7 +142,7 @@ class WebPlayerController(
             """.trimIndent(),
         ) { value ->
             val url = value?.trim('"').orEmpty()
-            if (!isNativeStreamUrl(url)) return@evaluateJavascript
+            if (!isNativeStreamUrl(url) || PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url)) return@evaluateJavascript
             // A wrapper document has no meaningful URL of its own, so only accept a probe that
             // can name the page the manifest was requested from.
             val referer = view.url?.takeIf { it.startsWith("https://") } ?: return@evaluateJavascript
@@ -730,6 +734,11 @@ class WebPlayerController(
                 view.loadUrl(nativeEmbedUrl)
                 return
             }
+            if (PlaybackNavigationPolicy.shouldLoadEmbedDirectly(nativeEmbedUrl)) {
+                // CSP frame-ancestors / anti-framing hosts (e.g. Atlantic, 2Embed, VidSrc) fail inside loadDataWithBaseURL iframes.
+                view.loadUrl(nativeEmbedUrl, mapOf("Referer" to selection.source.baseUrl))
+                return
+            }
             val safeEmbed=android.text.TextUtils.htmlEncode(nativeEmbedUrl)
             view.loadDataWithBaseURL(selection.entryUrl,
                 "<html><meta name='viewport' content='width=device-width,initial-scale=1'><body style='margin:0;background:black'><iframe src='$safeEmbed' allow='autoplay; fullscreen' style='border:0;width:100vw;height:100vh'></iframe></body></html>",
@@ -1225,34 +1234,25 @@ class WebPlayerController(
                         // Network-level manifest sniffer across ALL frames & nested cross-origin iframes:
                         // rescues embeds whose sub-iframe origin isn't in DOCUMENT_START_SCRIPT rules and
                         // eliminates JS polling lag the moment the .m3u8 request leaves WebView.
-                        if (nativePreparation && !blockedByShield && isLikelySniffedHlsUrl(targetUrl)) {
+                        if (nativePreparation && !blockedByShield && PlaybackNavigationPolicy.isVideoPlaylistUrl(targetUrl)) {
                             val reqReferer = request.requestHeaders?.entries
                                 ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
                                 ?.value?.takeIf { isNativeStreamUrl(it) }
                                 ?: nativeEmbedUrl
                                 ?: activeSelection?.entryUrl.orEmpty()
+                            val pathOnly = targetUrl.substringBefore('?').substringBefore('#').lowercase()
+                            val isMaster = pathOnly.contains("master") || pathOnly.contains("playlist")
                             val candidate = JSONObject()
                                 .put("url", targetUrl)
                                 .put("mimeType", "application/x-mpegURL")
                                 .put("referer", reqReferer)
-                                .put("manifestKind", if (targetUrl.contains("master", ignoreCase = true) || targetUrl.contains("playlist", ignoreCase = true)) "master" else "variant")
+                                .put("manifestKind", if (isMaster) "master" else "variant")
                             view?.post {
-                                if (nativePreparation && shouldReplaceNativeStream(nativeStream, candidate)) {
-                                    nativeStream = candidate
-                                    if (nativeStreamReceivedAt == 0L) nativeStreamReceivedAt = SystemClock.elapsedRealtime()
-                                }
+                                if (nativePreparation) rememberNativeStream(candidate)
                             }
                         }
                     }
                     return super.shouldInterceptRequest(view, request)
-                }
-
-                private fun isLikelySniffedHlsUrl(url: String): Boolean {
-                    val lower = url.lowercase()
-                    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return false
-                    if (!lower.contains(".m3u8")) return false
-                    val path = lower.substringBefore('?').substringBefore('#')
-                    return path.endsWith(".m3u8")
                 }
 
                 override fun onReceivedError(
@@ -1532,7 +1532,9 @@ class WebPlayerController(
         if (nativePreparation && nativeEmbedUrl != null) return
         when (selection.source.identity) {
             PlaybackProviderId.CINEJOY -> Unit // Exact TMDB movie/episode route, native HLS discovery.
-            MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.SEVEN_MOVIES,
+            MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM,
+            MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX,
+            MobilePlaybackProvider.MOVY, MobilePlaybackProvider.SEVEN_MOVIES,
             MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC,
             MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit // Native mobile catalogues and exact TMDB routes.
             PlaybackProviderId.RAMOFLIX -> alignRamoflixContent(view, selection)
