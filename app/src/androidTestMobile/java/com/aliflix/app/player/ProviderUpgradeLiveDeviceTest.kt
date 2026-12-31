@@ -24,12 +24,17 @@ import com.aliflix.app.model.PlaybackProviderId
 import com.aliflix.app.model.PlaybackSelection
 import com.aliflix.app.model.PlaybackSource
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -514,5 +519,116 @@ class ProviderUpgradeLiveDeviceTest {
                 WebViewResolverLimiter.activeCount() == 0
             }
         }
+    }
+
+    @Test
+    fun e_wave2HiMoviesDirectPreloadHandoffAndExpiredDownloadRefresh() {
+        requireEnabled()
+        val logFile = File(reportDir, "wave2-proof.log").apply { writeText("") }
+
+        // 1. Live HiMovies (AKCloud -> vixsrc.to pure HTTP) on The Fall (2006, TMDB 14784, English).
+        val hmSelection = PlaybackSelection(theFall, source = PlaybackSource(MobilePlaybackProvider.HIMOVIES))
+        clearSavedRoute(hmSelection)
+        val hmT0 = SystemClock.elapsedRealtime()
+        var hmServer = ""
+        val hmRequest = withHostActivity { activity, host ->
+            val progress = (activity.application as AliflixApplication).playbackProgressStore
+            withTimeout(25_000L) {
+                NativeStreamResolver(activity, progress, host).use { resolver ->
+                    resolver.resolve(
+                        selection = hmSelection,
+                        positionMs = 0L,
+                        excluded = emptySet(),
+                        strictPreferredServer = false,
+                        validateSingle = true,
+                        parallelism = 2,
+                        automaticMovieAudio = true,
+                        allowVerification = false,
+                        onServer = { hmServer = it },
+                    )
+                }
+            }
+        }
+        val hmResolveMs = SystemClock.elapsedRealtime() - hmT0
+        assertEquals("AKCloud", hmServer)
+        val hmLine = "HiMovies The Fall: PASS server=$hmServer resolveMs=$hmResolveMs url=${hmRequest.url.take(80)}"
+        Log.i("ProviderUpgradeLive", hmLine)
+        logFile.appendText("$hmLine\n")
+
+        // 2. Live DetailPreloadStore -> prepareDownload instant handoff (no re-resolution of preloaded provider).
+        val dlT0 = SystemClock.elapsedRealtime()
+        val prepared = withHostActivity { activity, host ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            val session = DetailPreloadStore.Session(hmSelection, 0L, scope)
+            val deferred = CompletableDeferred<DetailPreloadStore.Entry?>()
+            deferred.complete(DetailPreloadStore.Entry(hmSelection, hmServer, hmRequest))
+            session.result = deferred
+            DetailPreloadStore.current = session
+            try {
+                com.aliflix.app.downloads.prepareDownload(
+                    activity = activity,
+                    host = host,
+                    selection = hmSelection.copy(source = PlaybackSource(MobilePlaybackProvider.FLIXER)),
+                    language = "",
+                    browseSources = false,
+                )
+            } finally {
+                if (DetailPreloadStore.current === session) DetailPreloadStore.current = null
+                session.cancel()
+            }
+        }
+        val dlHandoffMs = SystemClock.elapsedRealtime() - dlT0
+        assertEquals(MobilePlaybackProvider.HIMOVIES, prepared.selection.source.identity)
+        assertTrue("Expected instant preload handoff qualities", prepared.qualities.isNotEmpty())
+        assertTrue("Expected handoff in < 8s, got ${dlHandoffMs}ms", dlHandoffMs < 8_000L)
+        val preloadLine = "DetailPreload->Download handoff: PASS provider=${prepared.selection.source.identity} ms=$dlHandoffMs qualities=${prepared.qualities.map { it.label }}"
+        Log.i("ProviderUpgradeLive", preloadLine)
+        logFile.appendText("$preloadLine\n")
+
+        // 3. Live refreshExpiredDownloadRequest end-to-end (preserves quality & existing subtitlesVtt).
+        val vixSelection = PlaybackSelection(theFall, source = PlaybackSource(MobilePlaybackProvider.VIXSRC))
+        val deadUrl = "https://expired.example/dead.m3u8?exp=1700000000"
+        assertTrue(
+            com.aliflix.app.downloads.isDownloadUrlLikelyExpired(deadUrl, System.currentTimeMillis(), flaggedExpired = false),
+        )
+        val savedVtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nPreserved subtitle cue\n"
+        val expiredPlayback = NativePlaybackRequest(
+            url = deadUrl,
+            mimeType = "application/x-mpegURL",
+            referer = "https://vixsrc.to/",
+            userAgent = "Mozilla/5.0",
+            cookie = "",
+            title = theFall.title,
+            positionMs = 0L,
+            playing = false,
+            selectionJson = vixSelection.nativeJson(),
+            subtitleLanguage = "en",
+            subtitlesVtt = savedVtt,
+            sourceAudioLanguage = "en",
+        )
+        val fakeDownload = androidx.media3.exoplayer.offline.Download(
+            androidx.media3.exoplayer.offline.DownloadRequest.Builder(
+                playbackProgressKey(vixSelection),
+                android.net.Uri.parse(deadUrl),
+            ).build(),
+            androidx.media3.exoplayer.offline.Download.STATE_STOPPED,
+            System.currentTimeMillis(),
+            System.currentTimeMillis(),
+            1000L,
+            1,
+            0,
+            androidx.media3.exoplayer.offline.DownloadProgress(),
+        )
+        val expiredSaved = com.aliflix.app.downloads.SavedDownload(fakeDownload, expiredPlayback, "720p", 1000L)
+        val refreshedReq = withHostActivity { activity, host ->
+            com.aliflix.app.downloads.refreshExpiredDownloadRequest(activity, host, expiredSaved)
+        }
+        assertNotEquals(deadUrl, refreshedReq.uri.toString())
+        val refreshedMeta = org.json.JSONObject(String(refreshedReq.data, Charsets.UTF_8))
+        val refreshedPlayback = NativePlaybackRequest.fromJson(refreshedMeta.getString("playback"))
+        assertTrue("Expected preserved subtitle cue", refreshedPlayback.subtitlesVtt.contains("Preserved subtitle cue"))
+        val refreshLine = "ExpiredDownloadRefresh: PASS quality=${refreshedMeta.optString("quality")} uri=${refreshedReq.uri.toString().take(70)}"
+        Log.i("ProviderUpgradeLive", refreshLine)
+        logFile.appendText("$refreshLine\n")
     }
 }

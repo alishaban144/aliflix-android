@@ -51,9 +51,14 @@ import androidx.core.app.ServiceCompat
 import androidx.media3.ui.PlayerView
 import com.aliflix.app.AliflixApplication
 import com.aliflix.app.model.Media
+import com.aliflix.app.model.MobilePlaybackProvider
 import com.aliflix.app.model.PlaybackProvider
+import com.aliflix.app.model.PlaybackProviderId
 import com.aliflix.app.model.PlaybackSelection
 import com.aliflix.app.model.PlaybackSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import com.google.android.gms.cast.MediaQueueItem
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -641,12 +646,78 @@ class NativePlaybackService : MediaSessionService() {
         prefs.remove("label").apply()
     }
 
+    private fun refreshCastStreamRequest(): NativePlaybackRequest? {
+        val current = request ?: return null
+        val sel = selection ?: return null
+        val posMs = runCatching {
+            runBlocking(Dispatchers.Main.immediate) { player.currentPosition.coerceAtLeast(0L) }
+        }.getOrDefault(current.positionMs)
+        val refreshed = runCatching {
+            runBlocking {
+                val direct = withTimeoutOrNull(12_000L) {
+                    when (sel.source.identity) {
+                        MobilePlaybackProvider.VIXSRC ->
+                            VixSrcNativeCatalog.resolve(sel, posMs, requireOriginalAudio = false)
+                        MobilePlaybackProvider.PUNKFLIX ->
+                            PunkflixNativeCatalog.resolve(sel, posMs, requireOriginalAudio = false)
+                        PlaybackProviderId.CINEJOY ->
+                            CineJoyNativeCatalog.resolve(
+                                sel, posMs, emptySet(), null, {}, false,
+                                lowQuality = false, validate = {}, onServer = {},
+                            )
+                        MobilePlaybackProvider.SERIENSTREAM ->
+                            SerienstreamNativeCatalog.resolve(sel, posMs, emptySet(), null, false, {}, {})
+                        else -> null
+                    }
+                }
+                direct ?: withTimeoutOrNull(18_000L) {
+                    castRefreshProvider?.invoke(sel, posMs)
+                }
+            }
+        }.getOrNull() ?: return null
+        val merged = refreshed.copy(
+            subtitlesVtt = current.subtitlesVtt,
+            subtitleLanguage = current.subtitleLanguage,
+            subtitleLabel = current.subtitleLabel,
+            positionMs = posMs,
+            playing = true,
+        )
+        handler.post {
+            if (!releasing) {
+                request = merged
+                activeRequest = merged
+                activeStreamUrl = merged.url
+            }
+        }
+        return merged
+    }
+
+    private fun reloadCastMediaWithRefreshedRequest(refreshed: NativePlaybackRequest) {
+        handler.post {
+            if (releasing || player.deviceInfo.playbackType != DeviceInfo.PLAYBACK_TYPE_REMOTE) return@post
+            val pos = player.currentPosition.coerceAtLeast(refreshed.positionMs)
+            request = refreshed
+            activeRequest = refreshed
+            activeStreamUrl = refreshed.url
+            val rebuiltItem = originalItem?.buildUpon()?.setUri(refreshed.url)?.build()
+                ?.also { originalItem = it } ?: return@post
+            player.setMediaItem(localCaptionItem(rebuiltItem), pos)
+            player.prepare()
+            player.playWhenReady = true
+        }
+    }
+
     private fun relayConverter(): MediaItemConverter = object : MediaItemConverter {
         private val delegate = DefaultMediaItemConverter()
         override fun toMediaItem(item: MediaQueueItem): MediaItem = localCaptionItem(originalItem ?: delegate.toMediaItem(item))
         override fun toMediaQueueItem(item: MediaItem): MediaQueueItem {
             val current = checkNotNull(request)
-            val currentRelay = relay ?: CastStreamRelay(current, lanAddress()).also { relay = it }
+            val currentRelay = relay ?: CastStreamRelay(
+                request = current,
+                address = lanAddress(),
+                onUpstreamAuthFailure = ::refreshCastStreamRequest,
+                onNonMasterAuthRefreshed = ::reloadCastMediaWithRefreshedRequest,
+            ).also { relay = it }
             val builder = item.buildUpon().setUri(currentRelay.streamUrl)
             if (current.subtitlesVtt.isNotBlank()) builder.setSubtitleConfigurations(listOf(
                 MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(currentRelay.subtitleUrl))
@@ -1141,6 +1212,7 @@ class NativePlaybackService : MediaSessionService() {
             )
         }
 
+        internal var castRefreshProvider: (suspend (PlaybackSelection, Long) -> NativePlaybackRequest?)? = null
         internal var activeServerLabel: String = ""
         internal var activeAvailableServers: List<String> = emptyList()
         internal var activeSubtitleTrack: SubtitleTrack? = null

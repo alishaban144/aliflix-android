@@ -250,6 +250,17 @@ class TvPlaybackTest {
         assertFalse(tracker.consumeSameProviderRefresh(key, "Flixer"))
         // Switching title resets state automatically.
         assertTrue(tracker.consumeSameProviderRefresh("movie:550", "Flixer"))
+
+        // Multi-tap CDN identity tracking blocks rotated duplicate URLs across switches until wrap-around.
+        val idKey = "movie:999"
+        tracker.markPlaying(idKey, "ArrowTV / VidRift", "https://bcdnt.hakunaymatata.com/res/a.mp4?sign=1&t=10")
+        tracker.markPlaying(idKey, "Flixer", "https://cdn.flixer.test/hls/master.m3u8?token=abc")
+        assertTrue(tracker.hasVisitedIdentity(idKey, "https://bcdnt.hakunaymatata.com/res/a.mp4?sign=2&t=20"))
+        assertTrue(tracker.hasVisitedIdentity(idKey, "https://cdn.flixer.test/hls/master.m3u8?token=def"))
+        assertFalse(tracker.hasVisitedIdentity(idKey, "https://cdn.moviepire.test/hls/master.m3u8"))
+        tracker.wrapAroundForManualSwitch(idKey, "Flixer", "https://cdn.flixer.test/hls/master.m3u8?token=def")
+        assertFalse(tracker.hasVisitedIdentity(idKey, "https://bcdnt.hakunaymatata.com/res/a.mp4?sign=3&t=30"))
+        assertTrue(tracker.hasVisitedIdentity(idKey, "https://cdn.flixer.test/hls/master.m3u8?token=ghi"))
     }
 
     @Test fun rejectsCaptionsPreviewsAndNonMedia() {

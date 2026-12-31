@@ -29,6 +29,7 @@ internal class CastStreamRelay(
     private val address: String,
     bindAddress: InetAddress? = null,
     private val onUpstreamAuthFailure: (() -> NativePlaybackRequest?)? = null,
+    private val onNonMasterAuthRefreshed: ((NativePlaybackRequest) -> Unit)? = null,
 ) : Closeable {
     private val token = UUID.randomUUID().toString().replace("-", "")
     private val server = ServerSocket(0, 16, bindAddress)
@@ -134,7 +135,7 @@ internal class CastStreamRelay(
                     }
                     setRequestProperty("Accept-Encoding", "identity")
                     if (noCache) setRequestProperty("Cache-Control", "no-cache")
-                    if (URI(url).host == URI(req.url).host && req.cookie.isNotBlank()) {
+                    if (URI(url).host.equals(URI(req.url).host, ignoreCase = true) && req.cookie.isNotBlank()) {
                         setRequestProperty("Cookie", req.cookie)
                     }
                     rangeHeader?.takeIf { RANGE_REGEX.matches(it) }?.let { setRequestProperty("Range", it) }
@@ -167,7 +168,7 @@ internal class CastStreamRelay(
         val isCineJoy = req.referer == CineJoyNativeCatalog.REFERER
         val isCineJoyFragment = isCineJoy && runCatching {
             val u = URI(targetUrl)
-            u.host == URI(req.url).host && u.path.orEmpty().endsWith(".html")
+            u.host.equals(URI(req.url).host, ignoreCase = true) && u.path.orEmpty().endsWith(".html")
         }.getOrDefault(false)
 
         fun tryHeaderModes(urlToFetch: String, noCache: Boolean): UpstreamResult {
@@ -179,6 +180,9 @@ internal class CastStreamRelay(
                     lastResult?.connection?.disconnect()
                     if (index > 0 && res.statusCode in 200..299) {
                         PlaybackNavigationPolicy.rememberStreamHeaderMode(urlToFetch, mode)
+                        if (res.finalUrl != urlToFetch) {
+                            PlaybackNavigationPolicy.rememberStreamHeaderMode(res.finalUrl, mode)
+                        }
                     }
                     return res
                 }
@@ -225,11 +229,18 @@ internal class CastStreamRelay(
 
     private fun tryRefreshExpiredRequest(routeId: String): NativePlaybackRequest? {
         val callback = onUpstreamAuthFailure ?: return null
-        if (routeId != masterRouteId) return null
         val now = System.currentTimeMillis()
         val prev = lastAuthRefreshAt.get()
         if (now - prev < AUTH_REFRESH_COOLDOWN_MS || !lastAuthRefreshAt.compareAndSet(prev, now)) return null
-        return runCatching { callback() }.getOrNull()?.also(::updateRequest)
+        val refreshed = runCatching { callback() }.getOrNull()?.also(::updateRequest) ?: return null
+        return if (routeId == masterRouteId) {
+            refreshed
+        } else {
+            // Never substitute master playlist bytes into a variant/segment response;
+            // notify the service so it reloads the Cast media item with the refreshed URL.
+            runCatching { onNonMasterAuthRefreshed?.invoke(refreshed) }
+            null
+        }
     }
 
     private fun serve(socket: Socket) {

@@ -183,6 +183,8 @@ internal class MobileProviderCycleState {
     private val visited = linkedSetOf<PlaybackProvider>()
     private val unavailable = linkedSetOf<PlaybackProvider>()
     private val refreshed = linkedSetOf<PlaybackProvider>()
+    private val visitedIdentities = linkedSetOf<String>()
+    private val duplicateCdnProviders = linkedSetOf<PlaybackProvider>()
 
     fun ensureOwner(contentKey: String) {
         if (ownerKey != contentKey) {
@@ -190,7 +192,34 @@ internal class MobileProviderCycleState {
             visited.clear()
             unavailable.clear()
             refreshed.clear()
+            visitedIdentities.clear()
+            duplicateCdnProviders.clear()
         }
+    }
+
+    fun markVisitedIdentity(contentKey: String, url: String) {
+        ensureOwner(contentKey)
+        val identity = PlaybackNavigationPolicy.normalizedStreamIdentity(url)
+        if (identity.isNotBlank()) visitedIdentities.add(identity)
+    }
+
+    fun isVisitedIdentity(contentKey: String, url: String): Boolean {
+        ensureOwner(contentKey)
+        val identity = PlaybackNavigationPolicy.normalizedStreamIdentity(url)
+        return identity.isNotBlank() && identity in visitedIdentities
+    }
+
+    fun markDuplicateCdn(contentKey: String, provider: PlaybackProvider) {
+        ensureOwner(contentKey)
+        duplicateCdnProviders.add(provider)
+    }
+
+    fun resetDuplicateCdnForWrap(contentKey: String, activeUrl: String) {
+        ensureOwner(contentKey)
+        duplicateCdnProviders.clear()
+        visitedIdentities.clear()
+        val identity = PlaybackNavigationPolicy.normalizedStreamIdentity(activeUrl)
+        if (identity.isNotBlank()) visitedIdentities.add(identity)
     }
 
     fun consumeSameProviderRefresh(contentKey: String, provider: PlaybackProvider): Boolean {
@@ -205,6 +234,7 @@ internal class MobileProviderCycleState {
     fun markVisited(contentKey: String, provider: PlaybackProvider) {
         ensureOwner(contentKey)
         unavailable.remove(provider)
+        duplicateCdnProviders.remove(provider)
         // Move to MRU tail so wrap-around always revisits in strict LRU (oldest-visited-first) order.
         visited.remove(provider)
         visited.add(provider)
@@ -223,7 +253,11 @@ internal class MobileProviderCycleState {
         ensureOwner(contentKey)
         if (current.source.identity !in visited) visited.add(current.source.identity)
         return alternativePlaybackSources(current, preferences)
-            .filter { it.source.identity !in visited && it.source.identity !in unavailable }
+            .filter {
+                it.source.identity !in visited &&
+                    it.source.identity !in unavailable &&
+                    it.source.identity !in duplicateCdnProviders
+            }
     }
 
     fun revisitCandidates(

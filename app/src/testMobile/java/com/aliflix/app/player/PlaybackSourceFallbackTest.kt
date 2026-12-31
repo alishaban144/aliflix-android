@@ -535,4 +535,36 @@ class PlaybackSourceFallbackTest {
             clearObservedStreamHeights()
         }
     }
+
+    @Test fun multiTapCycleTracksVisitedCdnIdentitiesAcrossProvidersAndResetsOnWrap() {
+        val state = MobileProviderCycleState()
+        val movie = Media(14024, MediaType.MOVIE, "Raise Your Voice", year = "2004", originalLanguage = "en")
+        val prefs = PlaybackPreferences()
+        val key = playbackProgressKey(PlaybackSelection(movie))
+        val fileA1 = "https://bcdnt.hakunaymatata.com/resource/abc.mp4?sign=111&t=100"
+        val fileA2 = "https://bcdnt.hakunaymatata.com/resource/abc.mp4?sign=222&t=999"
+        val fileB = "https://cdn.flixer.test/hls/master.m3u8?token=xyz"
+
+        // Start on ArrowTV (fileA1), switch to Flixer (fileB).
+        state.markVisited(key, MobilePlaybackProvider.ARROWTV)
+        state.markVisitedIdentity(key, fileA1)
+        state.markVisited(key, MobilePlaybackProvider.FLIXER)
+        state.markVisitedIdentity(key, fileB)
+
+        // On tap 2, Atlantic serving rotated fileA2 must still match fileA1 as already visited!
+        assertTrue(state.isVisitedIdentity(key, fileA2))
+        assertTrue(state.isVisitedIdentity(key, fileB))
+        state.markDuplicateCdn(key, MobilePlaybackProvider.ATLANTIC)
+
+        // Atlantic is skipped during unvisited phase WITHOUT being permanently blacklisted as unavailable.
+        val flixerSelection = PlaybackSelection(movie, source = PlaybackSource(MobilePlaybackProvider.FLIXER))
+        assertFalse(state.unvisitedCandidates(flixerSelection, prefs, key).any { it.source.identity == MobilePlaybackProvider.ATLANTIC })
+        assertFalse(MobilePlaybackProvider.ATLANTIC in state.unavailableSnapshot())
+
+        // Wrap-around clears old visited identities and duplicate markers while preserving current active stream (fileB).
+        state.resetDuplicateCdnForWrap(key, fileB)
+        assertTrue(state.isVisitedIdentity(key, fileB))
+        assertFalse(state.isVisitedIdentity(key, fileA2))
+        assertTrue(state.unvisitedCandidates(flixerSelection, prefs, key).any { it.source.identity == MobilePlaybackProvider.ATLANTIC })
+    }
 }

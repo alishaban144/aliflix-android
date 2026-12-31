@@ -202,12 +202,26 @@ internal interface DownloadUiDependencies {
                             refreshingLink = true
                             val session = DownloadSession.get(hostActivity)
                             session.scope.launch {
+                                var storageError: String? = null
                                 val ok = try {
-                                    runCatching { store.refreshAndResume(hostActivity, session.host, current) }.getOrDefault(false)
+                                    store.refreshAndResume(hostActivity, session.host, current)
+                                } catch (storage: DownloadStorageException) {
+                                    storageError = storage.message ?: "Free space or increase the download limit in Settings."
+                                    false
+                                } catch (error: Exception) {
+                                    if (error is CancellationException) throw error
+                                    if (error.message?.contains("Free space", ignoreCase = true) == true) {
+                                        storageError = error.message
+                                    }
+                                    false
                                 } finally {
                                     refreshingLink = false
                                 }
-                                if (!ok) open = true
+                                if (storageError != null) {
+                                    android.widget.Toast.makeText(context, storageError, android.widget.Toast.LENGTH_SHORT).show()
+                                } else if (!ok) {
+                                    open = true
+                                }
                             }
                         }
                     } else {
@@ -222,12 +236,26 @@ internal interface DownloadUiDependencies {
                         refreshingLink = true
                         val session = DownloadSession.get(hostActivity)
                         session.scope.launch {
+                            var storageError: String? = null
                             val ok = try {
-                                runCatching { store.refreshAndResume(hostActivity, session.host, current) }.getOrDefault(false)
+                                store.refreshAndResume(hostActivity, session.host, current)
+                            } catch (storage: DownloadStorageException) {
+                                storageError = storage.message ?: "Free space or increase the download limit in Settings."
+                                false
+                            } catch (error: Exception) {
+                                if (error is CancellationException) throw error
+                                if (error.message?.contains("Free space", ignoreCase = true) == true) {
+                                    storageError = error.message
+                                }
+                                false
                             } finally {
                                 refreshingLink = false
                             }
-                            if (!ok) open = true
+                            if (storageError != null) {
+                                android.widget.Toast.makeText(context, storageError, android.widget.Toast.LENGTH_SHORT).show()
+                            } else if (!ok) {
+                                open = true
+                            }
                         }
                     } else {
                         open = true

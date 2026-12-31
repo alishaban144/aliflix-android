@@ -49,6 +49,7 @@ class DownloadBatchUiTest {
         val refreshed = mutableListOf<String>()
         var expiredIds: Set<String> = emptySet()
         var refreshResult: Boolean = true
+        var refreshError: Throwable? = null
         var discoveryGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var progressiveGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var siblingGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
@@ -98,6 +99,7 @@ class DownloadBatchUiTest {
         override fun needsUrlRefresh(saved: SavedDownload): Boolean = saved.id in expiredIds
         override suspend fun refreshAndResume(activity: ComponentActivity, host: android.widget.FrameLayout, saved: SavedDownload): Boolean {
             refreshed.add(saved.id)
+            refreshError?.let { throw it }
             return refreshResult
         }
         private fun request(selection: PlaybackSelection) = NativePlaybackRequest(
@@ -402,5 +404,19 @@ class DownloadBatchUiTest {
         }
         compose.onNodeWithContentDescription("Retry download, Series, season 1, episode 1").performClick()
         compose.waitUntil(10_000) { fake.refreshed.size == 2 && fake.preparations >= 1 }
+    }
+
+    @Test fun expiredPausedDownloadStorageLimitDoesNotOpenPicker() {
+        val fake = FakeUi()
+        val selection = PlaybackSelection(Media(1396, MediaType.TV, "Series"), 1, 1, "Episode 1")
+        val id = playbackProgressKey(selection)
+        fake.expiredIds = setOf(id)
+        fake.refreshError = DownloadStorageException()
+        fake.entries.value = listOf(saved(id, selection, Download.STATE_STOPPED, 35))
+        compose.setContent { DownloadButton(Media(1396, MediaType.TV, "Series"), Episode(1, 1, "Episode 1"), dependencies = fake) }
+        compose.onNodeWithContentDescription("Resume download, Series, season 1, episode 1").performClick()
+        compose.waitUntil(5_000) { fake.refreshed.size == 1 }
+        Thread.sleep(300)
+        assertEquals("Storage limit failure must NOT open download picker", 0, fake.preparations)
     }
 }

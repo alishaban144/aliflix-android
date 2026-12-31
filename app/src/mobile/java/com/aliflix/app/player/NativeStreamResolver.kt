@@ -166,14 +166,14 @@ internal class NativeStreamResolver(
                     ),
                 )
             if (candidates.isEmpty()) throw NoNativeServersException()
-            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 44_000 else 36_000) {
+            val (winner, request) = withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 36_000 else 28_000) {
                 firstSuccessful(candidates.mapIndexed { index, link -> suspend {
                     if (index > 0 && !strictPreferredServer) delay(350)
                     val child = NativeStreamResolver(activity, progress, host)
                     children.add(child)
                     var resolvedTarget = ""
                     try {
-                        withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 28_000 else 22_000) {
+                        withTimeout(if (networkConfig.tier == NetworkTier.SLOW) 22_000 else 16_000) {
                             val target = IndianPlaybackCatalogue.playerUrl(link)
                             resolvedTarget = target
                             val targetHost = runCatching { java.net.URI(target).host?.lowercase()?.removePrefix("www.") }.getOrNull()

@@ -113,4 +113,66 @@ class IndianPlaybackCatalogueTest {
         assertTrue(MobilePlaybackProvider.HIMOVIES in fallbacks)
         assertTrue(MobilePlaybackProvider.CINEGO in fallbacks)
     }
+
+    @Test fun matchesFestivalPremiereMovieWithinTwoYearsWhenRuntimeMatchesAndRejectsAmbiguousOrWrongCards() {
+        val theFall = Media(14784, MediaType.MOVIE, "The Fall", year = "2006", runtime = "117 min")
+
+        // Matches 2008 theatrical release with matching 117m runtime under maxYearDelta = 2.
+        val valid = Jsoup.parse("""
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-Ln3pHmeVY7w">The Fall</a></div>
+              <span class="fdi-item">2008</span>
+              <span class="fdi-item fdi-duration">117m</span>
+            </div>
+        """.trimIndent())
+        assertNull(IndianPlaybackCatalogue.findTitle(valid, "https://himovies.bz", theFall, hiMovies = true))
+        assertEquals(
+            "https://himovies.bz/movie/the-fall-Ln3pHmeVY7w",
+            IndianPlaybackCatalogue.findTitle(valid, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2),
+        )
+
+        // Rejects mismatched runtime (90m vs 117 min).
+        val wrongRuntime = Jsoup.parse("""
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-wrong">The Fall</a></div>
+              <span class="fdi-item">2008</span>
+              <span class="fdi-item fdi-duration">90m</span>
+            </div>
+        """.trimIndent())
+        assertNull(IndianPlaybackCatalogue.findTitle(wrongRuntime, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2))
+
+        // Rejects > 2 year delta (2011).
+        val tooFar = Jsoup.parse("""
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-far">The Fall</a></div>
+              <span class="fdi-item">2011</span>
+              <span class="fdi-item fdi-duration">117m</span>
+            </div>
+        """.trimIndent())
+        assertNull(IndianPlaybackCatalogue.findTitle(tooFar, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2))
+
+        // Rejects uncorroborated 2-year offset with no duration on card.
+        val noDuration = Jsoup.parse("""
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-nodur">The Fall</a></div>
+              <span class="fdi-item">2008</span>
+            </div>
+        """.trimIndent())
+        assertNull(IndianPlaybackCatalogue.findTitle(noDuration, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2))
+
+        // Rejects ambiguous multiple near-year cards.
+        val ambiguous = Jsoup.parse("""
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-a">The Fall</a></div>
+              <span class="fdi-item">2007</span>
+              <span class="fdi-item fdi-duration">117m</span>
+            </div>
+            <div class="flw-item">
+              <div class="film-name"><a href="/movie/the-fall-b">The Fall</a></div>
+              <span class="fdi-item">2008</span>
+              <span class="fdi-item fdi-duration">117m</span>
+            </div>
+        """.trimIndent())
+        assertNull(IndianPlaybackCatalogue.findTitle(ambiguous, "https://himovies.bz", theFall, hiMovies = true, maxYearDelta = 2))
+    }
 }

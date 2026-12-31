@@ -46,6 +46,10 @@ class AdaptiveHeaderHttpDataSource(
                 activeUpstream = candidate
                 if (index > 0) {
                     PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode)
+                    val finalUrl = candidate.uri?.toString().orEmpty()
+                    if (finalUrl.isNotBlank() && finalUrl != url) {
+                        PlaybackNavigationPolicy.rememberStreamHeaderMode(finalUrl, mode)
+                    }
                 }
                 return length
             } catch (error: HttpDataSource.InvalidResponseCodeException) {

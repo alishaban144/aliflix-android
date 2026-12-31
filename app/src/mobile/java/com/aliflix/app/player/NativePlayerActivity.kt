@@ -808,6 +808,24 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         root.addView(resolverHost, FrameLayout.LayoutParams(-1, -1))
+        NativePlaybackService.castRefreshProvider = castRefreshHandler@{ sel, posMs ->
+            withContext(Dispatchers.Main.immediate) {
+                if (isFinishing || isDestroyed) return@withContext null
+                runCatching {
+                    NativeStreamResolver(this@NativePlayerActivity, progress, resolverHost).use { adapter ->
+                        adapter.resolve(
+                            selection = sel,
+                            positionMs = posMs,
+                            excluded = emptySet(),
+                            validateSingle = false,
+                            parallelism = 1,
+                            automaticMovieAudio = false,
+                            allowVerification = false,
+                        ) {}
+                    }
+                }.getOrNull()
+            }
+        }
         receiverButton = androidx.mediarouter.app.MediaRouteButton(this).apply {
             visibility = View.INVISIBLE; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -1612,6 +1630,8 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
 
         val cycleKey = com.aliflix.app.data.playbackProgressKey(current)
         val preferences = com.aliflix.app.data.PlaybackProviderRepository(this).preferences.value
+        providerCycle.markVisitedIdentity(cycleKey, active.url)
+        val activeIdentity = PlaybackNavigationPolicy.normalizedStreamIdentity(active.url)
         val unvisited = providerCycle.unvisitedCandidates(current, preferences, cycleKey)
         if (unvisited.isEmpty() &&
             providerCycle.revisitCandidates(current, preferences, cycleKey).isEmpty() &&
@@ -1629,7 +1649,11 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         companionDiscovery?.cancel(); companionOwner = null
         ui = ui.copy(checkingAlternativeProvider = true, message = null)
         providerTrial = lifecycleScope.launch {
-            suspend fun tryWave(candidates: List<PlaybackSelection>, parallelism: Int): VerifiedProvider? {
+            suspend fun tryWave(
+                candidates: List<PlaybackSelection>,
+                parallelism: Int,
+                rejectVisitedIdentities: Boolean,
+            ): VerifiedProvider? {
                 for (wave in candidates.chunked(parallelism)) {
                     ensureActive()
                     if (selection?.key != current.key || selection?.source != current.source ||
@@ -1654,9 +1678,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         allowVerification = false,
                                         onServer = { server = it },
                                     )
+                                    val resolvedIdentity = PlaybackNavigationPolicy.normalizedStreamIdentity(request.url)
                                     check(
-                                        PlaybackNavigationPolicy.normalizedStreamIdentity(request.url) !=
-                                            PlaybackNavigationPolicy.normalizedStreamIdentity(active.url),
+                                        resolvedIdentity != activeIdentity &&
+                                            (!rejectVisitedIdentities || !providerCycle.isVisitedIdentity(cycleKey, request.url)),
                                     ) { "Duplicate stream URL" }
                                     frameProbe.acquire()
                                     try {
@@ -1678,8 +1703,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                                         "candidate_failed:${candidate.source.identity.name}:${error.javaClass.simpleName}:${error.message?.take(80)}",
                                     )
                                 }
-                                // Skip a duplicate CDN URL for this tap without permanently blacklisting the provider.
-                                if (error.message != "Duplicate stream URL") {
+                                // Skip a duplicate CDN URL without permanently blacklisting the provider.
+                                if (error.message == "Duplicate stream URL") {
+                                    providerCycle.markDuplicateCdn(cycleKey, candidate.source.identity)
+                                } else {
                                     providerCycle.markUnavailable(cycleKey, candidate.source.identity)
                                 }
                                 throw error
@@ -1696,15 +1723,22 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             }
             try {
                 val winner = withTimeoutOrNull(120_000L) {
-                    val phase1 = if (unvisited.isNotEmpty()) tryWave(unvisited, waveParallelism) else null
-                    val phase2 = phase1 ?: tryWave(
-                        providerCycle.revisitCandidates(current, preferences, cycleKey),
-                        parallelism = 1,
-                    )
+                    val phase1 = if (unvisited.isNotEmpty()) {
+                        tryWave(unvisited, waveParallelism, rejectVisitedIdentities = true)
+                    } else null
+                    val phase2 = phase1 ?: run {
+                        providerCycle.resetDuplicateCdnForWrap(cycleKey, active.url)
+                        tryWave(
+                            providerCycle.revisitCandidates(current, preferences, cycleKey),
+                            parallelism = 1,
+                            rejectVisitedIdentities = false,
+                        )
+                    }
                     if (phase2 == null && unvisited.isEmpty()) {
                         tryWave(
                             providerCycle.resetUnavailableForRetry(current, preferences, cycleKey),
                             waveParallelism,
+                            rejectVisitedIdentities = false,
                         )
                     } else phase2
                 }
@@ -1787,6 +1821,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
             exhaustedSources.clear()
             recoveryCount = 0
             providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(candidate), candidate.source.identity)
+            providerCycle.markVisitedIdentity(com.aliflix.app.data.playbackProgressKey(candidate), winner.request.url)
             resolvedServerNames[serverCatalogueKey(candidate)] = winner.servers
             intent.putExtra("selection", candidate.nativeJson())
             rememberSuccessfulRoute(candidate, winner.server, request)
@@ -2640,6 +2675,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                         verifyNativeDuration(controller?.duration ?: 0L, nativeDurationRange(candidate))
                         rememberSuccessfulRoute(candidate, server, resolved)
                         providerCycle.markVisited(com.aliflix.app.data.playbackProgressKey(candidate), candidate.source.identity)
+                        providerCycle.markVisitedIdentity(com.aliflix.app.data.playbackProgressKey(candidate), resolved.url)
                         applyPreparedCaptions(candidate, resolved, auto, language)
                         intent.putExtra("selection", candidate.nativeJson())
                         exhaustedSources.clear()
@@ -4664,6 +4700,7 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         super.onStop()
     }
     override fun onDestroy() {
+        NativePlaybackService.castRefreshProvider = null
         releaseInspectionJob?.cancel()
         if (talkCreated) talkVoice.close()
         subtitleCatalogueJob?.cancel()

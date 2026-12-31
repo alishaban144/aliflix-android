@@ -408,6 +408,9 @@ class DownloadPreparationBatchTest {
         // Local loopback / non-HTTP URLs never trigger expired-link refresh unless explicitly flagged.
         assertFalse(isDownloadUrlLikelyExpired("http://127.0.0.1:8080/video.m3u8", now - 60 * 60_000L, flaggedExpired = false, nowMs = now))
         assertFalse(isDownloadUrlLikelyExpired("file:///sdcard/video.mp4", now - 60 * 60_000L, flaggedExpired = false, nowMs = now))
+        assertEquals(1080, parseDownloadQualityHeight("1080p HD"))
+        assertEquals(720, parseDownloadQualityHeight("720p · VOE"))
+        assertEquals(0, parseDownloadQualityHeight("Auto"))
     }
 
 }

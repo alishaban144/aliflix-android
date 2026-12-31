@@ -280,6 +280,60 @@ class CastStreamRelayTest {
             upstream.stop(0)
         }
     }
+
+    @Test fun nonMasterSegment403TriggersRefreshCallbackWithoutSubstitutingMasterBytesAndMatchesHostCaseInsensitively() {
+        val refreshCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val callbackReceived = java.util.concurrent.atomic.AtomicReference<NativePlaybackRequest?>(null)
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${upstream.address.port}"
+        upstream.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            when (path) {
+                "/master.m3u8" -> {
+                    val cookie = exchange.requestHeaders.getFirst("Cookie")
+                    assertEquals("session=case", cookie)
+                    val body = "#EXTM3U\n#EXTINF:4.0,\nexpired_seg.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.use { it.write(body) }
+                }
+                "/expired_seg.ts" -> exchange.sendResponseHeaders(403, -1)
+                else -> exchange.sendResponseHeaders(404, -1)
+            }
+            exchange.close()
+        }
+        upstream.start()
+        try {
+            val req = NativePlaybackRequest("$base/master.m3u8", "application/x-mpegURL", "https://player.example/", "Aliflix", "session=case", "Test", 0, true)
+            val refreshedReq = req.copy(url = "$base/fresh_master.m3u8")
+            CastStreamRelay(
+                request = req,
+                address = "127.0.0.1",
+                onUpstreamAuthFailure = {
+                    refreshCount.incrementAndGet()
+                    refreshedReq
+                },
+                onNonMasterAuthRefreshed = { callbackReceived.set(it) },
+            ).use { relay ->
+                val master = URL(relay.streamUrl).readText()
+                val segUrl = master.lineSequence().first { it.startsWith("http") }
+                // Segment 403 must return 403 (never master playlist bytes) while triggering refresh callback once.
+                val conn1 = URL(segUrl).openConnection() as HttpURLConnection
+                assertEquals(403, conn1.responseCode)
+                conn1.disconnect()
+                assertEquals(1, refreshCount.get())
+                assertEquals(refreshedReq.url, callbackReceived.get()?.url)
+
+                // Rate-limit: immediate second 403 must NOT invoke refresh callback again.
+                val conn2 = URL(segUrl).openConnection() as HttpURLConnection
+                assertEquals(403, conn2.responseCode)
+                conn2.disconnect()
+                assertEquals(1, refreshCount.get())
+            }
+        } finally {
+            upstream.stop(0)
+        }
+    }
 }
 
 

@@ -1325,7 +1325,7 @@ class TvActivity : ComponentActivity() {
         val contentKey = if (media.type == TvMediaType.TV) "${media.key}:s$activeSeason:e$activeEpisodeNumber" else media.key
         replay.clear()
         activeStreamEntry = null
-        val excludedFamilies = providerCycle.nextManualExcludedFamilies(contentKey, currentLabel)
+        val excludedFamilies = providerCycle.nextManualExcludedFamilies(contentKey, currentLabel, currentEntry?.second?.url.orEmpty())
         val epTitle = activeEpisodes.find { it.season == activeSeason && it.number == activeEpisodeNumber }?.title.orEmpty()
         android.util.Log.i("AliflixTV", "manual_switch_source from=$currentLabel excludedFamilies=$excludedFamilies pos=$currentPos")
         startStandaloneMedia(
@@ -1398,6 +1398,8 @@ class TvActivity : ComponentActivity() {
                             val streamIdentity = com.aliflix.app.player.PlaybackNavigationPolicy.normalizedStreamIdentity(stream.url)
                             if (!tried.add(stream) && source !== cached) continue
                             if (manualSwitch && rollbackIdentity != null && streamIdentity == rollbackIdentity) continue
+                            if (manualSwitch && !manualWrapped && streamIdentity.isNotBlank() &&
+                                providerCycle.hasVisitedIdentity(contentKey, stream.url)) continue
                             if (manualSwitch && streamIdentity.isNotBlank() && !triedIdentities.add(streamIdentity)) continue
                             val payload = TvPlayback(
                                 stream = stream, title = title, positionMs = resume,
@@ -1443,7 +1445,7 @@ class TvActivity : ComponentActivity() {
             ensureActive()
             if (winner == null) {
                 if (manualSwitch && !manualWrapped && providerCycle.canWrapAround(contentKey, rollbackStream?.first)) {
-                    val wrapExcluded = providerCycle.wrapAroundForManualSwitch(contentKey, rollbackStream?.first)
+                    val wrapExcluded = providerCycle.wrapAroundForManualSwitch(contentKey, rollbackStream?.first, rollbackStream?.second?.url.orEmpty())
                     android.util.Log.i("AliflixTV", "manual_switch_wrap excluded=$wrapExcluded pos=$resume")
                     startStandaloneMedia(
                         media, s, e, episodeTitle, activeEpisodes,
@@ -1471,7 +1473,7 @@ class TvActivity : ComponentActivity() {
                     if (restoredOk) {
                         currentPlayback = restorePayload
                         activeStreamEntry = key to rollbackStream
-                        providerCycle.markPlaying(contentKey, rollbackStream.first)
+                        providerCycle.markPlaying(contentKey, rollbackStream.first, rollbackStream.second.url)
                         startReadyPlayer()
                         startCaptions(restorePayload, fromPhone = false)
                     } else failPlayback()
@@ -1492,7 +1494,7 @@ class TvActivity : ComponentActivity() {
             val streamHost = runCatching { android.net.Uri.parse(winner.second.url).host }.getOrNull()
             android.util.Log.i("AliflixTV", "${media.key} S$s E$e winner=${winner.first} host=$streamHost firstFrameMs=$elapsed replay=${winner === cached} audio=[$audioDesc] text=[$textDesc]")
             streamResolver.record(winner.first, true, elapsed, titleKey = media.key)
-            providerCycle.markPlaying(contentKey, winner.first)
+            providerCycle.markPlaying(contentKey, winner.first, winner.second.url)
             activeStreamEntry = key to winner
             replay.remember(key, winner)
             recover = {

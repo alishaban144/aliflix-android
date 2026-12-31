@@ -195,27 +195,74 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     val discovery = if (routes.isEmpty() && preloadedOptions.isNotEmpty()) {
         DownloadDiscovery(preloadedOptions, true).also(onUpdate)
     } else {
-        discoverDownloadWithAudioFallback(
-            routes = routes,
-            strictAudio = strictAudio,
-            stopAtFirst = !browseSources,
-            budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
-            parallelism = networkConfig.downloadDiscoveryParallelism,
-            alternates = { alternateRoutes[it].orEmpty() },
-            onUpdate = mergedOnUpdate,
-        ) { route, strict ->
-            sourceProbeSlots.withPermit {
-                withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strict) }
+        try {
+            discoverDownloadWithAudioFallback(
+                routes = routes,
+                strictAudio = strictAudio,
+                stopAtFirst = !browseSources,
+                budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
+                parallelism = networkConfig.downloadDiscoveryParallelism,
+                alternates = { alternateRoutes[it].orEmpty() },
+                onUpdate = mergedOnUpdate,
+            ) { route, strict ->
+                sourceProbeSlots.withPermit {
+                    withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strict) }
+                }
+            }.let { result ->
+                if (preloadedOptions.isEmpty()) result
+                else result.copy(options = (preloadedOptions + result.options).distinctBy { it.id })
             }
-        }.let { result ->
-            if (preloadedOptions.isEmpty()) result
-            else result.copy(options = (preloadedOptions + result.options).distinctBy { it.id })
+        } catch (error: Exception) {
+            if (error is CancellationException && error !is TimeoutCancellationException) throw error
+            if (preloadedOptions.isEmpty()) throw error
+            DownloadDiscovery(preloadedOptions, true).also(onUpdate)
         }
     }
     if (discovery.options.isEmpty()) {
         requiredVerification.get()?.let { throw it }
     }
     return discovery.prepared()
+}
+
+private val downloadQualityHeightRegex = Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
+
+internal fun parseDownloadQualityHeight(label: String): Int =
+    downloadQualityHeightRegex.find(label)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+internal suspend fun refreshExpiredDownloadRequestInternal(
+    qualityLabel: String,
+    language: String,
+    autoSubtitles: Boolean,
+    preferredAudioLanguage: String,
+    existingSubtitlesVtt: String,
+    resolvePreferred: suspend () -> PreparedDownload?,
+    discoverFallback: suspend () -> PreparedDownload,
+    buildRequest: suspend (
+        prepared: PreparedDownload,
+        chosenQuality: DownloadQuality,
+        language: String,
+        autoSubtitles: Boolean,
+        audioIndex: Int?,
+    ) -> DownloadRequest,
+): DownloadRequest {
+    val targetHeight = parseDownloadQualityHeight(qualityLabel)
+    val basePrepared = try {
+        resolvePreferred()?.takeIf { it.qualities.isNotEmpty() }
+    } catch (error: Exception) {
+        if (error is CancellationException && error !is TimeoutCancellationException) throw error
+        null
+    } ?: discoverFallback()
+    val refreshedPrepared = if (existingSubtitlesVtt.isNotBlank() && basePrepared.playback.subtitlesVtt.isBlank()) {
+        basePrepared.copy(playback = basePrepared.playback.copy(subtitlesVtt = existingSubtitlesVtt))
+    } else basePrepared
+    val chosenQuality = closestDownloadQuality(refreshedPrepared.qualities, targetHeight)
+    val matchingAudioIndex = preferredAudioLanguage
+        .takeIf { it.isNotBlank() }
+        ?.let { lang ->
+            refreshedPrepared.audioTracksFor(chosenQuality)
+                .firstOrNull { it.language.equals(lang, ignoreCase = true) }?.index
+        }
+    return buildRequest(refreshedPrepared, chosenQuality, language, autoSubtitles, matchingAudioIndex)
 }
 
 /**
@@ -229,57 +276,58 @@ internal suspend fun refreshExpiredDownloadRequest(
 ): DownloadRequest {
     val selection = saved.selection
     val language = saved.playback.subtitleLanguage
-    val autoSubtitles = saved.playback.offlineAutoSubtitles
-    val targetHeight = saved.quality.trim().removeSuffix("p").toIntOrNull() ?: 0
     val progress = (activity.application as AliflixApplication).playbackProgressStore
     val preferredProvider = selection.source.identity
-    val refreshedPrepared = runCatching {
-        withTimeout(22_000L) {
-            var server = ""
-            val request = NativeStreamResolver(activity, progress, host).use { resolver ->
-                resolver.resolve(
-                    selection = selection,
+    return refreshExpiredDownloadRequestInternal(
+        qualityLabel = saved.quality,
+        language = language,
+        autoSubtitles = saved.playback.offlineAutoSubtitles,
+        preferredAudioLanguage = saved.playback.sourceAudioLanguage,
+        existingSubtitlesVtt = saved.playback.subtitlesVtt,
+        resolvePreferred = {
+            withTimeoutOrNull(22_000L) {
+                var server = ""
+                val request = NativeStreamResolver(activity, progress, host).use { resolver ->
+                    resolver.resolve(
+                        selection = selection,
+                        positionMs = 0,
+                        excluded = emptySet(),
+                        automaticMovieAudio = true,
+                        allowVerification = false,
+                        respectPlaybackQualityPreference = false,
+                        onServer = { server = it },
+                    )
+                }
+                val readyReq = request.copy(
+                    selectionJson = selection.nativeJson(),
+                    subtitleLanguage = language.lowercase(),
+                    subtitlesVtt = saved.playback.subtitlesVtt,
                     positionMs = 0,
-                    excluded = emptySet(),
-                    automaticMovieAudio = true,
-                    allowVerification = false,
-                    respectPlaybackQualityPreference = false,
-                    onServer = { server = it },
                 )
+                inspectDownload(selection, readyReq, language).copy(server = server)
+                    .takeIf { it.qualities.isNotEmpty() }
             }
-            val readyReq = request.copy(
-                selectionJson = selection.nativeJson(),
-                subtitleLanguage = language.lowercase(),
-                subtitlesVtt = saved.playback.subtitlesVtt,
-                positionMs = 0,
+        },
+        discoverFallback = {
+            prepareDownload(
+                activity = activity,
+                host = host,
+                selection = selection.copy(
+                    source = PlaybackProviderRepository(activity).preferences.value.sourceFor(selection.media, preferredProvider),
+                ),
+                language = language,
+                allowVerification = false,
+                browseSources = false,
             )
-            inspectDownload(selection, readyReq, language).copy(server = server)
-                .takeIf { it.qualities.isNotEmpty() }
-        }
-    }.getOrNull() ?: prepareDownload(
-        activity = activity,
-        host = host,
-        selection = selection.copy(source = PlaybackProviderRepository(activity).preferences.value.sourceFor(selection.media, preferredProvider)),
-        language = language,
-        allowVerification = false,
-        browseSources = false,
-    ).let { prepared ->
-        if (saved.playback.subtitlesVtt.isNotBlank() && prepared.playback.subtitlesVtt.isBlank()) {
-            prepared.copy(playback = prepared.playback.copy(subtitlesVtt = saved.playback.subtitlesVtt))
-        } else prepared
-    }
-    val chosenQuality = closestDownloadQuality(refreshedPrepared.qualities, targetHeight)
-    val matchingAudioIndex = saved.playback.sourceAudioLanguage
-        .takeIf { it.isNotBlank() }
-        ?.let { lang ->
-            refreshedPrepared.audioTracksFor(chosenQuality)
-                .firstOrNull { it.language.equals(lang, ignoreCase = true) }?.index
-        }
-    return refreshedPrepared.downloadRequest(
-        quality = chosenQuality,
-        language = language,
-        autoSubtitles = autoSubtitles,
-        audioIndex = matchingAudioIndex,
+        },
+        buildRequest = { prepared, chosenQuality, lang, autoSub, audioIndex ->
+            prepared.downloadRequest(
+                quality = chosenQuality,
+                language = lang,
+                autoSubtitles = autoSub,
+                audioIndex = audioIndex,
+            )
+        },
     )
 }
 

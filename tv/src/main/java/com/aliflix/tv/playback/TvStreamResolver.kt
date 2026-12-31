@@ -228,7 +228,11 @@ internal suspend fun preProbeStreamWithClient(
             return builder.build()
         }
 
-        suspend fun <T> withAdaptiveHeaders(url: String, block: suspend (com.aliflix.app.player.StreamHeaderMode) -> T): T {
+        suspend fun <T> withAdaptiveHeaders(
+            url: String,
+            finalUrlOf: (T) -> String? = { null },
+            block: suspend (com.aliflix.app.player.StreamHeaderMode) -> T,
+        ): T {
             val modes = com.aliflix.app.player.PlaybackNavigationPolicy.fallbackStreamHeaderModes(url, stream.referer)
             var firstError: Exception? = null
             for ((index, mode) in modes.withIndex()) {
@@ -236,6 +240,10 @@ internal suspend fun preProbeStreamWithClient(
                     val value = block(mode)
                     if (index > 0) {
                         com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode)
+                        val resolvedFinal = finalUrlOf(value)
+                        if (!resolvedFinal.isNullOrBlank() && resolvedFinal != url) {
+                            com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(resolvedFinal, mode)
+                        }
                     }
                     return value
                 } catch (error: java.io.IOException) {
@@ -248,7 +256,9 @@ internal suspend fun preProbeStreamWithClient(
         }
 
         suspend fun adaptiveFetch(url: String, limit: Int): Pair<String, ByteArray> =
-            withAdaptiveHeaders(url) { mode -> http.fetchWithFinalUrl(buildReq(url, mode), limit = limit) }
+            withAdaptiveHeaders(url, finalUrlOf = { it.first }) { mode ->
+                http.fetchWithFinalUrl(buildReq(url, mode), limit = limit)
+            }
 
         suspend fun prefetchAux(playlistUrl: String, playlistBody: String): Boolean {
             val auxUrls = extractInitAndKeyUrls(playlistUrl, playlistBody)

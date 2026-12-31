@@ -153,4 +153,47 @@ class AdaptiveHeaderHttpDataSourceTest {
         org.junit.Assert.assertFalse(com.aliflix.app.downloads.isExpiredDownloadException(httpError(500, spec)))
         org.junit.Assert.assertFalse(com.aliflix.app.downloads.isExpiredDownloadException(IOException("connection reset")))
     }
+
+    @Test
+    fun remembersWinningHeaderModeOnPostRedirectFinalHost() {
+        val redirectingUpstream = object : DataSource.Factory {
+            override fun createDataSource(): DataSource = object : BaseDataSource(true) {
+                private var finalUri: Uri? = null
+                private var sent = false
+
+                override fun open(dataSpec: DataSpec): Long {
+                    if (dataSpec.httpRequestHeaders["Referer"] != null) {
+                        throw httpError(403, dataSpec)
+                    }
+                    finalUri = Uri.parse("https://cdn-redirected.example/hls/seg0.ts")
+                    sent = false
+                    return 2L
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (sent) return -1
+                    sent = true
+                    buffer[offset] = 'O'.code.toByte()
+                    buffer[offset + 1] = 'K'.code.toByte()
+                    return 2
+                }
+
+                override fun getUri(): Uri? = finalUri
+                override fun close() { finalUri = null }
+            }
+        }
+        val ds = AdaptiveHeaderHttpDataSource.Factory(redirectingUpstream) { "https://embed.example/watch" }
+            .createDataSource()
+        val entrySpec = DataSpec.Builder().setUri(Uri.parse("https://cdn-entry.example/hls/master.m3u8")).build()
+        assertEquals(2L, ds.open(entrySpec))
+        ds.close()
+        assertEquals(
+            StreamHeaderMode.NO_REFERER,
+            PlaybackNavigationPolicy.preferredStreamHeaderMode("https://cdn-entry.example/hls/other.m3u8"),
+        )
+        assertEquals(
+            StreamHeaderMode.NO_REFERER,
+            PlaybackNavigationPolicy.preferredStreamHeaderMode("https://cdn-redirected.example/hls/seg1.ts"),
+        )
+    }
 }

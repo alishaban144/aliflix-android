@@ -21,6 +21,7 @@ internal object IndianPlaybackCatalogue {
     )
     private val hiMoviesId = Regex("[A-Za-z0-9]{3,40}")
     private val yearPattern = Regex("(?:18|19|20)[0-9]{2}")
+    private val durationMinutesPattern = Regex("""(\d{2,3})\s*m(?:in(?:utes?)?)?""", RegexOption.IGNORE_CASE)
     private val cinegoPlayers = Regex("""\bconst\s+pl_url\s*=\s*['"]([^'"]+)['"]""")
 
     suspend fun resolveServers(selection: PlaybackSelection): List<SitePlaybackLink> = withTimeout(11_000) {
@@ -31,14 +32,18 @@ internal object IndianPlaybackCatalogue {
             else "$base/search?keyword=$query"
         val search = page(url, base)
         val verified = findTitle(search, base, selection.media, hiMovies)
-        val title = verified ?: findTitle(search, base, selection.media, hiMovies, allowMissingYear = true)
+        val missingYear = if (verified == null) findTitle(search, base, selection.media, hiMovies, allowMissingYear = true) else null
+        val nearYear = if (verified == null && missingYear == null && selection.media.type == MediaType.MOVIE) {
+            findTitle(search, base, selection.media, hiMovies, maxYearDelta = 2)
+        } else null
+        val title = verified ?: missingYear ?: nearYear
             ?: throw ProviderItemUnavailable(selection.source.identity)
         val links = if (hiMovies) {
-            if (verified == null && !releaseMatches(page(title, base), selection.media, true)) {
+            if (missingYear != null && !releaseMatches(page(title, base), selection.media, true)) {
                 throw ProviderItemUnavailable(selection.source.identity)
             }
             hiMoviesServers(base, title, selection)
-        } else cinegoServers(base, title, selection, verifyRelease = verified == null)
+        } else cinegoServers(base, title, selection, verifyRelease = missingYear != null)
         if (links.isEmpty()) throw ProviderItemUnavailable(selection.source.identity)
         links
     }
@@ -88,20 +93,46 @@ internal object IndianPlaybackCatalogue {
         return Jsoup.parse(response.bytes.toString(Charsets.UTF_8), response.finalUrl)
     }
 
-    internal fun findTitle(document: Document, base: String, media: Media, hiMovies: Boolean, allowMissingYear: Boolean = false): String? {
+    internal fun findTitle(
+        document: Document,
+        base: String,
+        media: Media,
+        hiMovies: Boolean,
+        allowMissingYear: Boolean = false,
+        maxYearDelta: Int = 0,
+    ): String? {
         val type = if (media.type == MediaType.MOVIE) "movie" else if (hiMovies) "tv" else "series"
         val allowedPath = Regex("/$type/[^/]+/?")
         val expected = normalizeTitle(media.title)
         val year = media.year.take(4).takeIf(yearPattern::matches) ?: return null
+        val expectedYear = year.toInt()
+        val mediaMinutes = durationMinutesPattern.find(media.runtime)?.groupValues?.get(1)?.toIntOrNull()
         val dates = if (hiMovies) ".fdi-item" else ".film-info .item"
-        return document.select(if (hiMovies) ".flw-item" else ".item-film").mapNotNull { card ->
+        val matches = document.select(if (hiMovies) ".flw-item" else ".item-film").mapNotNull { card ->
             val anchor = card.selectFirst(".film-name a[href]") ?: return@mapNotNull null
+            if (normalizeTitle(anchor.text()) != expected) return@mapNotNull null
             val listedYears = card.select(dates).map { it.text() }.filter(yearPattern::matches)
-            if (normalizeTitle(anchor.text()) != expected || (year !in listedYears && !(allowMissingYear && listedYears.isEmpty()))) {
-                return@mapNotNull null
+            val matched = if (maxYearDelta <= 0) {
+                year in listedYears || (allowMissingYear && listedYears.isEmpty())
+            } else {
+                val nearestDelta = listedYears.mapNotNull { it.toIntOrNull() }
+                    .map { kotlin.math.abs(it - expectedYear) }
+                    .filter { it in 1..maxYearDelta }
+                    .minOrNull() ?: return@mapNotNull null
+                val cardMinutes = card.selectFirst(".fdi-duration, .film-info")?.text()
+                    ?.let { durationMinutesPattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+                if (cardMinutes != null && mediaMinutes != null && kotlin.math.abs(cardMinutes - mediaMinutes) > 10) {
+                    false
+                } else if (cardMinutes == null && nearestDelta > 1) {
+                    false
+                } else {
+                    true
+                }
             }
+            if (!matched) return@mapNotNull null
             sameSite(anchor.attr("href"), base, allowedPath)
-        }.distinct().firstOrNull()
+        }.distinct()
+        return if (maxYearDelta > 0) matches.singleOrNull() else matches.firstOrNull()
     }
 
     internal fun releaseMatches(document: Document, media: Media, hiMovies: Boolean): Boolean {
