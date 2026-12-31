@@ -344,4 +344,95 @@ class PlaybackSourceFallbackTest {
         // Switching to a different title resets refresh history automatically.
         assertTrue(state.consumeSameProviderRefresh("movie:550", MobilePlaybackProvider.FLIXER))
     }
+
+    @Test fun midPlaybackRecoveryRefreshesOnceThenFailsOverAndResetsAfterHealthyPlayback() {
+        val state = MobileProviderCycleState()
+        val key = "movie:14024"
+
+        // 1st silent buffering stall on single-route FLIXER refreshes the same provider once.
+        val first = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = MobilePlaybackProvider.FLIXER,
+            currentServer = "Flixer",
+            reason = "buffering_stall",
+            failure = null,
+            recoveryAttemptIndex = 0,
+        )
+        assertEquals(MobilePlaybackProvider.FLIXER, first.refreshProvider)
+        assertNull(first.addTriedServer)
+        assertFalse(first.exhaustSingleRouteProvider)
+        assertTrue(first.shouldPrepare)
+        assertFalse(MobilePlaybackProvider.FLIXER in state.unavailableSnapshot())
+
+        // 2nd immediate stall on FLIXER exhausts FLIXER and marks it unavailable so failover advances.
+        val second = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = MobilePlaybackProvider.FLIXER,
+            currentServer = "Flixer",
+            reason = "buffering_stall",
+            failure = null,
+            recoveryAttemptIndex = 1,
+        )
+        assertNull(second.refreshProvider)
+        assertEquals("Flixer", second.addTriedServer)
+        assertTrue(second.exhaustSingleRouteProvider)
+        assertTrue(second.shouldPrepare)
+        assertTrue(MobilePlaybackProvider.FLIXER in state.unavailableSnapshot())
+
+        // Multi-route provider (MOVIEPIRE) tries next server without exhausting the entire provider.
+        val multi1 = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = PlaybackProviderId.MOVIEPIRE,
+            currentServer = "Mist",
+            reason = "frozen_ready",
+            failure = null,
+            recoveryAttemptIndex = 2,
+        )
+        assertEquals(PlaybackProviderId.MOVIEPIRE, multi1.refreshProvider)
+        assertFalse(multi1.exhaustSingleRouteProvider)
+
+        val multi2 = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = PlaybackProviderId.MOVIEPIRE,
+            currentServer = "Mist",
+            reason = "frozen_ready",
+            failure = null,
+            recoveryAttemptIndex = 3,
+        )
+        assertNull(multi2.refreshProvider)
+        assertEquals("Mist", multi2.addTriedServer)
+        assertFalse(multi2.exhaustSingleRouteProvider)
+        assertFalse(PlaybackProviderId.MOVIEPIRE in state.unavailableSnapshot())
+
+        // Sustained healthy playback resets refresh history so a later token expiry refreshes cleanly.
+        state.resetRefreshHistory(key)
+        val afterHealthy = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = PlaybackProviderId.MOVIEPIRE,
+            currentServer = "Peach",
+            reason = "premature_ended",
+            failure = null,
+            recoveryAttemptIndex = 0,
+        )
+        assertEquals(PlaybackProviderId.MOVIEPIRE, afterHealthy.refreshProvider)
+        assertTrue(afterHealthy.shouldPrepare)
+
+        // Exceeding the 8-attempt cap cleanly reports exhausted playback.
+        val capped = planMidPlaybackRecovery(
+            providerCycle = state,
+            contentKey = key,
+            source = MobilePlaybackProvider.VIXSRC,
+            currentServer = "VixSrc",
+            reason = "error",
+            failure = null,
+            recoveryAttemptIndex = 8,
+        )
+        assertFalse(capped.shouldPrepare)
+        assertTrue(capped.exhaustSingleRouteProvider)
+    }
 }

@@ -2425,7 +2425,10 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
                 val seriesKey = "series:${current.media.key}"
                 var detailWarm = if (preferredServer == null) DetailPreloadStore.take(current, resume)
                     else null
-                val savedRoute = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { routeStore.load(current) }
+                val savedRoute = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    if (refreshProvider != null) routeStore.invalidateStream(current)
+                    routeStore.load(current)
+                }
                     ?.takeIf { preferredServer == null &&
                         current.source.identity != com.aliflix.app.model.PlaybackProviderId.CINEJOY &&
                         it.selection.source == current.source &&
@@ -2957,19 +2960,19 @@ class NativePlayerActivity : FragmentActivity(), com.aliflix.app.talk.TalkPlayer
         if (NativePlaybackService.retryCineJoyPlayback()) return
         val source = currentSelection.source.identity
         val cycleKey = com.aliflix.app.data.playbackProgressKey(currentSelection)
-        val refreshEligible = shouldRefreshOnMidPlaybackRecovery(reason, NativePlaybackService.playbackFailure)
-        val useSameProviderRefresh = refreshEligible && providerCycle.consumeSameProviderRefresh(cycleKey, source)
-        if (useSameProviderRefresh) {
-            lifecycleScope.launch(Dispatchers.IO) { routeStore.invalidateStream(currentSelection) }
-        } else {
-            if (ui.server.isNotBlank()) triedServers.add(ui.server)
-            if (source in SINGLE_ROUTE_PROVIDERS) {
-                exhaustedSources.add(source)
-                providerCycle.markUnavailable(cycleKey, source)
-            }
-        }
+        val decision = planMidPlaybackRecovery(
+            providerCycle = providerCycle,
+            contentKey = cycleKey,
+            source = source,
+            currentServer = ui.server,
+            reason = reason,
+            failure = NativePlaybackService.playbackFailure,
+            recoveryAttemptIndex = recoveryCount++,
+        )
+        decision.addTriedServer?.let(triedServers::add)
+        if (decision.exhaustSingleRouteProvider) exhaustedSources.add(source)
         val resume = controller?.currentPosition?.takeIf { it > 0 }
-        if (recoveryCount++ < 8) prepareSelection(positionMs = resume, refreshProvider = source.takeIf { useSameProviderRefresh })
+        if (decision.shouldPrepare) prepareSelection(positionMs = resume, refreshProvider = decision.refreshProvider)
         else showExhaustedPlayback(currentSelection)
     }
 

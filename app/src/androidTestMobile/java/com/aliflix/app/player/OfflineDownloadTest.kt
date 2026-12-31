@@ -72,12 +72,14 @@ class OfflineDownloadTest {
                     await { store.entries.value.any { item -> item.id == id && item.download.state == Download.STATE_DOWNLOADING && item.downloadedBytes > 0 } }
                     instrumentation.runOnMainSync { store.pause(id) }
                     await { store.entries.value.any { item -> item.id == id && item.download.state == Download.STATE_STOPPED } }
+                    await { !store.isProgressTickerActive }
                     Thread.sleep(300)
                     val paused = store.entries.value.first { item -> item.id == id }
                     assertEquals(Download.STATE_STOPPED, paused.download.state)
                     instrumentation.runOnMainSync { store.resume(paused) }
                 }
                 await { store.manager.downloadIndex.getDownload(id)?.state == Download.STATE_COMPLETED }
+                await { !store.isProgressTickerActive }
                 if (hls && !alternate && InstrumentationRegistry.getArguments().getString("verifyOfflineShare") == "true") {
                     server.close()
                     await { store.entries.value.any { item -> item.id == id && item.download.state == Download.STATE_COMPLETED } }

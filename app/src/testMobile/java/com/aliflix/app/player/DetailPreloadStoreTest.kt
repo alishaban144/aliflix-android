@@ -65,4 +65,40 @@ class DetailPreloadStoreTest {
         assertFalse(session.scope.isActive)
         assertNull(DetailPreloadStore.claimed)
     }
+
+    @Test fun offlineDownloadCheckAvoidsMainThreadInitAndHandlesColdStartRace() = runBlocking {
+        // 1. Loaded in-memory store short-circuits with zero disk or DB access.
+        var diskChecked = false
+        var dbQueried = false
+        assertTrue(
+            isCompletedOfflineDownload(
+                peekLoadedCompleted = { true },
+                hasPotentialOnDisk = { diskChecked = true; true },
+                queryDownloadIndexCompleted = { dbQueried = true; true },
+            ),
+        )
+        assertFalse(diskChecked)
+        assertFalse(dbQueried)
+
+        // 2. Uninitialized store with empty downloads directory returns false without touching DB.
+        assertFalse(
+            isCompletedOfflineDownload(
+                peekLoadedCompleted = { null },
+                hasPotentialOnDisk = { diskChecked = true; false },
+                queryDownloadIndexCompleted = { dbQueried = true; true },
+            ),
+        )
+        assertTrue(diskChecked)
+        assertFalse(dbQueried)
+
+        // 3. Cold-start race (store exists, loaded=false -> peek returns null): queries DB and detects completed download.
+        assertTrue(
+            isCompletedOfflineDownload(
+                peekLoadedCompleted = { null },
+                hasPotentialOnDisk = { true },
+                queryDownloadIndexCompleted = { dbQueried = true; true },
+            ),
+        )
+        assertTrue(dbQueried)
+    }
 }

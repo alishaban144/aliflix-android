@@ -68,6 +68,49 @@ class PlaybackRouteStoreTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun concurrentSaveInvalidateAndLoadNeverCorruptRouteFile() {
+        val directory = Files.createTempDirectory("routes-concurrent").toFile()
+        try {
+            val movie = PlaybackSelection(Media(14024, MediaType.MOVIE, "Raise Your Voice"))
+            val store = PlaybackRouteStore(directory) { 1_800_000_000_000L }
+            val request = NativePlaybackRequest(
+                "https://cdn.example/stream/master.m3u8",
+                "application/x-mpegURL",
+                "https://flixer.gd/",
+                "test",
+                "",
+                "Raise Your Voice",
+                0,
+                true,
+            )
+            store.save(movie, "Flixer", request)
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+            val threads = (0 until 4).map { worker ->
+                Thread {
+                    runCatching {
+                        repeat(50) { i ->
+                            when ((worker + i) % 3) {
+                                0 -> store.save(movie, "Flixer", request)
+                                1 -> store.invalidateStream(movie)
+                                else -> {
+                                    val loaded = store.load(movie)
+                                    assertNotNull("Route file corrupted during concurrent write", loaded)
+                                    assertEquals("Flixer", loaded?.server)
+                                }
+                            }
+                        }
+                    }.onFailure { errors.add(it) }
+                }
+            }
+            threads.forEach(Thread::start)
+            threads.forEach(Thread::join)
+            assertTrue("Concurrent route access errors: $errors", errors.isEmpty())
+            val finalRoute = store.load(movie)
+            assertNotNull(finalRoute)
+            assertEquals("Flixer", finalRoute?.server)
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun playerLevelGestureCoversPortraitAndFullscreenSurfaces() {
         fun allowed(x: Float, y: Float, width: Float, height: Float) =
             playerLevelGestureAllowed(x, y, width, height, 28f)

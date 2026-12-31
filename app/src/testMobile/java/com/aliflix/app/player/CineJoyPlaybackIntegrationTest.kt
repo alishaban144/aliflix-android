@@ -311,4 +311,43 @@ class CineJoyPlaybackIntegrationTest {
         assertNull(f.player.playerError)
         assertNull(f.recovery.message)
     }
+
+    @Test fun stalledBufferingRecoversAtTwentyFiveSecondsInsteadOfSixty() = Fixture().use { f ->
+        var fakeNow = 10_000L
+        var simulatedState = Player.STATE_READY
+        var stopCount = 0
+        var prepareCount = 0
+        val spyPlayer = object : androidx.media3.common.ForwardingPlayer(f.player) {
+            override fun getPlaybackState(): Int = simulatedState
+            override fun getPlayWhenReady(): Boolean = true
+            override fun getPlayerError(): androidx.media3.common.PlaybackException? = null
+            override fun stop() { stopCount++ }
+            override fun prepare() { prepareCount++ }
+            override fun setPlayWhenReady(playWhenReady: Boolean) {}
+        }
+        val handler = Handler(Looper.getMainLooper())
+        val recovery = CineJoyPlayerRecovery(spyPlayer, handler, saveAudio = { _, _ -> }, elapsedRealtime = { fakeNow })
+        recovery.reset(true)
+        // Confirm initial READY establishes hasPlayed = true.
+        recovery.tick()
+        assertTrue(recovery.hasPlayed)
+
+        // Enter prolonged buffering stall.
+        simulatedState = Player.STATE_BUFFERING
+        recovery.tick() // starts bufferingSince = 10_000
+
+        // Just before 25s: must not recover yet.
+        fakeNow = 34_999L
+        recovery.tick()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, stopCount)
+        assertEquals(0, prepareCount)
+
+        // At 25s (not 60s): triggers in-place stop + prepare recovery immediately.
+        fakeNow = 35_000L
+        recovery.tick()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, stopCount)
+        assertEquals(1, prepareCount)
+    }
 }

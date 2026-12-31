@@ -60,6 +60,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
     private val refreshLock = kotlinx.coroutines.sync.Mutex()
     private val enqueueLock = kotlinx.coroutines.sync.Mutex()
     private var progressTicker: Job? = null
+    internal val isProgressTickerActive: Boolean get() = progressTicker?.isActive == true
     private val index = DefaultDownloadIndex(database)
     val manager: DownloadManager = DownloadManager(context, index, DownloaderFactory { request ->
         val native = NativePlaybackRequest.fromJson(JSONObject(String(request.data, Charsets.UTF_8)).getString("playback"))
@@ -107,9 +108,10 @@ internal class OfflineDownloads private constructor(val context: Context) {
 
     private fun updateProgressTicker() {
         scope.launch(Dispatchers.Main.immediate) {
-            val active = !manager.downloadsPaused && manager.currentDownloads.any {
-                it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_RESTARTING
-            }
+            val active = shouldRunDownloadProgressTicker(
+                manager.downloadsPaused,
+                manager.currentDownloads.map { it.state },
+            )
             if (!active) {
                 progressTicker?.cancel()
                 progressTicker = null
@@ -117,27 +119,31 @@ internal class OfflineDownloads private constructor(val context: Context) {
             }
             if (progressTicker?.isActive == true) return@launch
             progressTicker = scope.launch {
-                while (isActive) {
-                    val stillActive = withContext(Dispatchers.Main.immediate) {
-                        val current = manager.currentDownloads
-                        val live = current.associateBy { it.request.id }
-                        var changed = false
-                        val updated = entries.value.map { saved ->
-                            val match = live[saved.id]
-                            if (match != null && (match.bytesDownloaded != saved.downloadedBytes ||
-                                match.percentDownloaded != saved.percent ||
-                                match.state != saved.download.state)) {
-                                changed = true
-                                saved.copy(download = match, downloadedBytes = match.bytesDownloaded, percent = match.percentDownloaded)
-                            } else saved
+                try {
+                    while (isActive) {
+                        val stillActive = withContext(Dispatchers.Main.immediate) {
+                            val current = manager.currentDownloads
+                            val live = current.associateBy { it.request.id }
+                            var changed = false
+                            val updated = entries.value.map { saved ->
+                                val match = live[saved.id]
+                                if (match != null && (match.bytesDownloaded != saved.downloadedBytes ||
+                                    match.percentDownloaded != saved.percent ||
+                                    match.state != saved.download.state)) {
+                                    changed = true
+                                    saved.copy(download = match, downloadedBytes = match.bytesDownloaded, percent = match.percentDownloaded)
+                                } else saved
+                            }
+                            if (changed) entries.value = updated
+                            shouldRunDownloadProgressTicker(manager.downloadsPaused, current.map { it.state })
                         }
-                        if (changed) entries.value = updated
-                        !manager.downloadsPaused && current.any {
-                            it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_RESTARTING
-                        }
+                        if (!stillActive) break
+                        delay(250)
                     }
-                    if (!stillActive) break
-                    delay(250)
+                } finally {
+                    withContext(NonCancellable + Dispatchers.Main.immediate) {
+                        if (progressTicker === coroutineContext[Job]) progressTicker = null
+                    }
                 }
             }
         }
@@ -287,6 +293,9 @@ internal class OfflineDownloads private constructor(val context: Context) {
 }
 
 internal class DownloadStorageException : IOException("Download storage limit reached")
+
+internal fun shouldRunDownloadProgressTicker(downloadsPaused: Boolean, states: Collection<Int>): Boolean =
+    !downloadsPaused && states.any { it == Download.STATE_DOWNLOADING || it == Download.STATE_RESTARTING }
 
 internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Factory {
     val config = NetworkPlaybackProfile.current()

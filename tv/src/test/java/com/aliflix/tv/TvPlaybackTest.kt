@@ -15,6 +15,8 @@ import com.aliflix.tvlink.TvProgressEntry
 import com.aliflix.tvlink.TvStream
 import com.aliflix.tvlink.TvSyncPayload
 import com.aliflix.tvlink.TvSyncedPreferences
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -1153,5 +1155,40 @@ class TvPlaybackTest {
         assertFalse(isAcceptableTvPlaylistUrl("https://cdn.plyr.io/static/demo/master.m3u8"))
         assertFalse(isAcceptableTvPlaylistUrl("https://cdn.example.com/ads/preroll.m3u8"))
         assertFalse(isAcceptableTvPlaylistUrl("https://doubleclick.net/ad/master.m3u8"))
+    }
+
+    @Test fun tvNonOriginalAudioFallbackYieldsToEnglishSourceAndEmitsOnlyAfterWindow() = runBlocking {
+        // Case 1: Original-audio WebView source wins at 4s -> dubbed VixSrc/Filmo suppresses itself cleanly.
+        val emitted = AtomicBoolean(false)
+        var virtualMs = 0L
+        val shouldEmitDub = awaitNonOriginalAudioFallback(
+            waitMs = tvNonOriginalAudioWaitMs(constrained = false),
+            isResolved = emitted::get,
+        ) { step ->
+            virtualMs += step
+            if (virtualMs >= 4_000L) emitted.set(true)
+        }
+        assertFalse("Dubbed stream must not emit after English provider succeeded", shouldEmitDub)
+        assertEquals(4_000L, virtualMs)
+
+        // Case 2: No original-audio source arrives -> dubbed copy emits after full 9s / 12s grace window.
+        val noneEmitted = AtomicBoolean(false)
+        var waitedNormal = 0L
+        assertTrue(awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(constrained = false), noneEmitted::get) { waitedNormal += it })
+        assertEquals(9_000L, waitedNormal)
+
+        var waitedConstrained = 0L
+        assertTrue(awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(constrained = true), noneEmitted::get) { waitedConstrained += it })
+        assertEquals(12_000L, waitedConstrained)
+
+        // Case 3: Real coroutine delay interleaving unblocks cleanly when an English candidate arrives concurrently.
+        val liveEmitted = AtomicBoolean(false)
+        val winner = async {
+            delay(25L)
+            liveEmitted.set(true)
+        }
+        val liveDub = awaitNonOriginalAudioFallback(waitMs = 200L, isResolved = liveEmitted::get, pollMs = 10L)
+        winner.await()
+        assertFalse(liveDub)
     }
 }

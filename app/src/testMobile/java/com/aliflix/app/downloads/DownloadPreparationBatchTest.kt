@@ -330,4 +330,68 @@ class DownloadPreparationBatchTest {
         assertNull(none)
     }
 
+    @Test fun strictDownloadDiscoveryDefersFinishedUntilRelaxedAudioFallbackCompletes() = runTest {
+        val updates = mutableListOf<DownloadDiscovery>()
+        val calls = mutableListOf<Pair<String, Boolean>>()
+        val vixSelection = PlaybackSelection(Media(14024, MediaType.MOVIE, "Raise Your Voice", originalLanguage = "en"),
+            source = PlaybackSource(MobilePlaybackProvider.VIXSRC))
+        val vixPrepared = PreparedDownload(
+            selection = vixSelection,
+            playback = request(vixSelection),
+            qualities = listOf(DownloadQuality("720p", 720, 100, true, listOf(StreamKey(0, 0)))),
+            hasOriginalSubtitles = false,
+            server = "VixSrc",
+        )
+        val result = discoverDownloadWithAudioFallback(
+            routes = listOf("Flixer", "VixSrc"),
+            strictAudio = true,
+            stopAtFirst = false,
+            budgetMs = 10_000L,
+            onUpdate = updates::add,
+        ) { route, strict ->
+            calls += route to strict
+            when (route) {
+                "Flixer" -> error("404 unavailable")
+                "VixSrc" -> if (strict) {
+                    throw com.aliflix.app.player.DirectAudioLanguageMismatchException(MobilePlaybackProvider.VIXSRC, "en")
+                } else vixPrepared
+                else -> error("unexpected")
+            }
+        }
+        assertEquals(listOf("Flixer" to true, "VixSrc" to true, "VixSrc" to false), calls)
+        assertTrue(result.finished)
+        assertEquals(1, result.options.size)
+        // Must never flash finished=true with empty options while relaxed fallback is pending.
+        assertFalse(updates.any { it.finished && it.options.isEmpty() })
+        assertTrue(updates.last().finished && updates.last().options.size == 1)
+
+        // When a strict English source succeeds, relaxed pass must NOT run.
+        val strictCalls = mutableListOf<Pair<String, Boolean>>()
+        val strictWin = discoverDownloadWithAudioFallback(
+            routes = listOf("Flixer", "VixSrc"),
+            strictAudio = true,
+            stopAtFirst = true,
+            budgetMs = 10_000L,
+        ) { route, strict ->
+            strictCalls += route to strict
+            when (route) {
+                "VixSrc" -> throw com.aliflix.app.player.DirectAudioLanguageMismatchException(MobilePlaybackProvider.VIXSRC, "en")
+                "Flixer" -> vixPrepared.copy(server = "Flixer")
+                else -> error("unexpected")
+            }
+        }
+        assertEquals("Flixer", strictWin.options.single().source.server)
+        assertTrue(strictCalls.none { !it.second })
+    }
+
+    @Test fun progressTickerRunsOnlyForUnpausedActiveDownloads() {
+        assertFalse(shouldRunDownloadProgressTicker(downloadsPaused = false, states = emptyList()))
+        assertFalse(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_COMPLETED)))
+        assertFalse(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_STOPPED)))
+        assertFalse(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_FAILED)))
+        assertFalse(shouldRunDownloadProgressTicker(downloadsPaused = true, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_DOWNLOADING)))
+        assertTrue(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_DOWNLOADING)))
+        assertTrue(shouldRunDownloadProgressTicker(downloadsPaused = false, states = listOf(androidx.media3.exoplayer.offline.Download.STATE_RESTARTING)))
+    }
+
 }

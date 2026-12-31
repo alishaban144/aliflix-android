@@ -16,6 +16,15 @@ import com.aliflix.app.model.*
 import kotlinx.coroutines.*
 
 /** A muted preparation can transfer from details to Play without restarting its requests. */
+internal suspend fun isCompletedOfflineDownload(
+    peekLoadedCompleted: () -> Boolean?,
+    hasPotentialOnDisk: suspend () -> Boolean,
+    queryDownloadIndexCompleted: suspend () -> Boolean,
+): Boolean {
+    peekLoadedCompleted()?.let { return it }
+    return if (!hasPotentialOnDisk()) false else queryDownloadIndexCompleted()
+}
+
 internal object DetailPreloadStore {
     data class Entry(val selection: PlaybackSelection, val server: String, val request: NativePlaybackRequest)
     class Session(val selection: PlaybackSelection, val positionMs: Long, val scope: CoroutineScope) {
@@ -77,14 +86,24 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
             val network = activity.getSystemService(android.net.ConnectivityManager::class.java)
             val caps = network.getNetworkCapabilities(network.activeNetwork)
             if (caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true) return@repeatOnLifecycle
-            val completedOffline = com.aliflix.app.downloads.OfflineDownloads.peek()?.let { store ->
-                store.completed(selection) != null
-            } ?: withContext(Dispatchers.IO) {
-                if (!com.aliflix.app.downloads.OfflineDownloads.hasPotentialDownloadsOnDisk(activity)) false
-                else com.aliflix.app.downloads.OfflineDownloads.get(activity).manager.downloadIndex
-                    .getDownload(playbackProgressKey(selection))?.state ==
-                    androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
-            }
+            val peeked = com.aliflix.app.downloads.OfflineDownloads.peek()
+            val completedOffline = isCompletedOfflineDownload(
+                peekLoadedCompleted = {
+                    peeked?.takeIf { it.loaded.value }?.let { it.completed(selection) != null }
+                },
+                hasPotentialOnDisk = {
+                    peeked != null || withContext(Dispatchers.IO) {
+                        com.aliflix.app.downloads.OfflineDownloads.hasPotentialDownloadsOnDisk(activity)
+                    }
+                },
+                queryDownloadIndexCompleted = {
+                    withContext(Dispatchers.IO) {
+                        (peeked ?: com.aliflix.app.downloads.OfflineDownloads.get(activity)).manager.downloadIndex
+                            .getDownload(playbackProgressKey(selection))?.state ==
+                            androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
+                    }
+                },
+            )
             if (completedOffline) return@repeatOnLifecycle
             val config = NetworkPlaybackProfile.current(activity)
             val ranked = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))

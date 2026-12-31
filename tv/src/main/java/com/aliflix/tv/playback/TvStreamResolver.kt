@@ -87,6 +87,22 @@ internal fun isVideoPlaylist(raw: String): Boolean =
 internal fun tvNonOriginalAudioWaitMs(constrained: Boolean): Long =
     if (constrained) 12_000L else 9_000L
 
+/** Waits up to [waitMs] for an original-audio stream; returns true only if fallback should still emit. */
+internal suspend fun awaitNonOriginalAudioFallback(
+    waitMs: Long,
+    isResolved: () -> Boolean,
+    pollMs: Long = 200L,
+    pause: suspend (Long) -> Unit = { delay(it) },
+): Boolean {
+    var waited = 0L
+    while (!isResolved() && waited < waitMs) {
+        val step = minOf(pollMs, waitMs - waited)
+        pause(step)
+        waited += step
+    }
+    return !isResolved()
+}
+
 internal suspend fun <T> attemptOrNull(block: suspend () -> T): T? = try {
     block()
 } catch (_: Exception) {
@@ -545,11 +561,7 @@ class TvStreamResolver(private val context: Activity) {
                             // Unblock WebView providers immediately so original-language sources can win
                             // before falling back to an unverified/dubbed VixSrc track.
                             releaseFast()
-                            val waitUntil = SystemClock.elapsedRealtime() + tvNonOriginalAudioWaitMs(profile.isConstrainedTv)
-                            while (!emittedAny.get() && SystemClock.elapsedRealtime() < waitUntil) {
-                                delay(200L)
-                            }
-                            if (!emittedAny.get()) {
+                            if (awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(profile.isConstrainedTv), emittedAny::get)) {
                                 emittedAny.set(true)
                                 android.util.Log.i("AliflixTvResolve", "VixSrc OK ${elapsed}ms origAudio=false")
                                 send("VixSrc" to hit.stream)
@@ -578,11 +590,7 @@ class TvStreamResolver(private val context: Activity) {
                         android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms origAudio=true")
                         send("Filmo" to hit.stream)
                     } else {
-                        val waitUntil = SystemClock.elapsedRealtime() + tvNonOriginalAudioWaitMs(profile.isConstrainedTv)
-                        while (!emittedAny.get() && SystemClock.elapsedRealtime() < waitUntil) {
-                            delay(200L)
-                        }
-                        if (!emittedAny.get()) {
+                        if (awaitNonOriginalAudioFallback(tvNonOriginalAudioWaitMs(profile.isConstrainedTv), emittedAny::get)) {
                             emittedAny.set(true)
                             android.util.Log.i("AliflixTvResolve", "Filmo OK ${elapsed}ms origAudio=false")
                             send("Filmo" to hit.stream)

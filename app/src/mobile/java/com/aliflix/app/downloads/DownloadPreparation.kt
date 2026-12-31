@@ -99,7 +99,6 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     val networkConfig = NetworkPlaybackProfile.current(activity)
     val providers = downloadProviderOrder(selection)
     val alternateRoutes = java.util.concurrent.ConcurrentHashMap<DownloadProbeRoute, List<DownloadProbeRoute>>()
-    val audioMismatchRoutes = java.util.Collections.synchronizedSet(linkedSetOf<DownloadProbeRoute>())
     val requiredVerification = java.util.concurrent.atomic.AtomicReference<SerienstreamVerificationRequired?>(null)
     suspend fun attempt(route: DownloadProbeRoute, strictAudio: Boolean): PreparedDownload {
         val provider = route.provider
@@ -137,11 +136,7 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
         } catch (error: Exception) {
             if (error is CancellationException && error !is TimeoutCancellationException) throw error
             currentCoroutineContext().ensureActive()
-            val isAudioMismatch = error is DirectAudioLanguageMismatchException ||
-                error.message?.contains("Requested soundtrack unavailable", ignoreCase = true) == true
-            if (strictAudio && isAudioMismatch) {
-                audioMismatchRoutes.add(route)
-            } else {
+            if (!isDownloadAudioMismatch(error)) {
                 ProviderHealthTracker.recordFailure(provider, route.server.orEmpty(), error)
             }
             throw error
@@ -160,22 +155,19 @@ internal suspend fun prepareDownload(activity: ComponentActivity, host: FrameLay
     }
     val strictAudio = requiredAudio == "Default"
     val routes = providers.map { DownloadProbeRoute(it) }
-    val strictDiscovery = discoverDownloadOptions(routes, { route ->
+    val discovery = discoverDownloadWithAudioFallback(
+        routes = routes,
+        strictAudio = strictAudio,
+        stopAtFirst = !browseSources,
+        budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
+        parallelism = networkConfig.downloadDiscoveryParallelism,
+        alternates = { alternateRoutes[it].orEmpty() },
+        onUpdate = onUpdate,
+    ) { route, strict ->
         sourceProbeSlots.withPermit {
-            withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strictAudio) }
+            withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = strict) }
         }
-    }, onUpdate, budgetMs = if (networkConfig.tier == NetworkTier.SLOW) 75_000L else 55_000L,
-        alternates = { alternateRoutes[it].orEmpty() }, stopAtFirst = !browseSources,
-        parallelism = networkConfig.downloadDiscoveryParallelism)
-    val discovery = if (strictDiscovery.options.isEmpty() && strictAudio && audioMismatchRoutes.isNotEmpty()) {
-        val relaxedRoutes = synchronized(audioMismatchRoutes) { audioMismatchRoutes.toList() }
-        discoverDownloadOptions(relaxedRoutes, { route ->
-            sourceProbeSlots.withPermit {
-                withTimeout(routeBudgetFor(route.provider)) { attempt(route, strictAudio = false) }
-            }
-        }, onUpdate, budgetMs = 25_000L, stopAtFirst = !browseSources,
-            parallelism = minOf(networkConfig.downloadDiscoveryParallelism, 2))
-    } else strictDiscovery
+    }
     if (discovery.options.isEmpty()) {
         requiredVerification.get()?.let { throw it }
     }
@@ -630,4 +622,56 @@ internal suspend fun resolveDownloadSubtitleVtt(
         )
     }
     return null
+}
+
+internal fun isDownloadAudioMismatch(error: Throwable): Boolean =
+    error is DirectAudioLanguageMismatchException ||
+        error.message?.contains("Requested soundtrack unavailable", ignoreCase = true) == true
+
+internal suspend fun <T> discoverDownloadWithAudioFallback(
+    routes: List<T>,
+    strictAudio: Boolean,
+    stopAtFirst: Boolean,
+    budgetMs: Long,
+    relaxedBudgetMs: Long = 25_000L,
+    parallelism: Int = 4,
+    alternates: (T) -> List<T> = { emptyList() },
+    onUpdate: (DownloadDiscovery) -> Unit = {},
+    attempt: suspend (route: T, strictAudio: Boolean) -> PreparedDownload,
+): DownloadDiscovery {
+    val audioMismatchRoutes = java.util.Collections.synchronizedSet(linkedSetOf<T>())
+    val strictDiscovery = discoverDownloadOptions(
+        providers = routes,
+        attempt = { route ->
+            try {
+                attempt(route, strictAudio)
+            } catch (error: Exception) {
+                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                if (strictAudio && isDownloadAudioMismatch(error)) {
+                    audioMismatchRoutes.add(route)
+                }
+                throw error
+            }
+        },
+        onUpdate = { update ->
+            val willRunRelaxed = update.finished && update.options.isEmpty() &&
+                strictAudio && synchronized(audioMismatchRoutes) { audioMismatchRoutes.isNotEmpty() }
+            if (!willRunRelaxed) onUpdate(update)
+        },
+        budgetMs = budgetMs,
+        alternates = alternates,
+        stopAtFirst = stopAtFirst,
+        parallelism = parallelism,
+    )
+    if (strictDiscovery.options.isNotEmpty() || !strictAudio) return strictDiscovery
+    val relaxedRoutes = synchronized(audioMismatchRoutes) { audioMismatchRoutes.toList() }
+    if (relaxedRoutes.isEmpty()) return strictDiscovery
+    return discoverDownloadOptions(
+        providers = relaxedRoutes,
+        attempt = { route -> attempt(route, false) },
+        onUpdate = onUpdate,
+        budgetMs = relaxedBudgetMs,
+        stopAtFirst = stopAtFirst,
+        parallelism = minOf(parallelism, 2),
+    )
 }

@@ -12,8 +12,14 @@ import androidx.media3.common.TrackSelectionOverride
 internal class CineJoyPlayerRecovery(
     private val player: Player,
     private val handler: Handler,
+    private val elapsedRealtime: () -> Long,
     private val saveAudio: (String?, String?) -> Unit,
 ) : Player.Listener {
+    constructor(
+        player: Player,
+        handler: Handler,
+        saveAudio: (String?, String?) -> Unit,
+    ) : this(player, handler, SystemClock::elapsedRealtime, saveAudio)
     private val audio = PlaybackAudioTransaction<TrackSelectionOverride>()
     var enabled = false
         private set
@@ -51,7 +57,7 @@ internal class CineJoyPlayerRecovery(
         val restartRendition = hasPlayed && selected() != choice
         val play = player.playWhenReady || resume
         generation++; recovering = false; stoppedOnFailure = false; message = null
-        bufferingSince = SystemClock.elapsedRealtime(); observedChoice = null
+        bufferingSince = elapsedRealtime(); observedChoice = null
         // Repeated rendition changes after distant seeks can leave the HLS audio
         // clock blocked on an old timestamp adjuster while reporting READY. Flush
         // that pipeline before changing audio, retaining the item and position.
@@ -77,14 +83,14 @@ internal class CineJoyPlayerRecovery(
         if (!enabled || !stoppedOnFailure || !playWhenReady || reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) return
         generation++; recovering = false; audio.seek()
         stoppedOnFailure = false; resumeAfterFailure = false; message = null
-        bufferingSince = SystemClock.elapsedRealtime()
+        bufferingSince = elapsedRealtime()
         if (player.playerError != null || player.playbackState == Player.STATE_IDLE) player.prepare()
     }
 
     override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
         if (!enabled || reason != Player.DISCONTINUITY_REASON_SEEK) return
         generation++; recovering = false; audio.seek(); message = null
-        bufferingSince = SystemClock.elapsedRealtime(); observedChoice = null
+        bufferingSince = elapsedRealtime(); observedChoice = null
         val resume = stoppedOnFailure && resumeAfterFailure
         stoppedOnFailure = false
         if (player.playerError != null || player.playbackState == Player.STATE_IDLE) {
@@ -96,7 +102,7 @@ internal class CineJoyPlayerRecovery(
     /** Called from the service's main-thread ticker, including while the activity is stopped. */
     fun tick() {
         if (!enabled || player.deviceInfo.playbackType != androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_LOCAL) return
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtime()
         if (player.playerError != null) { if (hasPlayed) recover(); return }
         if (player.playbackState == Player.STATE_READY) {
             hasPlayed = true
@@ -151,7 +157,7 @@ internal class CineJoyPlayerRecovery(
             player.stop()
             player.prepare()
             player.playWhenReady = play
-            bufferingSince = SystemClock.elapsedRealtime()
+            bufferingSince = elapsedRealtime()
             observedChoice = null
         }
     }

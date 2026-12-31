@@ -22,6 +22,37 @@ internal fun shouldRefreshOnMidPlaybackRecovery(reason: String, failure: Throwab
     reason in setOf("buffering_stall", "frozen_ready", "premature_ended") ||
         failure?.let { refreshablePlaybackFailure(it, resolvedStream = true) } == true
 
+internal data class MidPlaybackRecoveryDecision(
+    val refreshProvider: PlaybackProvider?,
+    val addTriedServer: String?,
+    val exhaustSingleRouteProvider: Boolean,
+    val shouldPrepare: Boolean,
+)
+
+internal fun planMidPlaybackRecovery(
+    providerCycle: MobileProviderCycleState,
+    contentKey: String,
+    source: PlaybackProvider,
+    currentServer: String,
+    reason: String,
+    failure: Throwable?,
+    recoveryAttemptIndex: Int,
+    maxRecoveryAttempts: Int = 8,
+): MidPlaybackRecoveryDecision {
+    val refreshEligible = shouldRefreshOnMidPlaybackRecovery(reason, failure)
+    val useSameProviderRefresh = refreshEligible && providerCycle.consumeSameProviderRefresh(contentKey, source)
+    val exhaustSingle = !useSameProviderRefresh && source in SINGLE_ROUTE_PROVIDERS
+    if (exhaustSingle) {
+        providerCycle.markUnavailable(contentKey, source)
+    }
+    return MidPlaybackRecoveryDecision(
+        refreshProvider = source.takeIf { useSameProviderRefresh },
+        addTriedServer = currentServer.takeIf { !useSameProviderRefresh && it.isNotBlank() },
+        exhaustSingleRouteProvider = exhaustSingle,
+        shouldPrepare = recoveryAttemptIndex < maxRecoveryAttempts,
+    )
+}
+
 /** Only retry faults that a fresh connection or manifest can change. */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal fun refreshablePlaybackFailure(error: Throwable, resolvedStream: Boolean): Boolean =
