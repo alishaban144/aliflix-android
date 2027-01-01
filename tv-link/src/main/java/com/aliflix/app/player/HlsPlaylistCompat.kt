@@ -22,17 +22,18 @@ private val mediaSequenceRegex = Regex("""^#EXT-X-MEDIA-SEQUENCE\s*:\s*(\d+)""",
  * `#EXT-X-MEDIA-SEQUENCE` while continuing to increment per-segment IVs afterwards.
  */
 fun normalizeHlsMediaPlaylist(playlist: String): String {
-    val trimmed = playlist.trimStart()
+    val withoutBom = playlist.removePrefix("\uFEFF")
+    val trimmed = withoutBom.trimStart()
     if (!trimmed.startsWith("#EXTM3U") ||
         trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
         !trimmed.contains("#EXT-X-MAP:", ignoreCase = true) ||
         !aes128MethodRegex.containsMatchIn(trimmed)
     ) {
-        return playlist
+        return withoutBom
     }
 
-    val endsWithNewline = playlist.endsWith('\n')
-    val lines = playlist.split('\n').map { it.trimEnd('\r') }
+    val endsWithNewline = withoutBom.endsWith('\n')
+    val lines = withoutBom.split('\n').map { it.trimEnd('\r') }
     val out = ArrayList<String>(lines.size + 4)
 
     var mediaSequence = 0L
@@ -153,7 +154,12 @@ class HlsPlaylistCompatDataSource(
         while (true) {
             val count = upstream.read(buf, 0, buf.size)
             if (count == C.RESULT_END_OF_INPUT || count < 0) break
-            if (count > 0) out.write(buf, 0, count)
+            if (count > 0) {
+                if (out.size() + count > MAX_PLAYLIST_BYTES) {
+                    throw java.io.IOException("HLS playlist exceeds $MAX_PLAYLIST_BYTES byte limit")
+                }
+                out.write(buf, 0, count)
+            }
         }
         return out.toByteArray()
     }
@@ -163,8 +169,8 @@ class HlsPlaylistCompatDataSource(
         finalUri: Uri?,
         headers: Map<String, List<String>>,
     ): Boolean {
-        if (requested.toString().contains(".m3u8", ignoreCase = true) ||
-            finalUri?.toString()?.contains(".m3u8", ignoreCase = true) == true
+        if (requested.encodedPath.orEmpty().contains(".m3u8", ignoreCase = true) ||
+            finalUri?.encodedPath.orEmpty().contains(".m3u8", ignoreCase = true)
         ) {
             return true
         }
@@ -172,5 +178,9 @@ class HlsPlaylistCompatDataSource(
             name.equals("Content-Type", ignoreCase = true) &&
                 values.any { it.contains("mpegurl", ignoreCase = true) }
         }
+    }
+
+    private companion object {
+        const val MAX_PLAYLIST_BYTES = 4_000_000
     }
 }

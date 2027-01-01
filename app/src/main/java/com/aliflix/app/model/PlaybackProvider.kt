@@ -36,7 +36,6 @@ enum class MobilePlaybackProvider(
     ANIWORLD("AniWorld", "https://aniworld.to/"),
     ARROWTV("ArrowTV", "https://arrowtv.net/"),
     ATLANTIC("Atlantic", "https://atlantic.bz/"),
-    SEVEN_MOVIES("7Movies", "https://7movies.la/"),
     MOVY("Movy", "https://www.movy.sc/"),
     HIMOVIES("HiMovies", "https://himovies.bz/"),
     CINEGO("CineGo", "https://cinego.ws/");
@@ -236,9 +235,6 @@ data class PlaybackSource(
         MobilePlaybackProvider.FLIXER -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
             "/watch/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}"
         } else "/watch/movie/${media.id}"
-        MobilePlaybackProvider.SEVEN_MOVIES -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
-            "/tv/${media.id}/watch?season=${seasonNumber ?: 1}&episode=${episodeNumber ?: 1}"
-        } else "/movie/${media.id}/watch"
         MobilePlaybackProvider.MOVY -> baseUrl.trimEnd('/') + if (media.type == MediaType.TV) {
             "/tv/${media.id}/${seasonNumber ?: 1}/${episodeNumber ?: 1}?play=true"
         } else "/movie/${media.id}?play=true"
@@ -309,7 +305,6 @@ data class PlaybackPreferences(
             MobilePlaybackProvider.ANIWORLD -> PlaybackSource(MobilePlaybackProvider.ANIWORLD)
             MobilePlaybackProvider.ARROWTV -> PlaybackSource(MobilePlaybackProvider.ARROWTV)
             MobilePlaybackProvider.ATLANTIC -> PlaybackSource(MobilePlaybackProvider.ATLANTIC)
-            MobilePlaybackProvider.SEVEN_MOVIES -> PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES)
             MobilePlaybackProvider.MOVY -> PlaybackSource(MobilePlaybackProvider.MOVY)
             MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> PlaybackSource(provider)
             PlaybackProviderId.RAMOFLIX -> PlaybackSource.ramoflix(ramoflixConfig)

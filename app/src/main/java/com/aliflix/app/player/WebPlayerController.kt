@@ -81,6 +81,13 @@ class WebPlayerController(
         }
     }
 
+    internal fun clearRejectedNativeStream(rejectedUrl: String) {
+        if (nativeStream?.optString("url") == rejectedUrl) {
+            nativeStream = null
+            nativeStreamReceivedAt = 0L
+        }
+    }
+
     internal fun preparedNativeRequest(after: Long, positionMs: Long, allowUnready: Boolean = false): NativePlaybackRequest? {
         if (activeSelection?.source?.identity == MobilePlaybackProvider.FLIXER && !allowUnready && !flixerVideoReady) return null
         if (nativeStreamReceivedAt < after) return null
@@ -1534,7 +1541,7 @@ class WebPlayerController(
             PlaybackProviderId.CINEJOY -> Unit // Exact TMDB movie/episode route, native HLS discovery.
             MobilePlaybackProvider.FILMO, MobilePlaybackProvider.ANIWORLD, MobilePlaybackProvider.SERIENSTREAM,
             MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX,
-            MobilePlaybackProvider.MOVY, MobilePlaybackProvider.SEVEN_MOVIES,
+            MobilePlaybackProvider.MOVY,
             MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC,
             MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO -> Unit // Native mobile catalogues and exact TMDB routes.
             PlaybackProviderId.RAMOFLIX -> alignRamoflixContent(view, selection)

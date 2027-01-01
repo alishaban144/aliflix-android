@@ -244,6 +244,8 @@ internal suspend fun refreshExpiredDownloadRequestInternal(
         autoSubtitles: Boolean,
         audioIndex: Int?,
     ) -> DownloadRequest,
+    preferAllAudio: Boolean = false,
+    preferredAudioLabel: String = "",
 ): DownloadRequest {
     val targetHeight = parseDownloadQualityHeight(qualityLabel)
     val basePrepared = try {
@@ -256,12 +258,16 @@ internal suspend fun refreshExpiredDownloadRequestInternal(
         basePrepared.copy(playback = basePrepared.playback.copy(subtitlesVtt = existingSubtitlesVtt))
     } else basePrepared
     val chosenQuality = closestDownloadQuality(refreshedPrepared.qualities, targetHeight)
-    val matchingAudioIndex = preferredAudioLanguage
-        .takeIf { it.isNotBlank() }
-        ?.let { lang ->
-            refreshedPrepared.audioTracksFor(chosenQuality)
-                .firstOrNull { it.language.equals(lang, ignoreCase = true) }?.index
-        }
+    val tracks = refreshedPrepared.audioTracksFor(chosenQuality)
+    val matchingAudioIndex = when {
+        preferAllAudio && tracks.size > 1 -> -1
+        preferredAudioLabel.isNotBlank() -> tracks.firstOrNull { it.label.equals(preferredAudioLabel, ignoreCase = true) }?.index
+            ?: preferredAudioLanguage.takeIf { it.isNotBlank() }?.let { lang ->
+                tracks.firstOrNull { it.language.equals(lang, ignoreCase = true) }?.index
+            }
+        preferredAudioLanguage.isNotBlank() -> tracks.firstOrNull { it.language.equals(preferredAudioLanguage, ignoreCase = true) }?.index
+        else -> null
+    }
     return buildRequest(refreshedPrepared, chosenQuality, language, autoSubtitles, matchingAudioIndex)
 }
 
@@ -278,12 +284,18 @@ internal suspend fun refreshExpiredDownloadRequest(
     val language = saved.playback.subtitleLanguage
     val progress = (activity.application as AliflixApplication).playbackProgressStore
     val preferredProvider = selection.source.identity
+    val savedMeta = runCatching { JSONObject(String(saved.download.request.data, Charsets.UTF_8)) }.getOrNull()
+    val savedAudioAll = savedMeta?.optBoolean("audioAll", false) == true
+    val savedAudioLang = savedMeta?.optString("audioLang").orEmpty().ifBlank { saved.playback.sourceAudioLanguage }
+    val savedAudioLabel = savedMeta?.optString("audioLabel").orEmpty()
     return refreshExpiredDownloadRequestInternal(
         qualityLabel = saved.quality,
         language = language,
         autoSubtitles = saved.playback.offlineAutoSubtitles,
-        preferredAudioLanguage = saved.playback.sourceAudioLanguage,
+        preferredAudioLanguage = savedAudioLang,
         existingSubtitlesVtt = saved.playback.subtitlesVtt,
+        preferAllAudio = savedAudioAll,
+        preferredAudioLabel = savedAudioLabel,
         resolvePreferred = {
             withTimeoutOrNull(22_000L) {
                 var server = ""
@@ -503,7 +515,8 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
     }.map { canonicalSubtitleLanguageCode(it.language.orEmpty()) }.filter(String::isNotBlank).toSet()
     suspend fun playlist(url: String): HlsPlaylist {
         val source = factory.createDataSource()
-        return inspectDownloadSource(source) { DataSourceInputStream(source, DataSpec(Uri.parse(url))).use {
+        val spec = DataSpec.Builder().setUri(Uri.parse(url)).setFlags(DataSpec.FLAG_ALLOW_GZIP).build()
+        return inspectDownloadSource(source) { DataSourceInputStream(source, spec).use {
             HlsPlaylistParser().parse(Uri.parse(url), it)
         } }
     }
@@ -695,12 +708,35 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     }
     if (!originalSubtitles && vtt.isBlank() && language.isNotBlank()) {
         val repo = SubtitleRepository()
-        val tracks = withTimeout(20_000) { repo.search(selection, language).getOrThrow() }
+        val tracks = try {
+            withTimeout(20_000) { repo.search(selection, language).getOrThrow() }
+        } catch (error: Exception) {
+            if (error is CancellationException && error !is TimeoutCancellationException) throw error
+            emptyList()
+        }
         val candidates = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(tracks), language,
             selection.seasonNumber, selection.episodeNumber, selection.media.title)
         vtt = resolveDownloadSubtitleVtt(candidates, language, maxCandidates = 5, perCandidateTimeoutMs = 12_000L) { track ->
             repo.download(track, selection).getOrNull().orEmpty()
-        } ?: throw IllegalStateException("Subtitles unavailable. Choose another language or None.")
+        }.orEmpty()
+        if (vtt.isBlank()) {
+            val flixerFallback = runCatching {
+                FlixerSubtitleRepository.tracks(selection)
+                    .filter { canonicalSubtitleLanguageCode(it.languageCode) == requestedLanguage }
+                    .sortedBy { it.hearingImpaired }
+            }.getOrDefault(emptyList())
+            if (flixerFallback.isNotEmpty()) {
+                vtt = resolveDownloadSubtitleVtt(flixerFallback, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L) { track ->
+                    repo.download(track, selection).getOrNull().orEmpty()
+                }.orEmpty()
+            }
+        }
+        if (vtt.isBlank()) {
+            throw IllegalStateException("Subtitles unavailable. Choose another language or None.")
+        }
+    }
+    val chosenAudio = audioIndex?.takeIf { it >= 0 }?.let { idx ->
+        audioTracksFor(quality).firstOrNull { it.index == idx }
     }
     val saved = playback.copy(subtitlesVtt = if (language.isBlank()) "" else vtt, subtitleLanguage = language.lowercase(),
         preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(), offlineDownloadId = playbackProgressKey(selection),
@@ -713,10 +749,17 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
             listOfNotNull(quality.subtitleTracks.playlists[requestedLanguage])).sorted()
         else -> keys
     }
+    val metadataJson = JSONObject()
+        .put("playback", saved.toJson())
+        .put("quality", quality.label)
+        .put("estimate", size.bytes)
+        .put("sizeEstimated", size.estimated)
+        .put("audioAll", audioIndex == -1)
+    chosenAudio?.language?.takeIf { it.isNotBlank() }?.let { metadataJson.put("audioLang", it) }
+    chosenAudio?.label?.takeIf { it.isNotBlank() }?.let { metadataJson.put("audioLabel", it) }
     return DownloadRequest.Builder(playbackProgressKey(selection), Uri.parse(playback.url))
         .setMimeType(playback.mimeType).setStreamKeys(requestedKeys)
-        .setData(JSONObject().put("playback", saved.toJson()).put("quality", quality.label)
-            .put("estimate", size.bytes).put("sizeEstimated", size.estimated).toString().toByteArray(Charsets.UTF_8)).build()
+        .setData(metadataJson.toString().toByteArray(Charsets.UTF_8)).build()
 }
 
 private fun buildDownloadReleaseInfo(

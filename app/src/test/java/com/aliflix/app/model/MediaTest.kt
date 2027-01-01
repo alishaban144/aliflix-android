@@ -139,13 +139,14 @@ class MediaTest {
                 MobilePlaybackProvider.FILMO,
                 MobilePlaybackProvider.ARROWTV,
                 MobilePlaybackProvider.ATLANTIC,
-                MobilePlaybackProvider.SEVEN_MOVIES,
                 MobilePlaybackProvider.MOVY,
                 MobilePlaybackProvider.HIMOVIES,
                 MobilePlaybackProvider.CINEGO,
             ),
             mobileGeneralPlaybackProviders(),
         )
+        org.junit.Assert.assertNull(PlaybackProvider.fromStoredValue("SEVEN_MOVIES"))
+        org.junit.Assert.assertNull(PlaybackProvider.fromStoredValue("7Movies"))
     }
 
     @Test

@@ -44,19 +44,32 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
             require(selection.media.type == MediaType.MOVIE)
             val base=selection.source.baseUrl.trimEnd('/')
             val cached=titles["filmo:${selection.media.key}"]
-            val direct=cached ?: "$base/movies/${selection.media.title.lowercase().replace(Regex("[^a-z0-9]+"),"-").trim('-')}"
-            val first=(try { page(direct) } catch(cancelled:CancellationException) { throw cancelled }
-                catch(_:Exception) { currentCoroutineContext().ensureActive();null })?.takeIf { filmoTitleMatches(it,selection.media) }
+            val slug = slugifyCatalogueTitle(selection.media.title)
+            val direct=cached ?: if (slug.isNotBlank()) "$base/movies/$slug" else null
+            val first=direct?.let { directUrl ->
+                (try { page(directUrl) } catch(cancelled:CancellationException) { throw cancelled }
+                    catch(_:Exception) { currentCoroutineContext().ensureActive();null })
+                    ?.takeIf { filmoTitleMatches(it, selection.media, maxYearDelta = 1) }
+            }
             val document=first ?: run {
-                val response=SerienstreamHttp.get("$base/search/suggest?q=${encoded(selection.media.title)}",base)
-                val results=filmoSearchMovies(String(response.bytes,Charsets.UTF_8))
-                if(results.length()==0) throw ProviderItemUnavailable(selection.source.identity)
-                val candidates=(0 until results.length()).mapNotNull { index ->
-                    ownedSiteUrl(results.getJSONObject(index).optString("url"),base,Regex("/movies/[^/]+"))
-                }.distinct().take(12)
-                firstSuccessful(candidates.map { url -> suspend {
-                    page(url).also { require(filmoTitleMatches(it,selection.media)) { "Filmo title/year mismatch" } }
-                } },parallelism=2)
+                val queries = listOf(selection.media.title, selection.media.originalTitle)
+                    .map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                val candidates = linkedSetOf<String>()
+                for (q in queries) {
+                    val response=runCatching { SerienstreamHttp.get("$base/search/suggest?q=${encoded(q)}",base) }.getOrNull() ?: continue
+                    currentCoroutineContext().ensureActive()
+                    val results=runCatching { filmoSearchMovies(String(response.bytes,Charsets.UTF_8)) }.getOrNull() ?: continue
+                    for (index in 0 until results.length()) {
+                        ownedSiteUrl(results.getJSONObject(index).optString("url"),base,Regex("/movies/[^/]+"))?.let(candidates::add)
+                    }
+                }
+                if (candidates.isEmpty()) throw ProviderItemUnavailable(selection.source.identity)
+                val fetched = candidates.take(10).mapNotNull { url ->
+                    runCatching { page(url) }.getOrNull().also { currentCoroutineContext().ensureActive() }
+                }
+                fetched.firstOrNull { filmoTitleMatches(it, selection.media, maxYearDelta = 0) }
+                    ?: fetched.filter { filmoTitleMatches(it, selection.media, maxYearDelta = 1) }.singleOrNull()
+                    ?: throw ProviderItemUnavailable(selection.source.identity)
             }
             titles["filmo:${selection.media.key}"]=document.location()
             document to filmoPlaybackLinks(document)
@@ -156,7 +169,10 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
         val ordered=eligible.sortedWith(compareBy<SitePlaybackLink> { if(it.label==preferred) 0 else 1 }
             .thenBy { if(it.language==desired || it.language.substringBefore('-')==desired) 0 else 1 }
             .thenBy { if(it.server.equals("VOE", true)) 0 else 1 })
-        require(ordered.isNotEmpty()) { "Selected site audio/host unavailable" }
+        if (ordered.isEmpty()) {
+            if (audio != null) throw DirectAudioLanguageMismatchException(selection.source.identity, audio)
+            throw ProviderItemUnavailable(selection.source.identity)
+        }
         // Race host mirrors within a bounded budget; an unresponsive first host cannot hide a working second.
         val winner=firstSuccessful(ordered.mapIndexed { index,link -> suspend {
             if(index>0)delay(650)
@@ -196,8 +212,13 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
                 }
                 if(com.aliflix.app.BuildConfig.DEBUG)android.util.Log.d("AliflixSite","${selection.source.identity.name}: host resolved; validating native media")
                 val language = link.language.substringBefore('-')
-                StartupStreamCache.awaitPlayable(activity, request, audioLanguage = language,
-                    requireAudioLanguage = selection.source.identity == MobilePlaybackProvider.FILMO)
+                StartupStreamCache.awaitPlayable(
+                    activity,
+                    request,
+                    audioLanguage = language,
+                    expectedDuration = nativeDurationRange(selection),
+                    requireAudioLanguage = selection.source.identity == MobilePlaybackProvider.FILMO,
+                )
                 val resolved=request.copy(sourceAudioLanguage=link.language,sourceAudioOptions=JSONArray().apply {
                     links.distinctBy { it.language }.forEach { put(JSONObject().put("language",it.language).put("label",it.audioLabel)) }
                 }.toString())
@@ -235,8 +256,8 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
     }
 }
 
-internal fun filmoTitleMatches(page: Document, media: Media): Boolean =
-    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear = false)
+internal fun filmoTitleMatches(page: Document, media: Media, maxYearDelta: Int = 0): Boolean =
+    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear = false, maxYearDelta = maxYearDelta)
 
 internal fun filmoSearchMovies(raw: String): JSONArray = sharedFilmoSearchMovies(raw)
 

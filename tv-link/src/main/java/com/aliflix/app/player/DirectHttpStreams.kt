@@ -22,6 +22,9 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ExecutionException
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 import org.json.JSONObject
 
 const val PUNKFLIX_REFERER = "https://player.vidcine.net/"
@@ -58,6 +61,7 @@ private val ISO_LANG_GROUPS: List<Set<String>> = listOf(
 )
 
 private val hlsLanguageAttrRegex = Regex("""LANGUAGE="([^"]+)"""", RegexOption.IGNORE_CASE)
+private val hlsGroupIdAttrRegex = Regex("""GROUP-ID="([^"]+)"""", RegexOption.IGNORE_CASE)
 private val hlsDefaultAttrRegex = Regex("""DEFAULT=(YES|NO)""", RegexOption.IGNORE_CASE)
 private val hlsAutoSelectAttrRegex = Regex("""AUTOSELECT=(YES|NO)""", RegexOption.IGNORE_CASE)
 private val vixMasterUrlRegex = Regex("""url\s*:\s*['"]([^'"]+)['"]""")
@@ -97,9 +101,16 @@ data class DirectStreamResult(
 fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamResult? {
     val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
     val streamObj = root.optJSONObject("stream") ?: return null
-    val url = streamObj.optString("hls").ifBlank { streamObj.optString("original") }.trim()
+    val hlsUrl = streamObj.optString("hls").trim()
+    val originalUrl = streamObj.optString("original").trim()
+    val url = hlsUrl.ifBlank { originalUrl }
     val uri = runCatching { URI(url) }.getOrNull() ?: return null
     if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return null
+    val mimeType = if (hlsUrl.isNotBlank() || uri.rawPath.orEmpty().endsWith(".m3u8", ignoreCase = true)) {
+        "application/x-mpegURL"
+    } else {
+        "video/mp4"
+    }
     val audioArr = root.optJSONArray("audio")
     val langs = if (audioArr != null) {
         (0 until audioArr.length()).mapNotNull { i ->
@@ -108,8 +119,14 @@ fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamR
         }
     } else emptyList()
     val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
-    val matchesOriginal = normOrig.isBlank() || normOrig == "und" || langs.isEmpty() ||
-        langs.any { it == "und" || languageMatches(it, normOrig) }
+    val hasExplicit = langs.any { it != "und" }
+    val matchesOriginal = when {
+        normOrig.isBlank() || normOrig == "und" -> true
+        hasExplicit -> langs.any { languageMatches(it, normOrig) }
+        // Untagged Punkflix streams are overwhelmingly English; accept them for English originals,
+        // but do not claim an original-audio match for non-English originals so verified native audio wins first.
+        else -> languageMatches("en", normOrig)
+    }
     val subArr = root.optJSONArray("subtitles")
     val subtitles = if (subArr != null) {
         (0 until subArr.length()).mapNotNull { i ->
@@ -127,10 +144,10 @@ fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamR
     } else emptyList()
     return DirectStreamResult(
         url = url,
-        mimeType = "application/x-mpegURL",
+        mimeType = mimeType,
         referer = PUNKFLIX_REFERER,
         matchesOriginalAudio = matchesOriginal,
-        hasExplicitAudioMetadata = langs.any { it != "und" },
+        hasExplicitAudioMetadata = hasExplicit,
         audioLanguages = langs,
         subtitles = subtitles,
         durationMs = root.optLong("duration_ms", 0L).coerceAtLeast(0L),
@@ -169,22 +186,27 @@ fun hasVixSrcAudioTracks(playlist: String): Boolean =
 
 fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<String, Boolean> {
     val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
-    if (normOrig.isBlank() || normOrig == "und" || languageMatches("it", normOrig)) {
+    if (normOrig.isBlank() || normOrig == "und") {
+        return playlist to true
+    }
+    if (languageMatches("it", normOrig) && !hasVixSrcAudioTracks(playlist)) {
         return playlist to true
     }
     val lines = playlist.split('\n')
-    var matchIdx = -1
+    val matchByGroup = linkedMapOf<String, Int>()
     for (i in lines.indices) {
         val clean = lines[i].trim()
         if (!clean.startsWith("#EXT-X-MEDIA:", ignoreCase = true) || !clean.contains("TYPE=AUDIO", ignoreCase = true)) continue
+        val groupId = hlsGroupIdAttrRegex.find(clean)?.groupValues?.get(1).orEmpty()
+        if (groupId in matchByGroup) continue
         val lang = hlsLanguageAttrRegex.find(clean)?.groupValues?.get(1).orEmpty()
         if (languageMatches(lang, normOrig)) {
-            matchIdx = i
-            break
+            matchByGroup[groupId] = i
         }
     }
-    if (matchIdx < 0) return playlist to false
+    if (matchByGroup.isEmpty()) return playlist to false
     val out = ArrayList<String>(lines.size)
+    var changed = false
     for (i in lines.indices) {
         val line = lines[i]
         val cr = if (line.endsWith('\r')) "\r" else ""
@@ -193,7 +215,13 @@ fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<S
             out.add(line)
             continue
         }
-        val updated = if (i == matchIdx) {
+        val groupId = hlsGroupIdAttrRegex.find(clean)?.groupValues?.get(1).orEmpty()
+        val chosenIdx = matchByGroup[groupId]
+        if (chosenIdx == null) {
+            out.add(line)
+            continue
+        }
+        val updated = if (i == chosenIdx) {
             var next = if (hlsDefaultAttrRegex.containsMatchIn(clean)) {
                 hlsDefaultAttrRegex.replace(clean, "DEFAULT=YES")
             } else "$clean,DEFAULT=YES"
@@ -204,9 +232,20 @@ fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<S
         } else {
             hlsDefaultAttrRegex.replace(clean, "DEFAULT=NO")
         }
+        if (updated != clean) changed = true
         out.add(updated + cr)
     }
-    return out.joinToString("\n") to true
+    return (if (changed) out.joinToString("\n") else playlist) to true
+}
+
+/** Shared predicate across Phone, TV, Cast, Downloads, and Talk for stripping broken Punkflix/VidCine subtitle lines. */
+fun needsPunkflixSubtitleSanitizer(url: String, referer: String): Boolean {
+    val cleanRef = referer.trim()
+    val cleanUrl = url.trim()
+    return cleanRef.startsWith(PUNKFLIX_ORIGIN, ignoreCase = true) ||
+        cleanUrl.contains("punkflix.net", ignoreCase = true) ||
+        cleanUrl.contains("vidcine.net", ignoreCase = true) ||
+        cleanUrl.contains("vidgold.vip/pk/", ignoreCase = true)
 }
 
 /** Strip broken relative #EXT-X-MEDIA:TYPE=SUBTITLES entries and dangling SUBTITLES= attrs from Punkflix masters. */
@@ -255,10 +294,10 @@ class PunkflixPlaylistSanitizerDataSource(
         val len = upstream.open(dataSpec)
         resolvedUri = upstream.uri ?: dataSpec.uri
         resolvedHeaders = upstream.responseHeaders
-        val uriText = (resolvedUri ?: dataSpec.uri).toString()
+        val pathText = (resolvedUri ?: dataSpec.uri).encodedPath.orEmpty()
         val isMaster = dataSpec.position == 0L &&
-            (len <= 1_000_000L || len == C.LENGTH_UNSET.toLong()) &&
-            (uriText.contains(".m3u8", ignoreCase = true) || resolvedHeaders.entries.any { (k, v) ->
+            (len <= 4_000_000L || len == C.LENGTH_UNSET.toLong()) &&
+            (pathText.contains(".m3u8", ignoreCase = true) || resolvedHeaders.entries.any { (k, v) ->
                 k.equals("Content-Type", true) && v.any { it.contains("mpegurl", true) }
             })
         if (!isMaster) return len
@@ -267,14 +306,19 @@ class PunkflixPlaylistSanitizerDataSource(
         while (true) {
             val n = upstream.read(buf, 0, buf.size)
             if (n < 0) break
-            if (n > 0) out.write(buf, 0, n)
+            if (n > 0) {
+                if (out.size() + n > 4_000_000) {
+                    throw IOException("HLS playlist exceeds 4 MB limit")
+                }
+                out.write(buf, 0, n)
+            }
         }
         upstreamOpen = false
         runCatching { upstream.close() }
         val raw = out.toByteArray()
-        val text = raw.toString(Charsets.UTF_8)
+        val text = raw.toString(Charsets.UTF_8).removePrefix("\uFEFF")
         val clean = stripPunkflixBrokenSubtitles(text)
-        val finalBytes = if (clean == text) raw else clean.toByteArray(Charsets.UTF_8)
+        val finalBytes = if (clean == text && !raw.toString(Charsets.UTF_8).startsWith("\uFEFF")) raw else clean.toByteArray(Charsets.UTF_8)
         buffered = ByteArrayInputStream(finalBytes)
         return finalBytes.size.toLong()
     }
@@ -439,26 +483,39 @@ class CachedPlaylistDataSource(
  */
 @UnstableApi
 open class UniversalLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
+    private fun findHttpStatusCode(error: Throwable?): Int? {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) return cur.responseCode
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
     private fun isTransientSocketOrPlaylistError(error: Throwable?): Boolean {
         var cur: Throwable? = error
         var depth = 0
-        while (cur != null && depth < 6) {
+        while (cur != null && depth < 8) {
             if (cur is EOFException ||
                 cur is SocketException ||
                 cur is SocketTimeoutException ||
                 cur is InterruptedIOException ||
+                cur is StreamResetException ||
+                cur is ConnectionShutdownException ||
                 cur is HlsPlaylistTracker.PlaylistStuckException
             ) {
                 return true
             }
-            cur = cur.cause
+            cur = if (cur is ExecutionException) cur.cause else cur.cause
             depth++
         }
         return false
     }
 
     override fun isEligibleForFallback(exception: IOException): Boolean {
-        val code = (exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        val code = findHttpStatusCode(exception)
         return code in setOf(502, 504) || isTransientSocketOrPlaylistError(exception) || super.isEligibleForFallback(exception)
     }
 
@@ -466,7 +523,7 @@ open class UniversalLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
         if (dataType == C.DATA_TYPE_MEDIA) 6 else 4
 
     override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-        val code = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        val code = findHttpStatusCode(info.exception)
         if (code in setOf(401, 403, 410)) return C.TIME_UNSET
         if (info.errorCount > 6) return C.TIME_UNSET
         if (isTransientSocketOrPlaylistError(info.exception)) {

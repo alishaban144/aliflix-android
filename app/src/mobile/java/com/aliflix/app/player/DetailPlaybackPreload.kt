@@ -140,6 +140,7 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
             if (completedOffline) return@repeatOnLifecycle
             val config = NetworkPlaybackProfile.current(activity)
             val ranked = initialPlaybackRace(playbackSourceFallbacks(selection, preferences))
+                .filterNot { it.source.identity == MobilePlaybackProvider.MOVY }
             val preferred = ranked.firstOrNull { it.source.identity == preferences.effectiveGeneralProvider }
             val candidates = if (config.detailPreloadAllowWebView) {
                 buildList {

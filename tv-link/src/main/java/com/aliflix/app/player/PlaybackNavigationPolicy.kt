@@ -288,6 +288,7 @@ object PlaybackNavigationPolicy {
     )
 
     private val learnedStreamHeaderModes = ConcurrentHashMap<String, StreamHeaderMode>()
+    private val learnedStreamHeaderModesByHost = ConcurrentHashMap<String, StreamHeaderMode>()
 
     private val ephemeralStreamQueryParams = setOf(
         "sign", "sig", "signature", "token", "t", "ts", "time", "exp", "expires", "expire",
@@ -302,24 +303,46 @@ object PlaybackNavigationPolicy {
         host.matchesAnySuffix(noRefererStreamHosts)
     }.getOrDefault(false)
 
-    fun preferredStreamHeaderMode(streamUrl: String): StreamHeaderMode {
+    private fun refererOriginKey(referer: String): String {
+        val clean = referer.trim()
+        if (clean.isEmpty()) return ""
+        return runCatching { URI(clean) }.getOrNull()?.let { uri ->
+            if (!uri.scheme.isNullOrBlank() && !uri.rawAuthority.isNullOrBlank()) {
+                "${uri.scheme.lowercase()}://${uri.rawAuthority.lowercase()}"
+            } else ""
+        }.orEmpty()
+    }
+
+    fun preferredStreamHeaderMode(streamUrl: String, referer: String = ""): StreamHeaderMode {
         if (omitsRefererForStreamUrl(streamUrl)) return StreamHeaderMode.NO_REFERER
         val host = runCatching { URI(streamUrl).cleanHost() }.getOrNull().orEmpty()
         if (host.isBlank()) return StreamHeaderMode.FULL_REFERER
-        return learnedStreamHeaderModes[host] ?: StreamHeaderMode.FULL_REFERER
+        val refOrigin = refererOriginKey(referer)
+        if (refOrigin.isNotEmpty()) {
+            learnedStreamHeaderModes["$host|$refOrigin"]?.let { return it }
+            return learnedStreamHeaderModes[host] ?: StreamHeaderMode.FULL_REFERER
+        }
+        return learnedStreamHeaderModes[host]
+            ?: learnedStreamHeaderModesByHost[host]
+            ?: StreamHeaderMode.FULL_REFERER
     }
 
-    fun rememberStreamHeaderMode(streamUrl: String, mode: StreamHeaderMode) {
+    fun rememberStreamHeaderMode(streamUrl: String, mode: StreamHeaderMode, referer: String = "") {
         val host = runCatching { URI(streamUrl).cleanHost() }.getOrNull().orEmpty()
         if (host.isBlank()) return
-        if (learnedStreamHeaderModes.size >= 256 && !learnedStreamHeaderModes.containsKey(host)) {
+        val refOrigin = refererOriginKey(referer)
+        val key = if (refOrigin.isNotEmpty()) "$host|$refOrigin" else host
+        if (learnedStreamHeaderModes.size >= 256 && !learnedStreamHeaderModes.containsKey(key)) {
             learnedStreamHeaderModes.clear()
+            learnedStreamHeaderModesByHost.clear()
         }
-        learnedStreamHeaderModes[host] = mode
+        learnedStreamHeaderModes[key] = mode
+        learnedStreamHeaderModesByHost[host] = mode
     }
 
     fun clearLearnedStreamHeaderModes() {
         learnedStreamHeaderModes.clear()
+        learnedStreamHeaderModesByHost.clear()
     }
 
     fun streamRequestHeadersForMode(referer: String, mode: StreamHeaderMode): Map<String, String> {
@@ -349,7 +372,7 @@ object PlaybackNavigationPolicy {
     fun fallbackStreamHeaderModes(streamUrl: String, referer: String): List<StreamHeaderMode> {
         val cleanRef = referer.trim()
         if (cleanRef.isEmpty()) return listOf(StreamHeaderMode.NO_REFERER)
-        val first = preferredStreamHeaderMode(streamUrl)
+        val first = preferredStreamHeaderMode(streamUrl, cleanRef)
         val ordered = listOf(
             first,
             StreamHeaderMode.FULL_REFERER,
@@ -362,7 +385,7 @@ object PlaybackNavigationPolicy {
 
     /** Builds Referer/Origin headers for media requests, respecting static and dynamically learned host rules. */
     fun streamRequestHeaders(streamUrl: String, referer: String): Map<String, String> =
-        streamRequestHeadersForMode(referer, preferredStreamHeaderMode(streamUrl))
+        streamRequestHeadersForMode(referer, preferredStreamHeaderMode(streamUrl, referer))
 
     /**
      * Normalizes a stream URL to its underlying CDN file identity (`host + path` plus any

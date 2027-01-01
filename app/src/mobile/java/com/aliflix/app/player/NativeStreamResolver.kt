@@ -27,6 +27,7 @@ internal fun resolveBudgetMillis(provider: PlaybackProvider): Long = when {
     provider == MobilePlaybackProvider.SERIENSTREAM -> 45_000
     provider == MobilePlaybackProvider.MOVY -> 14_000
     provider == PlaybackProviderId.CINEJOY || provider is MobilePlaybackProvider -> 30_000
+    provider == PlaybackProviderId.MOVIEPIRE || provider == PlaybackProviderId.RAMOFLIX -> 18_000
     else -> 10_000
 }
 
@@ -103,7 +104,7 @@ internal class NativeStreamResolver(
     private var miruro: MiruroNativeCatalog? = null
     private var startupAudioLanguage = ""
     private var reportServers: (List<String>) -> Unit = {}
-    private val children = mutableListOf<NativeStreamResolver>()
+    private val children = java.util.Collections.synchronizedList(mutableListOf<NativeStreamResolver>())
 
     suspend fun resolve(
         selection: PlaybackSelection,
@@ -123,8 +124,11 @@ internal class NativeStreamResolver(
     ): NativePlaybackRequest {
         val networkConfig = NetworkPlaybackProfile.current(activity)
         reportServers = onServers
-        startupAudioLanguage = if (automaticMovieAudio && selection.media.type == com.aliflix.app.model.MediaType.MOVIE)
-            filmoStartupLanguage(selection.media) else ""
+        val origLang = normalizedAudioLanguage(selection.media.originalLanguage)
+        startupAudioLanguage = if (automaticMovieAudio) {
+            if (selection.media.type == com.aliflix.app.model.MediaType.MOVIE) filmoStartupLanguage(selection.media)
+            else origLang
+        } else ""
         if (selection.source.identity == MobilePlaybackProvider.VIXSRC) {
             if ("VixSrc" in excluded) throw NoNativeServersException()
             onServers(listOf("VixSrc")); onServer("VixSrc")
@@ -183,6 +187,7 @@ internal class NativeStreamResolver(
                                         selection = selection,
                                         positionMs = positionMs,
                                         requireOriginalAudio = automaticMovieAudio,
+                                        embedUrlOverride = target,
                                     )
                                 } catch (directError: Exception) {
                                     currentCoroutineContext().ensureActive()
@@ -232,9 +237,27 @@ internal class NativeStreamResolver(
         }
         if (selection.source.identity == MobilePlaybackProvider.SERIENSTREAM) {
             SerienstreamNativeCatalog.restoreSession(activity)
-            suspend fun resolveCatalogue() = SerienstreamNativeCatalog.resolve(selection, positionMs, excluded, preferredServer,
-                strictPreferredServer, onServers, onServer, audioLanguage,
-                validate = { request -> if (validateSingle) StartupStreamCache.awaitPlayable(activity, request) })
+            val strictOriginalAudio = automaticMovieAudio && audioLanguage == null && preferredServer == null
+            suspend fun resolveCatalogue() = SerienstreamNativeCatalog.resolve(
+                selection = selection,
+                positionMs = positionMs,
+                excluded = excluded,
+                preferredServer = preferredServer,
+                strict = strictPreferredServer,
+                onServers = onServers,
+                onServer = onServer,
+                audioLanguage = audioLanguage,
+                requireOriginalAudio = strictOriginalAudio,
+                validate = { request ->
+                    if (validateSingle) {
+                        StartupStreamCache.awaitPlayable(
+                            activity,
+                            request,
+                            expectedDuration = nativeDurationRange(selection),
+                        )
+                    }
+                },
+            )
             return try { resolveCatalogue() } catch (gate: SerienstreamVerificationRequired) {
                 if (!allowVerification) throw gate
                 if (!SerienstreamBrowserSession.approve(activity, host, gate)) throw gate
@@ -381,9 +404,17 @@ internal class NativeStreamResolver(
 
     private suspend fun validateStream(selection: PlaybackSelection, request: NativePlaybackRequest) {
         val original = normalizedAudioLanguage(selection.media.originalLanguage)
-        StartupStreamCache.awaitPlayable(activity, request, audioLanguage = startupAudioLanguage,
+        val enforceAudio = startupAudioLanguage.isNotBlank() &&
+            original.isNotBlank() &&
+            original != "und" &&
+            startupAudioLanguage == original
+        StartupStreamCache.awaitPlayable(
+            activity,
+            request,
+            audioLanguage = startupAudioLanguage,
             expectedDuration = nativeDurationRange(selection),
-            requireAudioLanguage = startupAudioLanguage == "en" && original == "en")
+            requireAudioLanguage = enforceAudio,
+        )
     }
 
     /** Keep Flixer's own live server queue running while native Media3 validates each selected URL. */
@@ -416,6 +447,7 @@ internal class NativeStreamResolver(
                             } catch (error: Exception) {
                                 currentCoroutineContext().ensureActive()
                                 rejected.add(request.url)
+                                controller.clearRejectedNativeStream(request.url)
                                 lastProgressAt = SystemClock.elapsedRealtime()
                                 android.util.Log.w("AliflixFlixer", "Flixer stream failed; awaiting its next selected server", error)
                                 if (rejected.size >= 4) throw NoNativeServersException()
@@ -517,8 +549,10 @@ internal class NativeStreamResolver(
         if (closed) return
         closed = true
         miruro?.close(); miruro = null
-        children.toList().forEach { it.close() }
-        children.clear()
+        val snapshot = synchronized(children) {
+            children.toList().also { children.clear() }
+        }
+        snapshot.forEach { it.close() }
         web?.destroy(); web = null; view?.let { host.removeView(it) }; view = null
     }
 }

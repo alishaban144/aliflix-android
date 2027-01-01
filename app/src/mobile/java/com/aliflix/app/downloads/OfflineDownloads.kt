@@ -10,6 +10,7 @@ import android.os.Looper
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.*
 import androidx.media3.datasource.cache.*
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.offline.*
 import androidx.media3.exoplayer.scheduler.Requirements
 import com.aliflix.app.player.*
@@ -255,7 +256,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
             val existing = withContext(Dispatchers.IO) { index.getDownload(request.id) }
             check(existing?.state != Download.STATE_COMPLETED) { "Already downloaded. Delete the saved video to change quality." }
             if (existing != null && (existing.request.uri != request.uri || existing.request.streamKeys != request.streamKeys)) {
-                remove(request.id)
+                manager.removeDownload(request.id)
                 withTimeout(15_000) {
                     while (withContext(Dispatchers.IO) { index.getDownload(request.id) } != null) delay(100)
                 }
@@ -341,19 +342,48 @@ internal fun isDownloadUrlLikelyExpired(
 internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Factory {
     val config = NetworkPlaybackProfile.current()
     val referer = request.referer.trim()
-    val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
-        .setConnectTimeoutMs(config.httpConnectTimeoutMs.coerceAtLeast(10_000))
-        .setReadTimeoutMs(config.httpReadTimeoutMs.coerceAtLeast(15_000))
-        .setAllowCrossProtocolRedirects(true)
+    val okClient = SharedCatalogueHttp.streamingClientWithTimeouts(
+        connectTimeoutMs = config.httpConnectTimeoutMs.coerceAtLeast(10_000),
+        readTimeoutMs = config.httpReadTimeoutMs.coerceAtLeast(15_000),
+    )
+    val http = OkHttpDataSource.Factory(okClient)
+        .setUserAgent(request.userAgent.ifBlank { DIRECT_BROWSER_UA })
         .setTransferListener(NetworkPlaybackProfile.transferListener())
     val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(http) { referer }
     val scoped = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
         request.resolveStreamSpec(spec)
     }
+    // Support inline data: URIs (such as base64 AES-128 HLS decryption keys) alongside HTTP/HTTPS.
+    val schemeAware = DataSource.Factory {
+        val httpSource = scoped.createDataSource()
+        val dataSource = DataSchemeDataSource()
+        object : DataSource {
+            private var active: DataSource? = null
+            private val listeners = mutableListOf<TransferListener>()
+            override fun addTransferListener(transferListener: TransferListener) {
+                listeners.add(transferListener)
+                active?.addTransferListener(transferListener)
+            }
+            override fun open(dataSpec: DataSpec): Long {
+                val target = if ("data".equals(dataSpec.uri.scheme, ignoreCase = true)) dataSource else httpSource
+                listeners.forEach(target::addTransferListener)
+                active = target
+                return target.open(dataSpec)
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                checkNotNull(active) { "DataSource is not open" }.read(buffer, offset, length)
+            override fun getUri(): Uri? = active?.uri
+            override fun getResponseHeaders(): Map<String, List<String>> = active?.responseHeaders.orEmpty()
+            override fun close() {
+                active?.close()
+                active = null
+            }
+        }
+    }
     val compat = DataSource.Factory {
-        val cached = CachedPlaylistDataSource(scoped.createDataSource(), InMemoryManifestCache.shared)
+        val cached = CachedPlaylistDataSource(schemeAware.createDataSource(), InMemoryManifestCache.shared)
         val hlsCompat = HlsPlaylistCompatDataSource(cached)
-        if (referer == PUNKFLIX_REFERER || request.url.contains("punkflix.net", ignoreCase = true)) {
+        if (needsPunkflixSubtitleSanitizer(request.url, referer)) {
             PunkflixPlaylistSanitizerDataSource(hlsCompat)
         } else hlsCompat
     }

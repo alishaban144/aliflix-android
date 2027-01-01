@@ -41,6 +41,12 @@ class PlaybackSourceFallbackTest {
         verifyNativeDuration(2_100_000, range)
         assertThrows(IllegalStateException::class.java) { verifyNativeDuration(6_982_976, range) }
         assertNull(nativeDurationRange(selected.copy(media = selected.media.copy(runtime = ""))))
+        val tvEp = PlaybackSelection(Media(66840, MediaType.TV, "Babylon Berlin", year = "2017", runtime = "45 min"), 1, 2)
+        val tvRange = requireNotNull(nativeDurationRange(tvEp))
+        verifyNativeDuration(45 * 60_000L, tvRange)
+        assertThrows(IllegalStateException::class.java) { verifyNativeDuration(26 * 60_000L, tvRange) }
+        assertEquals(105L, parseRuntimeMinutes("1h 45m"))
+        assertEquals(45L, parseRuntimeMinutes("45m"))
     }
     @Test fun alternateSourcesPreferTheRightCatalogueAndPreserveContent() {
         val movie = Media(550, MediaType.MOVIE, "Fight Club")
@@ -74,7 +80,7 @@ class PlaybackSourceFallbackTest {
         assertEquals(MobilePlaybackProvider.SERIENSTREAM, preferences.sourceFor(anime.copy(genres = listOf("Drama"))).identity)
     }
     @Test fun otherSourcesFallBackWithoutChangingEpisodeIdentity() {
-        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.SEVEN_MOVIES, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO)
+        val generalProviders = listOf(MobilePlaybackProvider.SERIENSTREAM, MobilePlaybackProvider.FLIXER, MobilePlaybackProvider.VIXSRC, MobilePlaybackProvider.PUNKFLIX, PlaybackProviderId.CINEJOY, PlaybackProviderId.RAMOFLIX, PlaybackProviderId.MOVIEPIRE, MobilePlaybackProvider.ARROWTV, MobilePlaybackProvider.ATLANTIC, MobilePlaybackProvider.MOVY, MobilePlaybackProvider.HIMOVIES, MobilePlaybackProvider.CINEGO)
         for (provider in (PlaybackProviderId.entries + MobilePlaybackProvider.entries)) {
             val preferences = PlaybackPreferences(moviepireBaseUrl = "https://moviepire.example")
             val episode = PlaybackSelection(Media(1396, MediaType.TV, "Breaking Bad"), 2, 3, "Bit by a Dead Bee",
@@ -104,9 +110,9 @@ class PlaybackSourceFallbackTest {
         assertTrue(resolveBudgetMillis(PlaybackProviderId.CINEJOY) > resolveBudgetMillis(PlaybackProviderId.RAMOFLIX))
         assertTrue(resolveBudgetMillis(PlaybackProviderId.CINEJOY) > resolveBudgetMillis(PlaybackProviderId.MOVIEPIRE))
         // Every other provider keeps the established window.
-        assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.RAMOFLIX))
+        assertEquals(18_000, resolveBudgetMillis(PlaybackProviderId.RAMOFLIX))
         assertEquals(30_000, resolveBudgetMillis(MobilePlaybackProvider.ARROWTV))
-        assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.MOVIEPIRE))
+        assertEquals(18_000, resolveBudgetMillis(PlaybackProviderId.MOVIEPIRE))
         assertEquals(10_000, resolveBudgetMillis(PlaybackProviderId.MIRURO))
         assertEquals(30_000, resolveBudgetMillis(MobilePlaybackProvider.ATLANTIC))
     }
@@ -139,8 +145,8 @@ class PlaybackSourceFallbackTest {
     @Test fun newSourcesPreserveExactEpisodeRoutes() {
         val series = Media(615, MediaType.TV, "Futurama")
         assertEquals("https://www.movy.sc/tv/615/2/3?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(series, 2, 3))
-        assertEquals("https://7movies.la/tv/615/watch?season=2&episode=3", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(series, 2, 3))
-        val episode = PlaybackSelection(series, 2, 3, source = PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES))
+        assertEquals("https://arrowtv.net/watch/tv/615?season=2&episode=3", PlaybackSource(MobilePlaybackProvider.ARROWTV).buildEntryUrl(series, 2, 3))
+        val episode = PlaybackSelection(series, 2, 3, source = PlaybackSource(MobilePlaybackProvider.ARROWTV))
         val embeds = preferredNativeEmbeds(episode)
         assertEquals(5, embeds.size)
         assertEquals(episode.entryUrl, embeds.last().second)
@@ -148,7 +154,7 @@ class PlaybackSourceFallbackTest {
         assertTrue(embeds.map { it.second }.distinct().size == embeds.size)
         val movie = Media(550, MediaType.MOVIE, "Fight Club")
         assertEquals("https://www.movy.sc/movie/550?play=true", PlaybackSource(MobilePlaybackProvider.MOVY).buildEntryUrl(movie))
-        assertEquals("https://7movies.la/movie/550/watch", PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES).buildEntryUrl(movie))
+        assertEquals("https://arrowtv.net/watch/movie/550", PlaybackSource(MobilePlaybackProvider.ARROWTV).buildEntryUrl(movie))
     }
 
     @Test fun mobileSourcesSurviveNativeHandoffAndPreferenceRestore() {

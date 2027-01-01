@@ -116,6 +116,7 @@ internal fun TvPlayerScreen(
     currentEpisodeNumber: Int,
     loadingSubtitles: Boolean,
     playbackError: String? = null,
+    canSwitchSourceOnError: Boolean = false,
     onRetryPlayback: () -> Unit = {},
     onNextOverlayVisibleChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -310,6 +311,7 @@ internal fun TvPlayerScreen(
                     .clip(RoundedCornerShape(16.dp))
                     .background(TvPalette.SurfaceElevated.copy(alpha = 0.96f))
                     .padding(horizontal = 36.dp, vertical = 28.dp)
+                    .focusProperties { onExit = { cancelFocusChange() } }
                     .focusGroup(),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -328,6 +330,13 @@ internal fun TvPlayerScreen(
                         onClick = onRetryPlayback,
                         modifier = Modifier.focusRequester(retryFocus),
                     )
+                    if (canSwitchSourceOnError) {
+                        TvActionButton(
+                            label = "Switch Source",
+                            icon = Icons.Rounded.SwapHoriz,
+                            onClick = onSwitchSource,
+                        )
+                    }
                     TvActionButton(
                         label = "Back",
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,

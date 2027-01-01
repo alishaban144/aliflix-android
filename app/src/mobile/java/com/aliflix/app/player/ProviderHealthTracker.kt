@@ -35,7 +35,6 @@ internal fun PlaybackProvider.resolutionTier(): ProviderResolutionTier = when (t
 
     MobilePlaybackProvider.ARROWTV,
     MobilePlaybackProvider.ATLANTIC,
-    MobilePlaybackProvider.SEVEN_MOVIES,
     PlaybackProviderId.MOVIEPIRE,
     MobilePlaybackProvider.FLIXER,
     MobilePlaybackProvider.MOVY -> ProviderResolutionTier.DIRECT_EMBED
@@ -234,7 +233,9 @@ internal class ProviderHealthStore(
             animeSeries -> if (provider.isAnimeNative) 0 else 1
             indianTitle -> when {
                 provider.isIndianCatalogue -> 0
-                provider == MobilePlaybackProvider.FLIXER || provider == PlaybackProviderId.MOVIEPIRE -> 1
+                provider == MobilePlaybackProvider.PUNKFLIX || provider == MobilePlaybackProvider.VIXSRC -> 0
+                provider == MobilePlaybackProvider.FLIXER || provider == PlaybackProviderId.MOVIEPIRE ||
+                    provider == PlaybackProviderId.CINEJOY -> 1
                 else -> 2
             }
             else -> 0

@@ -157,4 +157,4 @@ internal fun normalizeMobileSubtitleTracks(tracks: List<SubtitleTrack>): List<Su
         ?: java.util.Locale.forLanguageTag(code.lowercase()).getDisplayLanguage(java.util.Locale.ENGLISH).takeIf { it.isNotBlank() }
         ?: track.languageName
     track.copy(languageCode = safeCode, languageName = if (safeCode == "UND") track.languageName else name)
-}.groupBy { it.downloadToken }.values.map { copies -> copies.firstOrNull { it.hashMatched } ?: copies.first() }
+}.groupBy { it.downloadToken.ifBlank { it.id } }.values.map { copies -> copies.firstOrNull { it.hashMatched } ?: copies.first() }

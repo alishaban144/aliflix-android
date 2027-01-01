@@ -39,8 +39,13 @@ internal object FlixerSubtitleRepository {
             val label = item.optString("label")
             val name = label.replace(Regex("\\d+$"), "").replace(Regex("\\s*Hi\\d*$", RegexOption.IGNORE_CASE), "").trim()
             val language = SubtitleLanguage.entries.firstOrNull { it.displayName.equals(name, true) }
-                ?: when (name) { "Portuguese (BR)" -> SubtitleLanguage.PORTUGUESE; "Spanish (LA)" -> SubtitleLanguage.SPANISH
-                    "Chinese (simplified)", "Chinese (traditional)" -> SubtitleLanguage.CHINESE; else -> null }
+                ?: when (name.lowercase(java.util.Locale.ROOT)) {
+                    "portuguese (br)", "brazilian portuguese", "portuguese (brazil)" -> SubtitleLanguage.PORTUGUESE
+                    "spanish (la)", "spanish (latin america)", "latin american spanish" -> SubtitleLanguage.SPANISH
+                    "chinese (simplified)", "chinese (traditional)" -> SubtitleLanguage.CHINESE
+                    "norwegian bokmal", "norwegian bokmål", "norwegian nynorsk" -> SubtitleLanguage.NORWEGIAN
+                    else -> null
+                }
             val url = item.optString("file").replace(" ", "%20")
             if (language == null || !url.startsWith("https://")) null else
                 SubtitleTrack("flixer:$url", language.code, language.displayName, "Flixer · $label", "$label.vtt",

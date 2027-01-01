@@ -4,6 +4,9 @@ package com.aliflix.tv
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -284,6 +287,11 @@ class TvActivity : ComponentActivity() {
     private var introVisible = false
     private var syncJob: Job? = null
     private var tickerRunning = false
+    private var tvNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var tvLastValidatedHandle = -1L
+    @Volatile private var tvNetworkLostPending = false
+    private var lastFailedSourceLabel: String? = null
+    private var lastFailedSourceUrl: String = ""
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -411,6 +419,57 @@ class TvActivity : ComponentActivity() {
         }
         updater = TvUpdater(this) { state -> updateUi = state }
         updateUi = updater.state
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            if (cm != null) {
+                val initCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+                val initValidated = initCaps != null &&
+                    initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    initCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (initValidated) {
+                    tvLastValidatedHandle = cm.activeNetwork?.networkHandle ?: -1L
+                    tvNetworkLostPending = false
+                } else {
+                    tvNetworkLostPending = true
+                }
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        com.aliflix.tv.playback.TvProviderHealth.store.resetCooldowns()
+                        com.aliflix.tv.playback.TvPlaybackHttp.evictStreamingConnections()
+                    }
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        val handle = network.networkHandle
+                        if (!validated) {
+                            if (handle == tvLastValidatedHandle || tvLastValidatedHandle == -1L) {
+                                tvNetworkLostPending = true
+                            }
+                            return
+                        }
+                        val recovered = tvNetworkLostPending || (tvLastValidatedHandle != -1L && tvLastValidatedHandle != handle)
+                        tvLastValidatedHandle = handle
+                        if (recovered) {
+                            tvNetworkLostPending = false
+                            com.aliflix.tv.playback.TvProviderHealth.store.resetCooldowns()
+                            com.aliflix.tv.playback.TvPlaybackHttp.evictStreamingConnections()
+                            main.post {
+                                if (foreground && route == TvRoute.PLAYER && playbackError != null) {
+                                    lastPlayRequest?.invoke()
+                                }
+                            }
+                        }
+                    }
+                    override fun onLost(network: Network) {
+                        if (tvLastValidatedHandle != -1L && network.networkHandle != tvLastValidatedHandle) return
+                        tvNetworkLostPending = true
+                        com.aliflix.tv.playback.TvPlaybackHttp.evictStreamingConnections()
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                tvNetworkCallback = cb
+            }
+        }
 
         linkedSecret = prefs.getString("secret", null)?.takeIf { it.isNotBlank() }
         guestMode = prefs.getBoolean("guestMode", false)
@@ -749,6 +808,7 @@ class TvActivity : ComponentActivity() {
                                 currentEpisodeNumber = activeEpisodeNumber,
                                 loadingSubtitles = loadingSubtitles,
                                 playbackError = playbackError,
+                                canSwitchSourceOnError = activeMedia != null,
                                 onRetryPlayback = { lastPlayRequest?.invoke() },
                                 onNextOverlayVisibleChanged = { nextOverlayVisible = it },
                                 onBack = { exitPlayer() },
@@ -842,6 +902,10 @@ class TvActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        tvNetworkCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        tvNetworkCallback = null
         stopPlayerTicker()
         playbackScope?.cancel()
         scope.cancel()
@@ -1337,12 +1401,15 @@ class TvActivity : ComponentActivity() {
     private fun switchToNextSource() {
         val media = activeMedia ?: run { recoverPlayback(); return }
         val currentEntry = activeStreamEntry?.second
-        val currentLabel = currentEntry?.first
-        val currentPos = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs
+        val currentLabel = currentEntry?.first ?: lastFailedSourceLabel
+        val currentUrl = currentEntry?.second?.url ?: lastFailedSourceUrl
+        val currentPos = exo?.currentPosition?.takeIf { it > 0L } ?: positionMs
         val contentKey = if (media.type == TvMediaType.TV) "${media.key}:s$activeSeason:e$activeEpisodeNumber" else media.key
         replay.clear()
         activeStreamEntry = null
-        val excludedFamilies = providerCycle.nextManualExcludedFamilies(contentKey, currentLabel, currentEntry?.second?.url.orEmpty())
+        lastFailedSourceLabel = null
+        lastFailedSourceUrl = ""
+        val excludedFamilies = providerCycle.nextManualExcludedFamilies(contentKey, currentLabel, currentUrl)
         val epTitle = activeEpisodes.find { it.season == activeSeason && it.number == activeEpisodeNumber }?.title.orEmpty()
         android.util.Log.i("AliflixTV", "manual_switch_source from=$currentLabel excludedFamilies=$excludedFamilies pos=$currentPos")
         startStandaloneMedia(
@@ -1618,7 +1685,12 @@ class TvActivity : ComponentActivity() {
     }
 
     private fun failPlayback() {
+        positionMs = exo?.currentPosition?.takeIf { it > 0L } ?: positionMs
         savePosition()
+        activeStreamEntry?.second?.let { (label, stream) ->
+            lastFailedSourceLabel = label
+            lastFailedSourceUrl = stream.url
+        }
         activeStreamEntry = null
         playbackScope?.cancel()
         main.removeCallbacks(commitSeek)
@@ -1626,6 +1698,8 @@ class TvActivity : ComponentActivity() {
         engine.release()
         hideControls()
         playerDrawer = null
+        nextOverlayVisible = false
+        introVisible = false
         buffering = false
         syncStatus = null
         trickplayLabel = null

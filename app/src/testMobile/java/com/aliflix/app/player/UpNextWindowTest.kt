@@ -28,4 +28,9 @@ class UpNextWindowTest {
             IntroSegment(IntroSegmentKind.OUTRO, -1, 5),
             IntroSegment(IntroSegmentKind.OUTRO, 1_300_000, 1_400_000))))
     }
+    @Test fun corruptMidEpisodeOutroMarkerIsRejected() {
+        // 60% into a 40-minute episode is not credits; must fall back to tail window.
+        val corrupt = IntroSegment(IntroSegmentKind.OUTRO, 1_440_000, 1_500_000)
+        assertEquals(2_370_000L, upNextWindowStart(2_400_000, listOf(corrupt)))
+    }
 }

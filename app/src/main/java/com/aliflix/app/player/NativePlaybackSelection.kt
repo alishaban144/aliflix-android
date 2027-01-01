@@ -75,13 +75,12 @@ internal fun nativeServerRank(label: String): Int = listOf("Vid", "Mist", "Misti
 internal fun orderedNativeServers(servers: List<MoviepireServerOption>): List<MoviepireServerOption> =
     servers.distinctBy { it.key }.sortedBy { nativeServerRank(it.label) }
 
-/** Same public embeds used by Moviepire/7Movies/ArrowTV, avoiding catalogue/bootstrap round trips. */
+/** Same public embeds used by Moviepire/ArrowTV, avoiding catalogue/bootstrap round trips. */
 internal fun preferredNativeEmbeds(selection: PlaybackSelection): List<Pair<String, String>> {
     val route = if (selection.media.type == MediaType.TV) "tv/${selection.media.id}/${selection.seasonNumber ?: 1}/${selection.episodeNumber ?: 1}"
         else "movie/${selection.media.id}"
     val family = when {
         selection.source.identity == MobilePlaybackProvider.ARROWTV -> EmbedFamily.ARROW
-        selection.source.identity == MobilePlaybackProvider.SEVEN_MOVIES -> EmbedFamily.SEVEN
         selection.source.identity.usesMoviepire -> EmbedFamily.MOVIEPIRE
         else -> return emptyList()
     }

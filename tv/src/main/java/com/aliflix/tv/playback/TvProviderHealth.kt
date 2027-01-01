@@ -167,6 +167,19 @@ internal class TvProviderHealthStore(
         }
     }
 
+    fun resetCooldowns() {
+        ensureLoaded()
+        embedCooldowns.clear()
+        records.keys.toList().forEach { key ->
+            val updated = records.compute(key) { _, prev ->
+                val old = prev ?: return@compute null
+                if (old.consecutiveFailures == 0 && old.cooldownUntilMs == 0L) old
+                else old.copy(consecutiveFailures = 0, cooldownUntilMs = 0L)
+            }
+            if (updated != null) storage.save(key, encode(updated))
+        }
+    }
+
     fun clearAll() {
         records.clear()
         embedCooldowns.clear()

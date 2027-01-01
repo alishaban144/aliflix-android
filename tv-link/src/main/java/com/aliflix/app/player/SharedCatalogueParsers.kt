@@ -198,6 +198,7 @@ fun sharedFilmoTitleMatches(
     originalTitle: String = "",
     year: String = "",
     allowMissingYear: Boolean = false,
+    maxYearDelta: Int = 0,
 ): Boolean {
     val visibleTitle = normalizeCatalogueTitle(page.selectFirst("h1")?.text().orEmpty())
     if (visibleTitle.isBlank()) return false
@@ -206,9 +207,10 @@ fun sharedFilmoTitleMatches(
         .map(::normalizeCatalogueTitle)
         .toSet()
     if (visibleTitle !in acceptedTitles) return false
-    val expectedYear = year.trim().take(4)
-    return if (expectedYear.length == 4 && expectedYear.all(Char::isDigit)) {
-        page.select(".ft-meta-label").any { it.text().trim() == expectedYear }
+    val expectedYear = year.trim().take(4).toIntOrNull()
+    return if (expectedYear != null && year.trim().take(4).length == 4) {
+        val pageYears = page.select(".ft-meta-label").mapNotNull { it.text().trim().toIntOrNull() }
+        pageYears.any { kotlin.math.abs(it - expectedYear) <= maxYearDelta.coerceAtLeast(0) }
     } else {
         allowMissingYear
     }
@@ -500,9 +502,9 @@ fun sharedParseHiMoviesServers(document: Document, base: String, referer: String
         SharedCatalogueLink(name, "", "$base/ajax/episode/sources/$id", token = referer)
     }.distinctBy { it.server }.sortedBy { link ->
         when {
-            link.server.contains("AKCloud", true) -> 0   // resolves to pure-HTTP vixsrc.to
-            link.server.contains("UpCloud", true) -> 1   // resolves to reliable vidfast.vc
-            link.server.contains("MegaCloud", true) -> 2 // primesrc.me (slower fallback)
+            link.server.contains("AKCloud", true) -> 0   // direct vixsrc.to pure-HTTP (~2s on device)
+            link.server.contains("UpCloud", true) -> 1   // vidfast.vc fallback
+            link.server.contains("MegaCloud", true) -> 2 // primesrc.me fallback
             else -> 3
         }
     }
@@ -623,4 +625,71 @@ fun sharedRamoflixPageEmbeds(
         .sortedBy { it.first }
         .map { it.second to it.third }
         .distinctBy { it.first }
+}
+
+// ---------------------------------------------------------------------------
+// Miruro (`www.miruro.tv`) sitemap parser (32-char alphanumeric IDs)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parses `/info/<32-char-id>/<slug>` entries from Miruro's `sitemaps/anime.xml` using linear
+ * `indexOf` scanning (safe off-Main for the 2+ MB sitemap). Shared by Phone and TV.
+ */
+fun sharedParseMiruroSitemapEntries(xml: String): List<Pair<String, String>> {
+    if (!xml.contains("/info/")) return emptyList()
+    val seen = LinkedHashSet<String>()
+    val out = ArrayList<Pair<String, String>>(1024)
+    var idx = 0
+    while (true) {
+        val start = xml.indexOf("/info/", idx)
+        if (start < 0) break
+        val prefix = xml.substring((start - 24).coerceAtLeast(0), start)
+        if (prefix.contains("miruro.tv", ignoreCase = true)) {
+            var end = start + 6
+            while (end < xml.length) {
+                val ch = xml[end]
+                if (ch == '<' || ch == '"' || ch == '\'' || ch == '?' || ch == '#' || ch.isWhitespace()) break
+                end++
+            }
+            val candidate = xml.substring(start, end)
+            val afterInfo = candidate.removePrefix("/info/")
+            val id = afterInfo.substringBefore('/', "")
+            val slug = afterInfo.substringAfter('/', "").substringBefore('/').trim()
+            if (id.length == 32 && slug.isNotEmpty() &&
+                id.all { it.isLetterOrDigit() || it == '_' || it == '-' } &&
+                seen.add(candidate)
+            ) {
+                out += id to slug
+            }
+            idx = end
+        } else {
+            idx = start + 6
+        }
+    }
+    return out
+}
+
+private val ramoflixGetPlayTvRegex = Regex("""['"](\.?/?getPlayTV\.php[^'"]+)['"]""")
+private val ramoflixRedirectHrefRegex = Regex("""window\.location\.href\s*=\s*['"](https://[^'"]+)['"]""")
+
+/** Extracts the `getPlayTV.php` hop-2 URL from a Ramoflix `?player_tv=` wrapper page. */
+fun sharedExtractRamoflixGetPlayTvUrl(html: String, baseUrl: String): String? {
+    val doc = org.jsoup.Jsoup.parse(html, baseUrl)
+    doc.selectFirst("iframe[src*=getPlayTV.php]")?.absUrl("src")
+        ?.takeIf { it.startsWith("https://") }
+        ?.let { return it }
+    val rel = ramoflixGetPlayTvRegex.find(html)?.groupValues?.get(1) ?: return null
+    return runCatching { URI(baseUrl).resolve(rel).toString() }.getOrNull()
+        ?.takeIf { it.startsWith("https://") }
+}
+
+/** Extracts the final third-party player embed URL from a Ramoflix `getPlayTV.php` response. */
+fun sharedExtractRamoflixPlayTarget(html: String, baseUrl: String): String? {
+    val target = ramoflixRedirectHrefRegex.find(html)?.groupValues?.get(1)
+        ?: org.jsoup.Jsoup.parse(html, baseUrl).selectFirst("iframe[src^=https://]")?.attr("src")
+        ?: return null
+    val uri = runCatching { URI(target) }.getOrNull() ?: return null
+    val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty()
+    if (uri.scheme != "https" || host.isBlank() || uri.userInfo != null || host == "cinesrc.st") return null
+    return normalizeNativeEmbedUrl(target)
 }

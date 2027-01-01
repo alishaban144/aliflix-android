@@ -90,7 +90,7 @@ internal fun TvStream.dataSource(context: Context, adaptive: Boolean = true): Da
         if (cineJoy) CineJoyAudioPlaylistDataSource(source, url, fragments) else source
     }
     val upstream = DefaultDataSource.Factory(context, playlists)
-    val isPunkflix = referer == "https://player.vidcine.net/" || url.contains("punkflix.net", ignoreCase = true)
+    val isPunkflix = com.aliflix.app.player.needsPunkflixSubtitleSanitizer(url, referer)
     return DataSource.Factory {
         val rawCompat = HlsPlaylistCompatDataSource(upstream.createDataSource())
         val source = if (isPunkflix) PunkflixPlaylistSanitizerDataSource(rawCompat) else rawCompat

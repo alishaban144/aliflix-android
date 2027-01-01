@@ -89,10 +89,14 @@ internal fun MobilePlayerMoreSheet(
     onTryAlternativeProvider: (() -> Unit)? = null,
     checkingAlternativeProvider: Boolean = false,
     showStreamingSource: Boolean = true,
+    initialSourcesPage: Boolean = false,
+    allowReselectActive: Boolean = false,
 ) {
     // Removing the sheet resets navigation and scroll positions on its next opening.
     if (!visible) return
-    var page by remember(selection.key) { mutableStateOf(MorePage.HOME) }
+    var page by remember(selection.key, initialSourcesPage) {
+        mutableStateOf(if (initialSourcesPage) MorePage.SOURCES else MorePage.HOME)
+    }
     var drilledProvider by remember(selection.key) { mutableStateOf<PlaybackProvider?>(null) }
     var rememberedSpeed by remember { mutableFloatStateOf(currentSpeed ?: 1f) }
     val activeSpeed = currentSpeed ?: rememberedSpeed
@@ -246,7 +250,8 @@ internal fun MobilePlayerMoreSheet(
                                 selected = option.selected,
                                 showChevron = false,
                                 onClick = {
-                                    if(!option.selected)onSelectProvider(option.provider);onDismiss()
+                                    if (!option.selected || allowReselectActive) onSelectProvider(option.provider)
+                                    onDismiss()
                                 })
                         }
                     }

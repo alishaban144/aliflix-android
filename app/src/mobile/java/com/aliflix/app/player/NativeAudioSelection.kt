@@ -58,11 +58,20 @@ internal class NativeAudioSelection(
         val pending = choice ?: return
         val format = pending.mediaTrackGroup.getFormat(pending.trackIndices.first())
         val evidence = decoded()
+        val actual = inputFormat()
         val decodedNewAudio = evidence.second > 0 && (evidence.first != baseline.first || evidence.second > baseline.second)
-        val decoderMatches = inputFormat()?.let { nativeAudioDecoderMatches(format,it) } == true
+        val decoderMatches = actual?.let { nativeAudioDecoderMatches(format, it) } == true
+        val unlabeledNoConflict = actual != null &&
+            (format.language.isNullOrBlank() || format.language == "und") &&
+            (actual.language.isNullOrBlank() || actual.language == "und") &&
+            (format.label.isNullOrBlank() || actual.label.isNullOrBlank() || format.label == actual.label) &&
+            (format.sampleMimeType == null || actual.sampleMimeType == null || format.sampleMimeType == actual.sampleMimeType) &&
+            (format.channelCount <= 0 || actual.channelCount <= 0 || format.channelCount == actual.channelCount) &&
+            (format.sampleRate <= 0 || actual.sampleRate <= 0 || format.sampleRate == actual.sampleRate)
         if (selected() == pending && player.playbackState == Player.STATE_READY &&
             (!player.playWhenReady || (decoderMatches && decodedNewAudio) ||
-                (decoderMatches && elapsedRealtime() - started >= 800))) {
+                (decoderMatches && elapsedRealtime() - started >= 800) ||
+                (unlabeledNoConflict && decodedNewAudio && elapsedRealtime() - started >= 400))) {
             persist(format.language, format.label); choice = null; previous = null
             mutable.value = AudioSelectionState(selected = nativeAudioKey(format)); return
         }

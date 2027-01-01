@@ -19,4 +19,7 @@ internal fun nativeAudioChoice(tracks: Tracks, controllerGroup: TrackGroup, inde
         }.map { TrackSelectionOverride(group.mediaTrackGroup, it) }
     }
     return matches.singleOrNull()
+        ?: matches.firstOrNull { it.mediaTrackGroup.id == controllerGroup.id && it.trackIndices.firstOrNull() == index }
+        ?: matches.firstOrNull { it.trackIndices.firstOrNull() == index }
+        ?: matches.firstOrNull()
 }

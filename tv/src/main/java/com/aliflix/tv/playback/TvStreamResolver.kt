@@ -45,9 +45,7 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
     val e = episode.coerceAtLeast(1)
     val route = if (series) "tv/$id/$s/$e" else "movie/$id"
     val arrow = "https://arrowtv.net/"
-    val seven = "https://7movies.la/"
     val watch = if (series) "tv/$id?season=$s&episode=$e" else route
-    val direct = if (series) "tv/$id/watch?season=$s&episode=$e" else "movie/$id/watch"
     fun routes(family: EmbedFamily, name: String, ref: String, entry: String?) =
         nativeEmbedRoutes(family, route, entry).map { (mirror, url) ->
             TvProviderCandidate("$name / $mirror", url, ref, entry?.takeUnless { it == url })
@@ -55,9 +53,7 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
     val arrowRoutes = routes(EmbedFamily.ARROW, "ArrowTV", arrow, "${arrow}watch/$watch")
     val moviepire = routes(EmbedFamily.MOVIEPIRE, "Moviepire", "https://moviepire.ru/",
         "https://moviepire.ru/watch/$id" + if (series) "?s=$s&e=$e" else "")
-    val sevenRoutes = routes(EmbedFamily.SEVEN, "7Movies", seven, seven + direct)
     val tail = listOfNotNull(
-        sevenRoutes.firstOrNull { it.label.endsWith("Direct") },
         arrowRoutes.firstOrNull { it.label.endsWith("Direct") },
         moviepire.firstOrNull { it.label.endsWith("2Embed") },
         TvProviderCandidate("Movy", "https://www.movy.sc/$route?play=true", "https://www.movy.sc/"),
@@ -73,9 +69,7 @@ internal fun tvRoutes(media: TvMedia, season: Int, episode: Int): List<TvProvide
         moviepire.firstOrNull { it.label.endsWith("VidZee") },
         arrowRoutes.firstOrNull { it.label.endsWith("Cinezo") },
         arrowRoutes.firstOrNull { it.label.endsWith("VidCine") },
-        sevenRoutes.firstOrNull { it.label.endsWith("Cinezo") },
-        sevenRoutes.firstOrNull { it.label.endsWith("Atlantic") },
-    ).plus(arrowRoutes).plus(sevenRoutes).plus(moviepire)
+    ).plus(arrowRoutes).plus(moviepire)
         .filterNot { candidate -> tail.any { it.embedUrl == candidate.embedUrl } }
         .plus(tail)
         .distinctBy { it.embedUrl }
@@ -118,6 +112,23 @@ private val streamInfResolutionRegex = Regex("""RESOLUTION=\d+x(\d+)""", RegexOp
 private val mediaUriAttrRegex = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
 private val mapLineRegex = Regex("""^#EXT-X-MAP:.*URI="([^"]+)"""", RegexOption.IGNORE_CASE)
 private val keyLineRegex = Regex("""^#EXT-X-KEY:.*METHOD=AES-128.*URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+private val extinfDurationRegex = Regex("""#EXTINF:([0-9]+(?:\.[0-9]+)?)""")
+
+internal fun hlsMediaPlaylistDurationMs(playlistBody: String): Long {
+    var totalSeconds = 0.0
+    for (match in extinfDurationRegex.findAll(playlistBody)) {
+        val sec = match.groupValues[1].toDoubleOrNull() ?: continue
+        if (sec > 0.0 && sec < 3_600.0) totalSeconds += sec
+    }
+    return (totalSeconds * 1_000.0).toLong()
+}
+
+internal fun tvExpectedDurationRangeMs(runtimeMinutes: Int): LongRange? {
+    if (runtimeMinutes < 15) return null
+    val expected = runtimeMinutes * 60_000L
+    val tolerance = maxOf(180_000L, expected * 25L / 100L)
+    return (expected - tolerance).coerceAtLeast(10_000L)..(expected + tolerance)
+}
 
 private fun hlsVariantUrls(
     masterUrl: String,
@@ -206,13 +217,14 @@ internal suspend fun preProbeStreamWithClient(
     stream: TvStream,
     cache: TvManifestCache? = null,
     preferLowBitrateVariant: Boolean = false,
+    expectedDurationRangeMs: LongRange? = null,
 ): Boolean = withContext(Dispatchers.IO) {
     attemptOrNull {
         val isMp4 = stream.mime == "video/mp4" || stream.url.substringBefore('?').endsWith(".mp4", true)
         val isCineJoy = stream.referer == CINEJOY_REFERER_URL
         fun buildReq(
             url: String,
-            mode: com.aliflix.app.player.StreamHeaderMode = com.aliflix.app.player.PlaybackNavigationPolicy.preferredStreamHeaderMode(url),
+            mode: com.aliflix.app.player.StreamHeaderMode = com.aliflix.app.player.PlaybackNavigationPolicy.preferredStreamHeaderMode(url, stream.referer),
             rangeHeader: String? = null,
         ): Request {
             val builder = Request.Builder().url(url)
@@ -239,17 +251,18 @@ internal suspend fun preProbeStreamWithClient(
                 try {
                     val value = block(mode)
                     if (index > 0) {
-                        com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode)
+                        com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode, stream.referer)
                         val resolvedFinal = finalUrlOf(value)
                         if (!resolvedFinal.isNullOrBlank() && resolvedFinal != url) {
-                            com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(resolvedFinal, mode)
+                            com.aliflix.app.player.PlaybackNavigationPolicy.rememberStreamHeaderMode(resolvedFinal, mode, stream.referer)
                         }
                     }
                     return value
                 } catch (error: java.io.IOException) {
                     val retryable = error.message == "HTTP 403" || error.message == "HTTP 429"
-                    if (!retryable || index == modes.lastIndex) throw firstError ?: error
+                    if (!retryable) throw error
                     if (firstError == null) firstError = error
+                    if (index == modes.lastIndex) throw firstError
                 }
             }
             throw firstError ?: java.io.IOException("No header mode succeeded")
@@ -317,6 +330,10 @@ internal suspend fun preProbeStreamWithClient(
             val trimmed = bytes.toString(Charsets.UTF_8).trimStart()
             if (!trimmed.startsWith("#EXTM3U")) return@attemptOrNull false
             if (trimmed.contains("#EXTINF:")) {
+                if (expectedDurationRangeMs != null && trimmed.contains("#EXT-X-ENDLIST", ignoreCase = true)) {
+                    val durMs = hlsMediaPlaylistDurationMs(trimmed)
+                    if (durMs > 30_000L && durMs !in expectedDurationRangeMs) return@attemptOrNull false
+                }
                 val verifiedInit = prefetchAux(finalUrl, trimmed)
                 return@attemptOrNull if (isCineJoy && !verifiedInit) {
                     verifyCineJoyFirstSegment(finalUrl, trimmed)
@@ -346,6 +363,10 @@ internal suspend fun preProbeStreamWithClient(
                         val (finalVar, varBytes) = adaptiveFetch(variant, limit = 256 * 1024)
                         val body = varBytes.toString(Charsets.UTF_8).trimStart()
                         if (!body.startsWith("#EXTM3U") || !body.contains("#EXTINF:")) return@attemptOrNull null
+                        if (expectedDurationRangeMs != null && body.contains("#EXT-X-ENDLIST", ignoreCase = true)) {
+                            val durMs = hlsMediaPlaylistDurationMs(body)
+                            if (durMs > 30_000L && durMs !in expectedDurationRangeMs) return@attemptOrNull null
+                        }
                         cache?.put(variant, finalVar, varBytes, "application/vnd.apple.mpegurl")
                         finalVar to body
                     } ?: return false
@@ -361,20 +382,11 @@ internal suspend fun preProbeStreamWithClient(
                 val remaining = checks.toMutableList()
                 var ok = false
                 while (remaining.isNotEmpty() && !ok) {
-                    val first = remaining.removeAt(0)
-                    if (first.isCompleted) {
-                        ok = first.await()
-                    } else {
-                        ok = kotlinx.coroutines.selects.select {
-                            first.onAwait { it }
-                            remaining.forEach { d -> d.onAwait { it } }
-                        }
-                        if (!ok) {
-                            val done = remaining.filter { it.isCompleted }
-                            remaining.removeAll(done)
-                            if (remaining.isNotEmpty() && !first.isCompleted) remaining.add(first)
-                        }
+                    val (completed, passed) = kotlinx.coroutines.selects.select<Pair<Deferred<Boolean>, Boolean>> {
+                        remaining.forEach { d -> d.onAwait { res -> d to res } }
                     }
+                    remaining.remove(completed)
+                    ok = passed
                 }
                 if (ok) {
                     checks.forEach { it.cancel() }
@@ -463,8 +475,17 @@ class TvStreamResolver(private val context: Activity) {
     private fun rank(label: String, preferred: String?, embedUrl: String = "", titleKey: String = ""): Long =
         TvProviderHealth.store.rankScore(label, preferred, lastSuccess, embedUrl, titleKey)
 
-    internal suspend fun preProbeStream(stream: TvStream, preferLowBitrate: Boolean = false): Boolean =
-        preProbeStreamWithClient(http, stream, cache = TvManifestCache.shared, preferLowBitrateVariant = preferLowBitrate)
+    internal suspend fun preProbeStream(
+        stream: TvStream,
+        preferLowBitrate: Boolean = false,
+        expectedDurationRangeMs: LongRange? = null,
+    ): Boolean = preProbeStreamWithClient(
+        http,
+        stream,
+        cache = TvManifestCache.shared,
+        preferLowBitrateVariant = preferLowBitrate,
+        expectedDurationRangeMs = expectedDurationRangeMs,
+    )
 
     // Only the player can establish success. Discovery hits are provisional.
     fun candidates(
@@ -527,19 +548,16 @@ class TvStreamResolver(private val context: Activity) {
                     val hit = attemptOrNull {
                         withTimeoutOrNull(4_500L) { directCatalogs.resolvePunkflix(media, season, episode) }
                     }
-                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
+                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow, expectedDurationRangeMs = tvExpectedDurationRangeMs(media.runtimeMinutes))) {
                         val elapsed = SystemClock.elapsedRealtime() - started
                         val expectedMin = media.runtimeMinutes.takeIf { it > 0 }
-                            ?: if (media.type == TvMediaType.MOVIE) {
-                                attemptOrNull { withTimeoutOrNull(800L) { metadata.await().runtimeMinutes } } ?: 0
-                            } else 0
-                        val expectedMs = expectedMin * 60_000L
-                        val durationMismatch = expectedMin >= 60 && hit.durationMs > 0L &&
-                            kotlin.math.abs(hit.durationMs - expectedMs) > maxOf(360_000L, expectedMs * 6L / 100L)
+                            ?: attemptOrNull { withTimeoutOrNull(800L) { metadata.await().runtimeMinutes } } ?: 0
+                        val expectedRange = tvExpectedDurationRangeMs(expectedMin)
+                        val durationMismatch = expectedRange != null && hit.durationMs > 0L && hit.durationMs !in expectedRange
                         if (durationMismatch) {
                             android.util.Log.i(
                                 "AliflixTvResolve",
-                                "Punkflix duration_mismatch actualMs=${hit.durationMs} expectedMs=$expectedMs — preferring uncut copy",
+                                "Punkflix duration_mismatch actualMs=${hit.durationMs} expectedRange=$expectedRange — preferring uncut copy",
                             )
                             if (!profile.isConstrainedTv) releaseFast()
                             val waitUntil = SystemClock.elapsedRealtime() + if (profile.isConstrainedTv) 5_000L else 8_000L

@@ -4,8 +4,12 @@ import com.aliflix.app.data.RamoflixConfig
 import com.aliflix.app.model.MediaType
 import com.aliflix.app.model.PlaybackSelection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -52,9 +56,37 @@ internal class FmovieNativeCatalog {
                     }
                 }, parallelism = 4)
             }.getOrNull()
-            if (!found.isNullOrEmpty()) return@withContext found
+            if (!found.isNullOrEmpty()) {
+                return@withContext unwrapTvEmbeds(found, selection.source.baseUrl.trimEnd('/') + "/")
+            }
         }
-        error("${selection.source.identity.displayName} did not provide servers for the selected title")
+        throw ProviderItemUnavailable(selection.source.identity)
+    }
+
+    /** Unwraps Ramoflix `?player_tv=` -> `getPlayTV.php` -> third-party embed URLs over HTTP to skip 2 WebView hops. */
+    private suspend fun unwrapTvEmbeds(
+        embeds: List<Pair<String, String>>,
+        referer: String,
+    ): List<Pair<String, String>> = coroutineScope {
+        embeds.map { (name, url) ->
+            if (!url.contains("?player_tv=")) {
+                async { name to url }
+            } else {
+                async {
+                    val unwrapped = runCatching {
+                        withTimeoutOrNull(2_500L) {
+                            val hop1 = fetchDocument(url, referer)
+                            val getPlayUrl = sharedExtractRamoflixGetPlayTvUrl(hop1.outerHtml(), hop1.location())
+                                ?: return@withTimeoutOrNull null
+                            val hop2 = fetchDocument(getPlayUrl, hop1.location())
+                            sharedExtractRamoflixPlayTarget(hop2.outerHtml(), hop2.location())
+                                ?.takeIf(::isNativeStreamUrl)
+                        }
+                    }.getOrNull()
+                    name to (unwrapped ?: url)
+                }
+            }
+        }.awaitAll()
     }
 }
 

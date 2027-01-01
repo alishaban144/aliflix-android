@@ -10,6 +10,9 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.util.IdentityHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.roundToLong
 
 enum class NetworkTier {
@@ -140,10 +143,10 @@ object NetworkPlaybackProfile {
     }
 
     @Synchronized
-    fun resetObservations() {
+    fun resetObservations(preserveLastKnown: Boolean = false) {
         observedBandwidthBps = null
         observedRttMs = null
-        lastKnownConfig = FAST_CONFIG
+        if (!preserveLastKnown) lastKnownConfig = FAST_CONFIG
     }
 
     fun current(context: Context? = null): NetworkPlaybackConfig {
@@ -184,6 +187,13 @@ object NetworkPlaybackProfile {
         return lastKnownConfig
     }
 
+    private val _validatedNetworkEpoch = MutableStateFlow(0L)
+    /** Increments whenever a validated internet connection is restored or switches interface (Wi-Fi <-> Cellular). */
+    val validatedNetworkEpoch: StateFlow<Long> = _validatedNetworkEpoch.asStateFlow()
+
+    @Volatile private var lastValidatedNetworkHandle: Long = -1L
+    @Volatile private var networkLostPending: Boolean = false
+
     internal fun ensureInitialized(appContext: Context) {
         ProviderHealthTracker.initialize(appContext)
         if (callbackRegistered) return
@@ -192,14 +202,51 @@ object NetworkPlaybackProfile {
             callbackRegistered = true
             runCatching {
                 val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: return@runCatching
+                val initialCaps = manager.getNetworkCapabilities(manager.activeNetwork)
+                val initialValidated = initialCaps != null &&
+                    initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (initialValidated) {
+                    lastValidatedNetworkHandle = manager.activeNetwork?.networkHandle ?: -1L
+                    networkLostPending = false
+                } else {
+                    networkLostPending = true
+                }
                 manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        resetObservations()
+                        resetObservations(preserveLastKnown = true)
                         ProviderHealthTracker.resetCooldowns()
+                        SharedCatalogueHttp.evictStreamingConnections()
+                    }
+
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                        val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                            networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        val handle = network.networkHandle
+                        if (!validated) {
+                            if (handle == lastValidatedNetworkHandle || lastValidatedNetworkHandle == -1L) {
+                                networkLostPending = true
+                            }
+                            return
+                        }
+                        val switchedOrRecovered = networkLostPending ||
+                            (lastValidatedNetworkHandle != -1L && lastValidatedNetworkHandle != handle)
+                        lastValidatedNetworkHandle = handle
+                        if (switchedOrRecovered) {
+                            networkLostPending = false
+                            ProviderHealthTracker.resetCooldowns()
+                            SharedCatalogueHttp.evictStreamingConnections()
+                            _validatedNetworkEpoch.value = _validatedNetworkEpoch.value + 1L
+                        }
                     }
 
                     override fun onLost(network: Network) {
-                        resetObservations()
+                        if (lastValidatedNetworkHandle != -1L && network.networkHandle != lastValidatedNetworkHandle) {
+                            return
+                        }
+                        networkLostPending = true
+                        resetObservations(preserveLastKnown = true)
+                        SharedCatalogueHttp.evictStreamingConnections()
                     }
                 })
             }
@@ -209,13 +256,23 @@ object NetworkPlaybackProfile {
     private class TransferSample(val initializingNs: Long, var startNs: Long = 0L, var bytes: Long = 0L)
     private val activeTransfers = IdentityHashMap<DataSpec, TransferSample>(32)
 
+    private fun pruneStaleTransfersLocked(nowNs: Long) {
+        if (activeTransfers.size < 128) return
+        val cutoffNs = nowNs - 60_000_000_000L
+        val it = activeTransfers.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.initializingNs < cutoffNs) it.remove()
+        }
+    }
+
     @androidx.annotation.OptIn(UnstableApi::class)
     fun transferListener(): TransferListener = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
             if (!isNetwork) return
+            val now = System.nanoTime()
             synchronized(activeTransfers) {
-                if (activeTransfers.size >= 128) activeTransfers.clear()
-                activeTransfers[dataSpec] = TransferSample(System.nanoTime())
+                pruneStaleTransfersLocked(now)
+                activeTransfers[dataSpec] = TransferSample(now)
             }
         }
 
@@ -225,7 +282,7 @@ object NetworkPlaybackProfile {
             val ttfbMs = synchronized(activeTransfers) {
                 val sample = activeTransfers[dataSpec]
                     ?: TransferSample(now).also {
-                        if (activeTransfers.size >= 128) activeTransfers.clear()
+                        pruneStaleTransfersLocked(now)
                         activeTransfers[dataSpec] = it
                     }
                 sample.startNs = now

@@ -196,4 +196,35 @@ class AdaptiveHeaderHttpDataSourceTest {
             PlaybackNavigationPolicy.preferredStreamHeaderMode("https://cdn-redirected.example/hls/seg1.ts"),
         )
     }
+
+    @Test
+    fun preservesDownstreamServerErrorAfterPassing403AndScopesModesByRefererOrigin() {
+        val upstream = StubUpstreamFactory { spec ->
+            when (spec.httpRequestHeaders["Referer"]) {
+                "https://embed-a.example/watch/1" -> throw httpError(403, spec)
+                "https://embed-a.example/" -> throw httpError(502, spec)
+                "https://embed-b.example/watch/2" -> "ok".toByteArray()
+                else -> "ok".toByteArray()
+            }
+        }
+        val dsA = AdaptiveHeaderHttpDataSource.Factory(upstream) { "https://embed-a.example/watch/1" }.createDataSource()
+        val spec = DataSpec.Builder().setUri(Uri.parse("https://shared-cdn.example/hls/seg.ts")).build()
+        val thrown = assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) { dsA.open(spec) }
+        assertEquals(502, thrown.responseCode)
+
+        // Learn NO_REFERER for embed-a origin; embed-b origin must still start with FULL_REFERER.
+        PlaybackNavigationPolicy.rememberStreamHeaderMode(
+            "https://shared-cdn.example/hls/seg.ts",
+            StreamHeaderMode.NO_REFERER,
+            "https://embed-a.example/watch/1",
+        )
+        assertEquals(
+            StreamHeaderMode.FULL_REFERER,
+            PlaybackNavigationPolicy.preferredStreamHeaderMode("https://shared-cdn.example/hls/seg.ts", "https://embed-b.example/watch/2"),
+        )
+        assertEquals(
+            StreamHeaderMode.NO_REFERER,
+            PlaybackNavigationPolicy.preferredStreamHeaderMode("https://shared-cdn.example/hls/seg.ts", "https://embed-a.example/watch/1"),
+        )
+    }
 }

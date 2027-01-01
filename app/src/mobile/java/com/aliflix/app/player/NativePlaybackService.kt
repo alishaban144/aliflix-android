@@ -34,8 +34,9 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -130,13 +131,22 @@ class NativePlaybackService : MediaSessionService() {
     private var pendingResumeMs: Long? = null
     private lateinit var localPlayer: ExoPlayer
     private lateinit var player: Player
-    private val httpFactory = DefaultHttpDataSource.Factory()
-        .setAllowCrossProtocolRedirects(true)
-        .setConnectTimeoutMs(8_000)
-        .setReadTimeoutMs(15_000)
-        .setTransferListener(NetworkPlaybackProfile.transferListener())
+    @Volatile private var activeHttpFactory: HttpDataSource.Factory =
+        OkHttpDataSource.Factory(SharedCatalogueHttp.streamingClient)
+            .setTransferListener(NetworkPlaybackProfile.transferListener())
+    private val httpFactory: HttpDataSource.Factory = object : HttpDataSource.Factory {
+        override fun createDataSource(): HttpDataSource = activeHttpFactory.createDataSource()
+        override fun setDefaultRequestProperties(defaultRequestProperties: MutableMap<String, String>): HttpDataSource.Factory {
+            activeHttpFactory.setDefaultRequestProperties(defaultRequestProperties)
+            return this
+        }
+    }
     private var relay: CastStreamRelay? = null
-    private var request: NativePlaybackRequest? = null
+    @Volatile private var request: NativePlaybackRequest? = null
+    private val movieAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
     private var companionAudio: NativePlaybackRequest? = null
     private var preferredQualityApplied = false
     private var preferredAudioLabelApplied = false
@@ -251,7 +261,7 @@ class NativePlaybackService : MediaSessionService() {
                     val cachedUpstream = CachedPlaylistDataSource(rawUpstream, InMemoryManifestCache.shared)
                     val compatUpstream = HlsPlaylistCompatDataSource(cachedUpstream)
                     val current = request
-                    val isPunkflix = current?.referer == PUNKFLIX_REFERER || current?.url?.contains("punkflix.net", ignoreCase = true) == true
+                    val isPunkflix = current != null && needsPunkflixSubtitleSanitizer(current.url, current.referer)
                     val sanitizedUpstream = if (isPunkflix) PunkflixPlaylistSanitizerDataSource(compatUpstream) else compatUpstream
                     if (current != null && current.referer == CineJoyNativeCatalog.REFERER)
                         CineJoyManifestDataSource(sanitizedUpstream, current.url, current.preferredVideoWidth, current.preferredVideoHeight,
@@ -260,7 +270,7 @@ class NativePlaybackService : MediaSessionService() {
                     }
                 }
             }, ReferenceExtractorsFactory(embeddedSyncReference)).setLoadErrorHandlingPolicy(UniversalLoadErrorPolicy()))
-            .setAudioAttributes(AudioAttributes.DEFAULT, true)
+            .setAudioAttributes(movieAudioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
@@ -476,13 +486,31 @@ class NativePlaybackService : MediaSessionService() {
         pendingResumeMs = next.positionMs.takeIf { it > 0 }
         player.stop(); player.clearMediaItems()
         relay?.close(); relay = null
+        subtitleFiles.forEach { runCatching { it.delete() } }
+        subtitleFiles.clear()
         request = next
+        val incomingSelection = runCatching {
+            val json = JSONObject(next.selectionJson)
+            PlaybackSelection(Media.fromJson(json.getJSONObject("media")),
+                seasonNumber = json.optInt("season", 1), episodeNumber = json.optInt("episode", 1),
+                episodeTitle = json.optString("episodeTitle").takeIf { it.isNotBlank() },
+                source = PlaybackSource(
+                    PlaybackProvider.fromStoredValue(json.getString("provider"))
+                        ?: com.aliflix.app.model.defaultGeneralPlaybackProvider(),
+                    json.getString("baseUrl"),
+                ))
+        }.getOrNull()
+        selection = incomingSelection
         companionAudio = next.companionAudio().takeIf { player.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_LOCAL }
         preferredQualityApplied = false
         preferredAudioLabelApplied = false
+        val audioChoicePrefs = getSharedPreferences("native-audio-choice", MODE_PRIVATE)
+        val scopedSavedAudio = incomingSelection?.media?.key?.let { mediaKey ->
+            audioChoicePrefs.getString("language:$mediaKey", null)
+        }
         val preferredAudio = (companionAudio?.sourceAudioLanguage ?: next.sourceAudioLanguage)
             .ifBlank { next.startupAudioLanguage }.takeIf { it.isNotBlank() }?.substringBefore('-')
-            ?: getSharedPreferences("native-audio-choice", MODE_PRIVATE).getString("language", null)
+            ?: scopedSavedAudio
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .setPreferredAudioLanguage(preferredAudio)
@@ -523,23 +551,15 @@ class NativePlaybackService : MediaSessionService() {
         activeSubtitleTracks = emptyList()
         activeVideoReleaseInfo = null
         renderedStreamUrl = null
-        selection = runCatching {
-            val json = JSONObject(next.selectionJson)
-            PlaybackSelection(Media.fromJson(json.getJSONObject("media")),
-                seasonNumber = json.optInt("season", 1), episodeNumber = json.optInt("episode", 1),
-                episodeTitle = json.optString("episodeTitle").takeIf { it.isNotBlank() },
-                source = PlaybackSource(
-                    PlaybackProvider.fromStoredValue(json.getString("provider"))
-                        ?: com.aliflix.app.model.defaultGeneralPlaybackProvider(),
-                    json.getString("baseUrl"),
-                ))
-        }.getOrNull()
         val networkConfig = NetworkPlaybackProfile.current(this)
-        // Referer/Origin are applied dynamically per host by AdaptiveHeaderHttpDataSource.
-        httpFactory.setUserAgent(next.userAgent)
-            .setConnectTimeoutMs(networkConfig.httpConnectTimeoutMs)
-            .setReadTimeoutMs(networkConfig.httpReadTimeoutMs)
-            .setDefaultRequestProperties(emptyMap())
+        // Referer/Origin are applied dynamically per host by AdaptiveHeaderHttpDataSource over pooled OkHttp.
+        val okStreaming = SharedCatalogueHttp.streamingClientWithTimeouts(
+            connectTimeoutMs = networkConfig.httpConnectTimeoutMs,
+            readTimeoutMs = networkConfig.httpReadTimeoutMs.coerceAtLeast(12_000),
+        )
+        activeHttpFactory = OkHttpDataSource.Factory(okStreaming)
+            .setUserAgent(next.userAgent.ifBlank { DIRECT_BROWSER_UA })
+            .setTransferListener(NetworkPlaybackProfile.transferListener())
         val saved = if (next.offlineDownloadId.isNotBlank()) com.aliflix.app.downloads.OfflineDownloads.get(this).manager.downloadIndex.getDownload(next.offlineDownloadId) else null
         require(next.offlineDownloadId.isBlank() || saved?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) { "Download unavailable" }
         val artworkUri = selection?.media?.backdropUrl?.let(android.net.Uri::parse)
@@ -635,15 +655,17 @@ class NativePlaybackService : MediaSessionService() {
 
     private fun saveAudioChoice(language: String?, label: String?) {
         val prefs = getSharedPreferences("native-audio-choice", MODE_PRIVATE).edit()
-        val key = selection?.let { "label:${it.source.identity.name}:${it.key}" }
+        val mediaKey = selection?.media?.key
+        val labelKey = selection?.let { "label:${it.source.identity.name}:${it.key}" }
+        val langKey = mediaKey?.let { "language:$it" }
         if (!language.isNullOrBlank() && language != "und") {
-            prefs.putString("language", language)
-            key?.let(prefs::remove)
+            langKey?.let { prefs.putString(it, language) }
+            labelKey?.let(prefs::remove)
         } else if (!label.isNullOrBlank()) {
-            prefs.remove("language")
-            key?.let { prefs.putString(it, label) }
+            langKey?.let(prefs::remove)
+            labelKey?.let { prefs.putString(it, label) }
         }
-        prefs.remove("label").apply()
+        prefs.remove("language").remove("label").apply()
     }
 
     private fun refreshCastStreamRequest(): NativePlaybackRequest? {
@@ -687,6 +709,14 @@ class NativePlaybackService : MediaSessionService() {
                 request = merged
                 activeRequest = merged
                 activeStreamUrl = merged.url
+                val networkConfig = NetworkPlaybackProfile.current(this)
+                activeHttpFactory = OkHttpDataSource.Factory(
+                    SharedCatalogueHttp.streamingClientWithTimeouts(
+                        connectTimeoutMs = networkConfig.httpConnectTimeoutMs,
+                        readTimeoutMs = networkConfig.httpReadTimeoutMs.coerceAtLeast(12_000),
+                    ),
+                ).setUserAgent(merged.userAgent.ifBlank { DIRECT_BROWSER_UA })
+                    .setTransferListener(NetworkPlaybackProfile.transferListener())
             }
         }
         return merged
@@ -757,7 +787,7 @@ class NativePlaybackService : MediaSessionService() {
         if (display == null && presentation == null) {
             if (castActivityDisplay != null || tvSurface != null) {
                 NativeCastActivity.closeOutput(); tvSurface = null; tvSurfaceOwner = null; castActivityDisplay = null
-                localPlayer.setAudioAttributes(AudioAttributes.DEFAULT, true)
+                localPlayer.setAudioAttributes(movieAudioAttributes, true)
                 localPlayer.setVideoSurface(phoneSurface?.takeIf { it.isValid })
             }
             return
@@ -785,7 +815,7 @@ class NativePlaybackService : MediaSessionService() {
         presentation = null; presentationPlayerView = null
         if (display == null || player.mediaItemCount == 0) {
             NativeCastActivity.closeOutput(); tvSurface = null; tvSurfaceOwner = null; castActivityDisplay = null
-            localPlayer.setAudioAttributes(AudioAttributes.DEFAULT, true)
+            localPlayer.setAudioAttributes(movieAudioAttributes, true)
             localPlayer.setVideoSurface(phoneSurface?.takeIf { it.isValid })
             return
         }
@@ -800,7 +830,7 @@ class NativePlaybackService : MediaSessionService() {
             output.window?.setLayout(-1, -1)
             presentation = output; presentationPlayerView = view
             // The selected external output must not be paused by focus changes in phone apps.
-            localPlayer.setAudioAttributes(AudioAttributes.DEFAULT, false)
+            localPlayer.setAudioAttributes(movieAudioAttributes, false)
         }.onFailure {
             presentationPlayerView?.player = null
             android.util.Log.e("AliflixPlayback", "Unable to attach external display", it)
@@ -810,13 +840,19 @@ class NativePlaybackService : MediaSessionService() {
     @Suppress("DEPRECATION")
     @android.annotation.SuppressLint("WakelockTimeout")
     private fun updateWifiLock() {
-        val needed = player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.mediaItemCount > 0
+        val current = request
+        val needsNetwork = (current != null && !current.isLocalMedia && current.offlineDownloadId.isBlank()) ||
+            player.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE ||
+            relay != null
+        val activeState = player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY
+        val needed = needsNetwork && player.playWhenReady && activeState && player.mediaItemCount > 0 && player.playerError == null
         if (needed && wifiLock?.isHeld != true) {
             wifiLock = applicationContext.getSystemService(WifiManager::class.java)
                 .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Aliflix:NativeCastWifi")
                 .apply { setReferenceCounted(false); acquire() }
         } else if (!needed) { wifiLock?.takeIf { it.isHeld }?.release(); wifiLock = null }
-        val relaying = needed
+        val relaying = needed && (relay != null || player.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE ||
+            presentation != null || tvSurface != null)
         if (relaying && relayWakeLock?.isHeld != true) {
             relayWakeLock = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Aliflix:CastRelay")
@@ -1005,7 +1041,7 @@ class NativePlaybackService : MediaSessionService() {
                     runCatching { service.presentation?.dismiss() }
                     service.presentation = null; service.presentationPlayerView = null
                     service.localPlayer.setVideoSurface(surface)
-                    service.localPlayer.setAudioAttributes(AudioAttributes.DEFAULT, false)
+                    service.localPlayer.setAudioAttributes(service.movieAudioAttributes, false)
                 } else if (previous != null) {
                     service.localPlayer.clearVideoSurface(previous)
                     service.handler.post { service.updateDisplay() }

@@ -11,7 +11,8 @@ internal interface BoostEffect {
 
 private class AndroidBoostEffect(session: Int) : BoostEffect {
     private val native = LoudnessEnhancer(session)
-    private var released = false
+    @Volatile private var released = false
+    @Volatile private var suppressingCallbacks = false
     init {
         try {
             native.setControlStatusListener { _, _ -> reportStatus() }
@@ -22,15 +23,26 @@ private class AndroidBoostEffect(session: Int) : BoostEffect {
         }
     }
     private fun reportStatus() {
-        if (!released) runCatching {
+        if (!released && !suppressingCallbacks) runCatching {
             AudioBoostStatus.update(if (native.hasControl() && native.enabled)
                 AudioBoostAvailability.ACTIVE else AudioBoostAvailability.UNAVAILABLE)
         }
     }
     override fun gain(value: Int) = native.setTargetGain(value)
-    override fun enable(value: Boolean): Boolean =
-        native.setEnabled(value) == AudioEffect.SUCCESS && native.enabled == value && native.hasControl()
-    override fun release() { released = true; native.release() }
+    override fun enable(value: Boolean): Boolean {
+        val suppress = !value
+        if (suppress) suppressingCallbacks = true
+        return try {
+            native.setEnabled(value) == AudioEffect.SUCCESS && native.enabled == value && native.hasControl()
+        } finally {
+            if (suppress) suppressingCallbacks = false
+        }
+    }
+    override fun release() {
+        released = true
+        suppressingCallbacks = true
+        native.release()
+    }
 }
 
 /** One service-owned effect, strictly scoped to the local Media3 audio session. */

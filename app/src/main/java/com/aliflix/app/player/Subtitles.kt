@@ -59,13 +59,13 @@ internal fun canonicalSubtitleLanguageCode(value: String): String {
 private val SUBTITLE_LANGUAGE_ALIASES = mapOf(
     "ENG" to "EN", "ARA" to "AR", "GER" to "DE", "DEU" to "DE",
     "SPA" to "ES", "FRE" to "FR", "FRA" to "FR", "ITA" to "IT",
-    "POR" to "PT", "TUR" to "TR", "DUT" to "NL", "NLD" to "NL",
+    "POR" to "PT", "POB" to "PT", "TUR" to "TR", "DUT" to "NL", "NLD" to "NL",
     "POL" to "PL", "RUS" to "RU", "UKR" to "UK", "PER" to "FA",
-    "FAS" to "FA", "HIN" to "HI", "IND" to "ID", "CHI" to "ZH",
+    "FAS" to "FA", "HIN" to "HI", "IND" to "ID", "IN" to "ID", "CHI" to "ZH",
     "ZHO" to "ZH", "JPN" to "JA", "KOR" to "KO", "GRE" to "EL",
-    "ELL" to "EL", "SWE" to "SV", "DAN" to "DA", "NOR" to "NO",
+    "ELL" to "EL", "SWE" to "SV", "DAN" to "DA", "NOR" to "NO", "NB" to "NO", "NN" to "NO",
     "FIN" to "FI", "RUM" to "RO", "RON" to "RO", "CZE" to "CS",
-    "CES" to "CS", "HUN" to "HU", "HEB" to "HE", "VIE" to "VI",
+    "CES" to "CS", "HUN" to "HU", "HEB" to "HE", "IW" to "HE", "VIE" to "VI",
     "THA" to "TH", "BEN" to "BN", "URD" to "UR",
 )
 

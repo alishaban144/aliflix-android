@@ -14,7 +14,9 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 
@@ -114,6 +116,84 @@ object SharedCatalogueHttp {
         .followSslRedirects(false)
         .build()
 
+    // Dedicated streaming pool with 25 s idle eviction so stale CDN keep-alive sockets never cause EOF stalls.
+    private val streamingPool = ConnectionPool(12, 25, TimeUnit.SECONDS)
+
+    private val STREAM_REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+
+    /**
+     * Redirect interceptor for Media3 streaming requests:
+     * - Strips `Cookie` and `Authorization` on cross-host redirects so session cookies never leak to CDN shards.
+     * - Strips `Referer` and `Origin` when redirecting into hosts listed in [PlaybackNavigationPolicy.noRefererStreamHosts].
+     */
+    private val streamingRedirectInterceptor = Interceptor { chain ->
+        var currentReq = chain.request()
+        var response = chain.proceed(currentReq)
+        var redirects = 0
+        while (response.code in STREAM_REDIRECT_CODES && redirects < 8) {
+            val location = response.header("Location")?.trim().orEmpty()
+            val nextUrl = if (location.isNotEmpty()) currentReq.url.resolve(location) else null
+            if (nextUrl == null || (nextUrl.scheme != "https" && nextUrl.scheme != "http")) {
+                return@Interceptor response
+            }
+            val code = response.code
+            response.close()
+            redirects++
+            val nextBuilder = currentReq.newBuilder().url(nextUrl)
+            if (!nextUrl.host.equals(currentReq.url.host, ignoreCase = true)) {
+                nextBuilder.removeHeader("Cookie")
+                nextBuilder.removeHeader("Authorization")
+            }
+            if (PlaybackNavigationPolicy.omitsRefererForStreamUrl(nextUrl.toString())) {
+                nextBuilder.removeHeader("Referer")
+                nextBuilder.removeHeader("Origin")
+            }
+            if (code == 303 || ((code == 301 || code == 302) && currentReq.method != "GET" && currentReq.method != "HEAD")) {
+                nextBuilder.method("GET", null)
+                nextBuilder.removeHeader("Transfer-Encoding")
+                nextBuilder.removeHeader("Content-Length")
+                nextBuilder.removeHeader("Content-Type")
+            }
+            currentReq = nextBuilder.build()
+            response = chain.proceed(currentReq)
+        }
+        response
+    }
+
+    /**
+     * Pooled HTTP/1.1 Media3 streaming client (`callTimeout = 0`) shared across Phone live playback,
+     * startup pre-probing, offline HLS downloads, Talk frame extraction, and Android TV playback.
+     *
+     * Uses HTTP/1.1 explicitly to avoid Cloudflare Bot Fight Mode H2/Chrome-UA 403s and pirate CDN
+     * HTTP/2 `RST_STREAM` resets while keeping fast pooled TLS/TCP keep-alive reuse.
+     */
+    val streamingClient: OkHttpClient = client.newBuilder()
+        .connectionPool(streamingPool)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .addInterceptor(streamingRedirectInterceptor)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    fun streamingClientWithTimeouts(
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): OkHttpClient = streamingClient.newBuilder()
+        .connectTimeout(connectTimeoutMs.coerceAtLeast(1_000).toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs.coerceAtLeast(1_000).toLong(), TimeUnit.MILLISECONDS)
+        .build()
+
+    /** Evicts idle streaming and catalogue sockets off the calling thread (e.g., on Wi-Fi <-> Cellular handoff or recovery). */
+    fun evictStreamingConnections() {
+        dispatcher.executorService.execute {
+            runCatching { streamingPool.evictAll() }
+            runCatching { connectionPool.evictAll() }
+        }
+    }
+
     fun clientWithTimeouts(
         base: OkHttpClient = client,
         connectTimeoutMs: Int,
@@ -195,6 +275,7 @@ object SharedCatalogueHttp {
                                     val count = input.read(buffer)
                                     if (count < 0) break
                                     if (out.size() + count > maxBytes) {
+                                        call.cancel()
                                         throw IOException("HTTP response exceeds $maxBytes byte limit")
                                     }
                                     out.write(buffer, 0, count)

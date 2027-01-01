@@ -1142,7 +1142,14 @@ private fun HistoryCollection(
                             .size(48.dp)
                             .clickable(enabled = item.key !in removing) {
                                 removing = removing + item.key
-                                removalScope.launch { delay(280); onRemove(item); removing = removing - item.key }
+                                removalScope.launch {
+                                    try {
+                                        delay(280)
+                                    } finally {
+                                        onRemove(item)
+                                        removing = removing - item.key
+                                    }
+                                }
                             },
                         contentAlignment = Alignment.Center,
                     ) {

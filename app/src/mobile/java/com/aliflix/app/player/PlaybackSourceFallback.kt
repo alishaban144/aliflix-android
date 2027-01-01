@@ -86,12 +86,29 @@ internal fun filmoStartupLanguage(media: Media): String {
     return if (orig.length == 2 && orig !in setOf("un", "zx", "xx")) orig else "en"
 }
 
-internal fun acceptsAutomaticMovieAudio(selection: PlaybackSelection, request: NativePlaybackRequest): Boolean =
-    selection.source.identity != MobilePlaybackProvider.FILMO ||
-        canonicalSubtitleLanguageCode(request.sourceAudioLanguage).equals(filmoStartupLanguage(selection.media), true)
+internal fun acceptsAutomaticMovieAudio(selection: PlaybackSelection, request: NativePlaybackRequest): Boolean {
+    val orig = normalizedAudioLanguage(selection.media.originalLanguage)
+    return when (selection.source.identity) {
+        MobilePlaybackProvider.FILMO ->
+            canonicalSubtitleLanguageCode(request.sourceAudioLanguage).equals(filmoStartupLanguage(selection.media), true)
+        MobilePlaybackProvider.SERIENSTREAM,
+        MobilePlaybackProvider.PUNKFLIX,
+        MobilePlaybackProvider.VIXSRC -> {
+            if (orig.isBlank() || orig == "und" || request.sourceAudioLanguage.isBlank()) true
+            else languageMatches(request.sourceAudioLanguage, orig)
+        }
+        else -> true
+    }
+}
 
-internal fun NativePlaybackRequest.withMovieStartupAudio(selection: PlaybackSelection): NativePlaybackRequest =
-    if (selection.media.type == MediaType.MOVIE) copy(startupAudioLanguage = filmoStartupLanguage(selection.media)) else this
+internal fun NativePlaybackRequest.withMovieStartupAudio(selection: PlaybackSelection): NativePlaybackRequest {
+    val lang = if (selection.media.type == MediaType.MOVIE) {
+        filmoStartupLanguage(selection.media)
+    } else {
+        normalizedAudioLanguage(selection.media.originalLanguage)
+    }
+    return if (lang.isNotBlank() && lang != "und") copy(startupAudioLanguage = lang) else this
+}
 
 /** Keep content/progress identity while trying every available provider automatically. */
 internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: PlaybackPreferences): List<PlaybackSelection> {
@@ -109,7 +126,6 @@ internal fun playbackSourceFallbacks(selection: PlaybackSelection, preferences: 
         MobilePlaybackProvider.ARROWTV,
         MobilePlaybackProvider.ATLANTIC,
         PlaybackProviderId.RAMOFLIX,
-        MobilePlaybackProvider.SEVEN_MOVIES,
         MobilePlaybackProvider.MOVY,
         MobilePlaybackProvider.HIMOVIES,
         MobilePlaybackProvider.CINEGO,
@@ -145,9 +161,8 @@ internal fun initialPlaybackRace(candidates: List<PlaybackSelection>): List<Play
                 MobilePlaybackProvider.HIMOVIES -> 8
                 MobilePlaybackProvider.CINEGO -> 9
                 PlaybackProviderId.RAMOFLIX -> 10
-                MobilePlaybackProvider.SEVEN_MOVIES -> 11
-                MobilePlaybackProvider.MOVY -> 12
-                else -> 13
+                MobilePlaybackProvider.MOVY -> 11
+                else -> 12
             }
         }
         else -> candidates
@@ -325,21 +340,35 @@ internal fun nextAlternativeProviders(
         .mapNotNull { byProvider[it] }
 }
 
-private val runtimeMinutes = Regex("""^(\d{1,3})\s*min(?:utes?)?$""", RegexOption.IGNORE_CASE)
+private val runtimeHoursMinutes = Regex("""^(\d{1,2})\s*h(?:ours?)?(?:\s*(\d{1,2})\s*m(?:in(?:utes?)?)?)?$""", RegexOption.IGNORE_CASE)
+private val runtimeMinutes = Regex("""^(\d{1,3})\s*(?:m(?:in(?:utes?)?)?)?$""", RegexOption.IGNORE_CASE)
+
+internal fun parseRuntimeMinutes(raw: String): Long? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    runtimeHoursMinutes.matchEntire(trimmed)?.let { m ->
+        val hours = m.groupValues[1].toLongOrNull() ?: return null
+        val mins = m.groupValues[2].toLongOrNull() ?: 0L
+        return (hours * 60L + mins).takeIf { it > 0L }
+    }
+    return runtimeMinutes.matchEntire(trimmed)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+}
 
 internal fun nativeDurationRange(selection: PlaybackSelection): LongRange? {
     val indian = selection.media.isIndianTitle
-    val length = if (selection.media.type == MediaType.MOVIE) selection.media.runtime else {
+    val length = if (selection.media.type == MediaType.MOVIE) {
+        selection.media.runtime
+    } else {
         selection.availableEpisodes.firstOrNull {
             it.seasonNumber == selection.seasonNumber && it.number == selection.episodeNumber
-        }?.runtime.orEmpty()
+        }?.runtime.orEmpty().ifBlank { selection.media.runtime }
     }
-    val minutes = runtimeMinutes.matchEntire(length.trim())?.groupValues?.get(1)?.toLongOrNull()
-    if (minutes == null || minutes <= 0) return if (indian) 10_000L..Long.MAX_VALUE else null
+    val minutes = parseRuntimeMinutes(length)
+    if (minutes == null || minutes <= 0L) return if (indian) 10_000L..Long.MAX_VALUE else null
     val expected = minutes * 60_000L
-    // Alternate cuts vary in length. Reject previews and grossly mismatched titles.
+    // Alternate cuts vary in length. Reject previews, half-length wrong episodes, and grossly mismatched titles.
     val tolerance = if (indian) maxOf(90_000L, expected * 15 / 100)
-        else maxOf(180_000L, expected * 35 / 100)
+        else maxOf(180_000L, expected * 25 / 100)
     return (expected - tolerance).coerceAtLeast(10_000L)..(expected + tolerance)
 }
 

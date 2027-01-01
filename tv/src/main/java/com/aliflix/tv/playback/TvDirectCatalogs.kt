@@ -14,12 +14,15 @@ import com.aliflix.app.player.sharedAniworldSearchCandidates
 import com.aliflix.app.player.sharedAniworldTitleMatches
 import com.aliflix.app.player.sharedCatalogueReleaseMatches
 import com.aliflix.app.player.sharedExtractCinegoPlayersAction
+import com.aliflix.app.player.sharedExtractRamoflixGetPlayTvUrl
+import com.aliflix.app.player.sharedExtractRamoflixPlayTarget
 import com.aliflix.app.player.sharedFilmoPlaybackLinks
 import com.aliflix.app.player.sharedFilmoTitleMatches
 import com.aliflix.app.player.sharedFindCatalogueTitle
 import com.aliflix.app.player.sharedHiMoviesNumberedId
 import com.aliflix.app.player.sharedParseCinegoServers
 import com.aliflix.app.player.sharedParseHiMoviesServers
+import com.aliflix.app.player.sharedParseMiruroSitemapEntries
 import com.aliflix.app.player.sharedRamoflixPageEmbeds
 import com.aliflix.app.player.sharedRamoflixTitleLinks
 import com.aliflix.app.player.sharedSerienstreamLinks
@@ -278,24 +281,11 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
                                     getReq(candidate.embedUrl, candidate.referer),
                                     limit = 128 * 1024,
                                 )
-                                val hop1Doc = Jsoup.parse(hop1Bytes.toString(Charsets.UTF_8), hop1Url)
-                                val getPlaySrc = hop1Doc.selectFirst("iframe[src*=getPlayTV.php]")?.absUrl("src")
-                                    ?.takeIf { it.startsWith("https://") }
-                                    ?: Regex("""['"](\.?/?getPlayTV\.php[^'"]+)['"]""")
-                                        .find(hop1Bytes.toString(Charsets.UTF_8))?.groupValues?.get(1)
-                                        ?.let { runCatching { URI(hop1Url).resolve(it).toString() }.getOrNull() }
+                                val getPlaySrc = sharedExtractRamoflixGetPlayTvUrl(hop1Bytes.toString(Charsets.UTF_8), hop1Url)
                                     ?: return@withTimeoutOrNull candidate
                                 val hop2Bytes = sessionHttp.fetch(getReq(getPlaySrc, hop1Url), limit = 64 * 1024)
-                                val hop2Text = hop2Bytes.toString(Charsets.UTF_8)
-                                val target = Regex("""window\.location\.href\s*=\s*['"](https://[^'"]+)['"]""")
-                                    .find(hop2Text)?.groupValues?.get(1)
-                                    ?: Jsoup.parse(hop2Text, getPlaySrc).selectFirst("iframe[src^=https://]")?.attr("src")
+                                val target = sharedExtractRamoflixPlayTarget(hop2Bytes.toString(Charsets.UTF_8), getPlaySrc)
                                     ?: return@withTimeoutOrNull candidate
-                                val uri = runCatching { URI(target) }.getOrNull() ?: return@withTimeoutOrNull candidate
-                                val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty()
-                                if (uri.scheme != "https" || host.isBlank() || uri.userInfo != null || host == "cinesrc.st") {
-                                    return@withTimeoutOrNull candidate
-                                }
                                 candidate.copy(embedUrl = target, referer = "$RAMOFLIX_BASE/")
                             }
                         } ?: candidate
@@ -311,28 +301,45 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         val slug = slugifyCatalogueTitle(media.title)
         val cachedUrl = titleCache[cacheKey]
         val directDoc = (cachedUrl ?: if (slug.isNotBlank()) "$base/movies/$slug" else null)?.let { url ->
-            attemptOrNull { fetchDoc(url, base) }?.takeIf { tvFilmoTitleMatches(it, media, allowMissingYear = true) }
+            attemptOrNull { fetchDoc(url, base) }?.takeIf { tvFilmoTitleMatches(it, media, allowMissingYear = true, maxYearDelta = 1) }
         }
         val doc = directDoc ?: run {
-            val suggestJson = attemptOrNull {
-                sessionHttp.fetch(getReq("$base/search/suggest?q=${enc(media.title)}", base)).toString(Charsets.UTF_8)
-            } ?: return@withContext null
-            val movies = runCatching { JSONObject(suggestJson).optJSONArray("movies") }.getOrNull() ?: return@withContext null
-            val matches = mutableListOf<Document>()
-            for (i in 0 until minOf(movies.length(), 8)) {
-                currentCoroutineContext().ensureActive()
-                val raw = movies.optJSONObject(i)?.optString("url").orEmpty()
-                val url = ownedCatalogueUrl(raw, base, Regex("/movies/[^/]+")) ?: continue
-                val candidate = attemptOrNull { fetchDoc(url, base) } ?: continue
-                if (tvFilmoTitleMatches(candidate, media, allowMissingYear = false)) {
-                    matches.clear()
-                    matches += candidate
-                    break
-                } else if (media.year.trim().take(4).length != 4 && tvFilmoTitleMatches(candidate, media, allowMissingYear = true)) {
-                    matches += candidate
+            val queries = listOf(media.title, media.originalTitle).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val candidateUrls = linkedSetOf<String>()
+            for (query in queries) {
+                val suggestJson = attemptOrNull {
+                    sessionHttp.fetch(getReq("$base/search/suggest?q=${enc(query)}", base)).toString(Charsets.UTF_8)
+                } ?: continue
+                val movies = runCatching { JSONObject(suggestJson).optJSONArray("movies") }.getOrNull() ?: continue
+                for (i in 0 until minOf(movies.length(), 8)) {
+                    val raw = movies.optJSONObject(i)?.optString("url").orEmpty()
+                    ownedCatalogueUrl(raw, base, Regex("/movies/[^/]+"))?.let(candidateUrls::add)
                 }
             }
-            if (matches.size == 1) matches.first() else return@withContext null
+            if (candidateUrls.isEmpty()) return@withContext null
+            val exactMatches = mutableListOf<Document>()
+            val nearMatches = mutableListOf<Document>()
+            val missingYearMatches = mutableListOf<Document>()
+            for (url in candidateUrls.take(10)) {
+                currentCoroutineContext().ensureActive()
+                val candidate = attemptOrNull { fetchDoc(url, base) } ?: continue
+                when {
+                    tvFilmoTitleMatches(candidate, media, allowMissingYear = false, maxYearDelta = 0) -> {
+                        exactMatches += candidate
+                        break
+                    }
+                    tvFilmoTitleMatches(candidate, media, allowMissingYear = false, maxYearDelta = 1) -> {
+                        nearMatches += candidate
+                    }
+                    media.year.trim().take(4).length != 4 && tvFilmoTitleMatches(candidate, media, allowMissingYear = true) -> {
+                        missingYearMatches += candidate
+                    }
+                }
+            }
+            exactMatches.firstOrNull()
+                ?: nearMatches.singleOrNull()
+                ?: missingYearMatches.singleOrNull()
+                ?: return@withContext null
         }
         titleCache[cacheKey] = doc.location()
         val links = selectTvFilmoLinks(tvFilmoLinks(doc), media.originalLanguage)
@@ -464,7 +471,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
                 ownedCatalogueUrl(it.absUrl("href"), base, Regex("/anime/(?:stream/)?[^/]+/staffel-[1-9][0-9]*"))
             }.distinct().sortedBy { it.substringAfterLast("staffel-").toIntOrNull() ?: Int.MAX_VALUE }
             val sUrl = siteSeasons.firstOrNull { it.endsWith("/staffel-${season.coerceAtLeast(1)}") }
-                ?: siteSeasons.firstOrNull() ?: return@withContext null to null
+                ?: return@withContext null to null
             val sDoc = attemptOrNull { fetchDoc(sUrl, index.location()) } ?: return@withContext null to null
             val sPath = runCatching { URI(sUrl).path }.getOrNull().orEmpty()
             val epUrls = sDoc.select("a[href]").mapNotNull {
@@ -519,14 +526,14 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             // HiMovies — unified with Phone's festival-premiere ±2 year runtime fallback & AKCloud/UpCloud server ranking
             attemptOrNull {
                 val base = HIMOVIES_BASE
-                val q = enc(media.title.trim()).lowercase(Locale.ROOT).replace('+', '-')
+                val q = slugifyCatalogueTitle(media.title).ifBlank { enc(media.title.trim()).lowercase(Locale.ROOT).replace('+', '-') }
                 val search = fetchDoc("$base/search/$q", base)
                 val verified = tvFindIndianTitle(search, base, media, hiMovies = true)
                 val missingYear = if (verified == null) {
                     tvFindIndianTitle(search, base, media, hiMovies = true, allowMissingYear = true)
                 } else null
-                val nearYear = if (verified == null && missingYear == null && media.type == TvMediaType.MOVIE) {
-                    tvFindIndianTitle(search, base, media, hiMovies = true, maxYearDelta = 2)
+                val nearYear = if (verified == null && missingYear == null) {
+                    tvFindIndianTitle(search, base, media, hiMovies = true, maxYearDelta = if (media.type == TvMediaType.MOVIE) 2 else 1)
                 } else null
                 val titleUrl = verified ?: missingYear ?: nearYear ?: return@attemptOrNull
                 if (missingYear != null && media.year.take(4).length == 4 &&
@@ -561,14 +568,21 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
                 val missingYear = if (verified == null) {
                     tvFindIndianTitle(search, base, media, hiMovies = false, allowMissingYear = true)
                 } else null
-                val nearYear = if (verified == null && missingYear == null && media.type == TvMediaType.MOVIE) {
-                    tvFindIndianTitle(search, base, media, hiMovies = false, maxYearDelta = 2)
+                val nearYear = if (verified == null && missingYear == null) {
+                    tvFindIndianTitle(search, base, media, hiMovies = false, maxYearDelta = if (media.type == TvMediaType.MOVIE) 2 else 1)
                 } else null
                 val titleUrl = verified ?: missingYear ?: nearYear ?: return@attemptOrNull
-                val watch = if (media.type == TvMediaType.TV) "${titleUrl.trimEnd('/')}/${season.coerceAtLeast(1)}-${episode.coerceAtLeast(1)}/" else titleUrl
+                val reqSeason = season.coerceAtLeast(1)
+                val watch = if (media.type == TvMediaType.TV) "${titleUrl.trimEnd('/')}/$reqSeason-${episode.coerceAtLeast(1)}/" else titleUrl
                 val detail = fetchDoc(watch, titleUrl)
                 if (missingYear != null && media.year.take(4).length == 4 &&
                     !sharedCatalogueReleaseMatches(detail, media.year, hiMovies = false)
+                ) {
+                    return@attemptOrNull
+                }
+                if (media.type == TvMediaType.TV &&
+                    (URI(detail.location()).path.trimEnd('/') != URI(watch).path.trimEnd('/') ||
+                        detail.selectFirst("#current-ss")?.text()?.trim() != "Season $reqSeason")
                 ) {
                     return@attemptOrNull
                 }
@@ -606,24 +620,7 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
         val xml = withTimeoutOrNull(6_000L) {
             attemptOrNull { sessionHttp.fetch(getReq("$MIRURO_BASE/sitemaps/anime.xml", "$MIRURO_BASE/"), limit = 4 * 1024 * 1024).toString(Charsets.UTF_8) }
         } ?: return emptyList()
-        val marker = "/info/"
-        val parsed = ArrayList<Pair<String, String>>(1024)
-        var pos = 0
-        while (true) {
-            val idx = xml.indexOf(marker, pos)
-            if (idx < 0) break
-            val start = idx + marker.length
-            val end = xml.indexOf('<', start)
-            if (end <= start) break
-            val tail = xml.substring(start, end).trim()
-            val slash = tail.indexOf('/')
-            if (slash > 0) {
-                val id = tail.substring(0, slash)
-                val slug = tail.substring(slash + 1).substringBefore('/').substringBefore('?')
-                if (id.all(Char::isDigit) && slug.isNotBlank()) parsed += id to slug
-            }
-            pos = end + 1
-        }
+        val parsed = withContext(Dispatchers.Default) { sharedParseMiruroSitemapEntries(xml) }
         if (parsed.isNotEmpty()) miruroSitemapCache = System.nanoTime() to parsed
         return parsed
     }
@@ -689,8 +686,8 @@ internal fun normalizeText(value: String): String = normalizeCatalogueTitle(valu
 
 internal fun ownedUrl(raw: String, base: String, path: Regex): String? = ownedCatalogueUrl(raw, base, path)
 
-internal fun tvFilmoTitleMatches(page: Document, media: TvMedia, allowMissingYear: Boolean = false): Boolean =
-    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear)
+internal fun tvFilmoTitleMatches(page: Document, media: TvMedia, allowMissingYear: Boolean = false, maxYearDelta: Int = 0): Boolean =
+    sharedFilmoTitleMatches(page, media.title, media.originalTitle, media.year, allowMissingYear, maxYearDelta)
 
 internal fun tvFilmoLinks(page: Document): List<TvDirectLink> =
     sharedFilmoPlaybackLinks(page).map { TvDirectLink(it.server, it.language, it.url, it.token) }

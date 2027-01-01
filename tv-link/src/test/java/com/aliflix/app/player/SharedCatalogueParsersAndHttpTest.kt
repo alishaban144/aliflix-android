@@ -320,4 +320,30 @@ class SharedCatalogueParsersAndHttpTest {
         assertEquals(listOf("VidFast", "Videasy", "111movies"), phoneOrder)
         assertEquals(listOf("111movies", "Videasy", "VidFast"), tvOrder)
     }
+
+    @Test
+    fun sharedStreamingClientPreservesZeroCallTimeoutHttp11PoolSharingAndEviction() {
+        val base = SharedCatalogueHttp.streamingClient
+        assertEquals(0, base.callTimeoutMillis)
+        assertEquals(listOf(okhttp3.Protocol.HTTP_1_1), base.protocols)
+        assertEquals(0, base.pingIntervalMillis)
+        val tuned = SharedCatalogueHttp.streamingClientWithTimeouts(connectTimeoutMs = 4_500, readTimeoutMs = 12_000)
+        assertEquals(4_500, tuned.connectTimeoutMillis)
+        assertEquals(12_000, tuned.readTimeoutMillis)
+        assertEquals(0, tuned.callTimeoutMillis)
+        assertEquals(base.connectionPool, tuned.connectionPool)
+        assertEquals(base.dispatcher, tuned.dispatcher)
+        SharedCatalogueHttp.evictStreamingConnections()
+    }
+
+    @Test
+    fun miruroSitemapParses32CharAlphanumericIdsAndPunkflixSanitizerCoversVidcineAndCinezo() {
+        val id = "0123456789abcdefABCDEF_-01234567"
+        val xml = "<urlset><url><loc>https://www.miruro.tv/info/$id/sousou-no-frieren</loc></url><url><loc>https://www.miruro.tv/info/123/short</loc></url></urlset>"
+        val parsed = sharedParseMiruroSitemapEntries(xml)
+        assertEquals(listOf(id to "sousou-no-frieren"), parsed)
+        assertTrue(needsPunkflixSubtitleSanitizer("https://q.vidgold.vip/pk/abc/index.m3u8", "https://player.cinezo.live/"))
+        assertTrue(needsPunkflixSubtitleSanitizer("https://cdn.example/index.m3u8", "https://player.vidcine.net/embed/movie/550"))
+        assertFalse(needsPunkflixSubtitleSanitizer("https://cdn.example/index.m3u8", "https://flixer.gd/"))
+    }
 }

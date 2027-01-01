@@ -511,7 +511,10 @@ class TvPlaybackTest {
         val undJson = """
             {"stream":{"original":"https://media.punkflix.net/s/xyz/index.m3u8"},"audio":[{"language":"und"}]}
         """.trimIndent()
-        assertTrue(requireNotNull(parsePunkflixResponse(undJson, "ko")).matchesOriginalAudio)
+        // Untagged ("und") Punkflix feeds are accepted for English originals, while non-English originals
+        // defer to explicit-language providers first before falling back in relaxed mode.
+        assertFalse(requireNotNull(parsePunkflixResponse(undJson, "ko")).matchesOriginalAudio)
+        assertTrue(requireNotNull(parsePunkflixResponse(undJson, "en")).matchesOriginalAudio)
 
         val httpJson = """
             {"stream":{"hls":"http://media.punkflix.net/s/bad/index.m3u8"}}

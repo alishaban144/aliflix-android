@@ -254,8 +254,6 @@ class AllStreamingSourcesLiveDeviceTest {
             PlaybackSelection(breakingBad, 1, 1, source = PlaybackSource(MobilePlaybackProvider.ARROWTV)),
             PlaybackSelection(fightClub, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC)),
             PlaybackSelection(breakingBad, 1, 1, source = PlaybackSource(MobilePlaybackProvider.ATLANTIC)),
-            PlaybackSelection(fightClub, source = PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES)),
-            PlaybackSelection(breakingBad, 1, 1, source = PlaybackSource(MobilePlaybackProvider.SEVEN_MOVIES)),
             PlaybackSelection(fightClub, source = PlaybackSource(PlaybackProviderId.MOVIEPIRE)),
             PlaybackSelection(breakingBad, 1, 1, source = PlaybackSource(PlaybackProviderId.MOVIEPIRE)),
             PlaybackSelection(fightClub, source = PlaybackSource(MobilePlaybackProvider.MOVY)),

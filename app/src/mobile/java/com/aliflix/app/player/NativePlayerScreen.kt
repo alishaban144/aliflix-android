@@ -325,6 +325,7 @@ internal fun NativePlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     var episodesVisible by remember { mutableStateOf(false) }
     var moreVisible by remember { mutableStateOf(false) }
+    var moreInitialSources by remember { mutableStateOf(false) }
     var previewOffset by remember(state.playbackSelection?.key, state.external) { mutableStateOf(false) }
     var shareScene by remember(state.playbackSelection?.key, NativePlaybackService.activeRequestId) { mutableStateOf(false) }
     var partyTopBarHeight by remember { mutableIntStateOf(56) }
@@ -386,12 +387,8 @@ internal fun NativePlayerScreen(
     }
     LaunchedEffect(overlayOpen) { onOverlayVisibilityChanged(overlayOpen) }
     LaunchedEffect(controls) { onControlsVisibilityChanged(controls) }
-    LaunchedEffect(state.message, state.checkingAlternativeProvider) {
-        if (state.checkingAlternativeProvider) {
-            snackbar.showSnackbar("Checking other providers…", duration = SnackbarDuration.Indefinite)
-        } else {
-            state.message?.let { snackbar.showSnackbar(it) }
-        }
+    LaunchedEffect(state.message) {
+        state.message?.let { snackbar.showSnackbar(it) }
     }
     val preparing = state.stage != null || (!state.ready && state.error == null && player?.mediaItemCount != 0 && (player?.duration ?: 0L) <= 0L)
     val playing = player?.isPlaying == true
@@ -454,7 +451,7 @@ internal fun NativePlayerScreen(
             countdownCancelled = false
         }
     }
-    val withinNextWindow = ended || (nextWindowStart != null && position >= nextWindowStart)
+    val withinNextWindow = ended || (duration > 45_000L && nextWindowStart != null && position >= nextWindowStart)
     val showCountdown = sceneRange == null && !shareScene && next != null && withinNextWindow && !countdownCancelled &&
         !episodeAdvanced && !preparing && state.error == null
     val autoAdvanceArmed = settings.playNextEpisode && (!partyState.active || partyState.host) &&
@@ -468,6 +465,7 @@ internal fun NativePlayerScreen(
     }
     LaunchedEffect(autoAdvanceArmed, ended, state.playbackSelection?.key, state.episodeNumber) {
         if (!autoAdvanceArmed || next == null) return@LaunchedEffect
+        if (ended && countdownElapsedMs > countdownDurationMs) countdownElapsedMs = 0L
         val step = 100L
         while (countdownElapsedMs < countdownDurationMs && !episodeAdvanced) {
             delay(step)
@@ -514,7 +512,10 @@ internal fun NativePlayerScreen(
             controls = false
         }
     }
-    LaunchedEffect(state.error, ended) { if (state.error != null || ended) controls = true }
+    LaunchedEffect(state.error, ended) {
+        if (state.error != null) controls = false
+        else if (ended) controls = true
+    }
 
     Box(
         Modifier
@@ -678,7 +679,10 @@ internal fun NativePlayerScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (!state.isLocalMedia) OutlinedButton(
-                            onClick = { moreVisible = true },
+                            onClick = {
+                                moreInitialSources = true
+                                moreVisible = true
+                            },
                             border = null,
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = com.aliflix.app.ui.common.AliflixSurfaceDefaults.color(com.aliflix.app.ui.common.AliflixSurfaceLevel.Elevated),
@@ -720,7 +724,7 @@ internal fun NativePlayerScreen(
             }
         }
 
-        if (preparing) {
+        if (preparing || state.error != null) {
             IconButton(onClick = onBack, modifier = Modifier.align(Alignment.TopStart)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .padding(20.dp).size(48.dp).clip(CircleShape).background(Color.White.copy(alpha = .07f))) {
@@ -728,9 +732,43 @@ internal fun NativePlayerScreen(
             }
         }
 
+        // Sleek non-blocking status pill while verifying an alternate provider in the background
+        AnimatedVisibility(
+            visible = state.checkingAlternativeProvider && !preparing && state.error == null,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(top = if (controls) 68.dp else 18.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xE610131A),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = AliflixAccentSecondary,
+                    )
+                    Text(
+                        text = "Switching…",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
         // One visibility transition owns the header, transport, timeline and scrim.
         MobilePlayerControlsVisibility(
-            visible = controls && !preparing,
+            visible = controls && !preparing && state.error == null,
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
@@ -762,6 +800,7 @@ internal fun NativePlayerScreen(
                         interaction++
                     },
                     onMore = {
+                        moreInitialSources = false
                         moreVisible = true
                         interaction++
                     },
@@ -1013,6 +1052,8 @@ internal fun NativePlayerScreen(
             providerDiscovery = state.providerDiscovery,
             checkingAlternativeProvider = state.checkingAlternativeProvider,
             showStreamingSource = !state.isLocalMedia,
+            initialSourcesPage = moreInitialSources,
+            allowReselectActive = state.error != null,
             onTryAlternativeProvider = onTryAlternativeProvider.takeIf {
                 !state.isLocalMedia && !state.external && state.ready && !preparing &&
                     NativePlaybackService.activeRequest?.offlineDownloadId.isNullOrBlank() && providerOptions.size > 1
@@ -1041,7 +1082,10 @@ internal fun NativePlayerScreen(
                 moreVisible = false
                 onServer()
             },
-            onDismiss = { moreVisible = false },
+            onDismiss = {
+                moreVisible = false
+                moreInitialSources = false
+            },
             currentSpeed = player?.playbackParameters?.speed,
             onStopPlayback = {
                 moreVisible = false
@@ -1222,8 +1266,8 @@ internal fun NativePlayerScreen(
                                         )
                                     }
                                     if (syncing) {
-                                        Spacer(Modifier.weight(1f))
-                                        Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                                     }
                                 }
                                 if (state.audioSyncApplied) {
@@ -1266,9 +1310,10 @@ internal fun NativePlayerScreen(
                         }
 
                         Text("SUBTITLES", color = AliflixAccentSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        val embeddedTextSelected = player?.currentTracks?.groups?.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected } == true
                         SheetOption(
                             "Off",
-                            selected = player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true && state.activeSubtitleTrack == null
+                            selected = state.activeSubtitleTrack == null && (!embeddedTextSelected || player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true)
                         ) {
                             player?.let { it.trackSelectionParameters = it.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build() }
                             onSubtitleDisable()
@@ -1427,7 +1472,7 @@ internal fun NativePlayerScreen(
                         if (!loadingTracks && subtitleTracks.isEmpty() && state.uploadedSubtitles.isEmpty()) {
                             Text("No subtitles", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
                         }
-                        var language by remember { mutableStateOf<String?>(null) }
+                        var language by remember(state.playbackSelection?.key) { mutableStateOf<String?>(null) }
                         val languages = remember(subtitleTracks) {
                             val first = listOf("EN", "AR", "DE")
                             subtitleTracks.distinctBy { it.languageName }.sortedWith(

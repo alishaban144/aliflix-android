@@ -103,16 +103,21 @@ internal object SerienstreamNativeCatalog {
     suspend fun resolve(selection: PlaybackSelection, positionMs: Long, excluded: Set<String>,
         preferredServer: String?, strict: Boolean, onServers: (List<String>) -> Unit,
         onServer: (String) -> Unit, audioLanguage: String? = null,
+        requireOriginalAudio: Boolean = false,
         validate: suspend (NativePlaybackRequest) -> Unit = {}): NativePlaybackRequest = withTimeout(45_000) {
         val links = links(selection)
         onServers(links.map { it.label })
+        val origLang = normalizedAudioLanguage(selection.media.originalLanguage)
         val preferredLanguage = audioLanguage ?: links.firstOrNull { it.label == preferredServer }?.language
-            ?: selection.media.originalLanguage.takeIf { it.isNotBlank() } ?: "en"
+            ?: origLang.takeIf { it.isNotBlank() && it != "und" } ?: "en"
         val available = links.filter { it.label !in excluded && (!strict || it.label == preferredServer) }
         require(available.isNotEmpty()) { "The selected Serienstream language or host is unavailable" }
-        val sameLanguage = available.filter { it.language.equals(preferredLanguage, true) }
+        val sameLanguage = available.filter { languageMatches(it.language, preferredLanguage) }
         // Try the original language's hosts first. Explicit audio choices never fall through to another language.
         if (audioLanguage != null) require(sameLanguage.isNotEmpty()) { "Selected audio is unavailable" }
+        if (requireOriginalAudio && audioLanguage == null && origLang.isNotBlank() && origLang != "und" && sameLanguage.isEmpty()) {
+            throw DirectAudioLanguageMismatchException(selection.source.identity, origLang)
+        }
         val candidates = (sameLanguage.ifEmpty { available }).sortedBy { if (it.label == preferredServer) 0 else 1 }
         suspend fun attempt(choices: List<SerienstreamLink>) = firstSuccessful(choices.map { link -> suspend {
             val request = resolveLink(selection, link, positionMs).copy(sourceAudioLanguage=link.language)
@@ -125,6 +130,10 @@ internal object SerienstreamNativeCatalog {
         catch (error:Exception) {
             currentCoroutineContext().ensureActive()
             val otherEditions=available.filter { it !in candidates }
+            if (requireOriginalAudio && audioLanguage == null && origLang.isNotBlank() && origLang != "und") {
+                if (otherEditions.isNotEmpty()) throw DirectAudioLanguageMismatchException(selection.source.identity, origLang)
+                throw error
+            }
             if(audioLanguage!=null || otherEditions.isEmpty()) throw error
             attempt(otherEditions)
         }

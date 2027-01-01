@@ -45,20 +45,27 @@ class AdaptiveHeaderHttpDataSource(
                 val length = candidate.open(attemptSpec)
                 activeUpstream = candidate
                 if (index > 0) {
-                    PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode)
+                    PlaybackNavigationPolicy.rememberStreamHeaderMode(url, mode, referer)
                     val finalUrl = candidate.uri?.toString().orEmpty()
                     if (finalUrl.isNotBlank() && finalUrl != url) {
-                        PlaybackNavigationPolicy.rememberStreamHeaderMode(finalUrl, mode)
+                        PlaybackNavigationPolicy.rememberStreamHeaderMode(finalUrl, mode, referer)
                     }
                 }
                 return length
             } catch (error: HttpDataSource.InvalidResponseCodeException) {
                 runCatching { candidate.close() }
-                val retryable = error.responseCode == 403 || error.responseCode == 429
-                if (!retryable || index == modes.lastIndex) {
-                    throw firstAuthOrRateError ?: error
+                val hasRetryAfter = error.headerFields.entries.any { (k, v) ->
+                    k.equals("Retry-After", ignoreCase = true) && v.any { it.isNotBlank() }
+                }
+                val retryable = error.responseCode == 403 || (error.responseCode == 429 && !hasRetryAfter)
+                if (!retryable) {
+                    // Never mask a downstream non-auth response (e.g., 502/503/504 after passing 403) with a stale 403.
+                    throw error
                 }
                 if (firstAuthOrRateError == null) firstAuthOrRateError = error
+                if (index == modes.lastIndex) {
+                    throw firstAuthOrRateError
+                }
             } catch (other: Throwable) {
                 runCatching { candidate.close() }
                 throw other

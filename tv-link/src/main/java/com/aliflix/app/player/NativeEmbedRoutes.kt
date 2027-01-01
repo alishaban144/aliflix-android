@@ -1,6 +1,6 @@
 package com.aliflix.app.player
 
-enum class EmbedFamily { ARROW, SEVEN, MOVIEPIRE }
+enum class EmbedFamily { ARROW, MOVIEPIRE }
 
 fun nativeEmbedRoutes(family: EmbedFamily, route: String, entryUrl: String?): List<Pair<String, String>> {
     if (family == EmbedFamily.ARROW) {
@@ -9,15 +9,6 @@ fun nativeEmbedRoutes(family: EmbedFamily, route: String, entryUrl: String?): Li
             "VidRift" to "https://embed.vidrift.net/embed/$route",
             "VidCine" to "https://player.vidcine.net/embed/$route",
             "VidLink" to "https://vidlink.pro/$route",
-            "Direct" to checkNotNull(entryUrl),
-        )
-    }
-    if (family == EmbedFamily.SEVEN) {
-        return listOf(
-            "Atlantic" to "https://atlantic.st/embed/$route",
-            "Cinezo" to "https://player.cinezo.live/embed/$route?autoplay=true",
-            "VidLink" to "https://vidlink.pro/$route",
-            "2Embed" to "https://www.2embed.stream/embed/$route",
             "Direct" to checkNotNull(entryUrl),
         )
     }

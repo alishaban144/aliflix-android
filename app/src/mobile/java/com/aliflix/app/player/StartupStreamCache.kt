@@ -6,8 +6,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -45,9 +45,12 @@ internal object StartupStreamCache {
     fun mediaFactory(context: Context, request: NativePlaybackRequest, adaptiveVideo: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         if (request.isLocalMedia) return DefaultDataSource.Factory(context)
         val config = NetworkPlaybackProfile.current(context)
-        val http = DefaultHttpDataSource.Factory().setUserAgent(request.userAgent)
-            .setConnectTimeoutMs(config.httpConnectTimeoutMs).setReadTimeoutMs(config.httpReadTimeoutMs)
-            .setAllowCrossProtocolRedirects(true)
+        val okClient = SharedCatalogueHttp.streamingClientWithTimeouts(
+            connectTimeoutMs = config.httpConnectTimeoutMs,
+            readTimeoutMs = config.httpReadTimeoutMs,
+        )
+        val http = OkHttpDataSource.Factory(okClient)
+            .setUserAgent(request.userAgent.ifBlank { DIRECT_BROWSER_UA })
             .setTransferListener(NetworkPlaybackProfile.transferListener())
         val adaptiveHttp = AdaptiveHeaderHttpDataSource.Factory(http) { request.referer }
         val scoped = ResolvingDataSource.Factory(adaptiveHttp) { spec ->
@@ -62,7 +65,7 @@ internal object StartupStreamCache {
             if (request.referer == CineJoyNativeCatalog.REFERER) CineJoyAudioPlaylistDataSource(source, request.url, fragments) else source
         }
         val upstream = factory(context, DefaultDataSource.Factory(context, playlists))
-        val isPunkflix = request.referer == PUNKFLIX_REFERER || request.url.contains("punkflix.net", ignoreCase = true)
+        val isPunkflix = needsPunkflixSubtitleSanitizer(request.url, request.referer)
         return androidx.media3.datasource.DataSource.Factory {
             val cached = CachedPlaylistDataSource(upstream.createDataSource(), InMemoryManifestCache.shared)
             val compat = HlsPlaylistCompatDataSource(cached)
@@ -154,7 +157,14 @@ internal object StartupStreamCache {
                         delay(50)
                     }
                 } catch (error: Exception) {
-                    if (com.aliflix.app.BuildConfig.DEBUG) android.util.Log.w("AliflixStartup", "${error.javaClass.simpleName}: state=${player.playbackState}, position=${player.currentPosition}, buffered=${player.bufferedPosition}, duration=${player.duration}, tracks=${player.currentTracks.groups.size}, error=${player.playerError?.errorCodeName}, url=${request.url.take(140)}, mime=${request.mimeType}, ref=${request.referer.take(80)}")
+                    if (com.aliflix.app.BuildConfig.DEBUG) {
+                        val details = "${error.javaClass.simpleName}: state=${player.playbackState}, position=${player.currentPosition}, buffered=${player.bufferedPosition}, duration=${player.duration}, tracks=${player.currentTracks.groups.size}, error=${player.playerError?.errorCodeName}, url=${request.url.take(140)}, mime=${request.mimeType}, ref=${request.referer.take(80)}"
+                        if (error is kotlinx.coroutines.CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) {
+                            android.util.Log.d("AliflixStartup", details)
+                        } else {
+                            android.util.Log.w("AliflixStartup", details)
+                        }
+                    }
                     throw error
                 } finally {
                     player.release()

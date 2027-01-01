@@ -3,7 +3,7 @@
 
 Checks pure-HTTP catalogues (Punkflix, VixSrc, Filmo, AniWorld, Serienstream,
 HiMovies, CineGo, Ramoflix, Miruro, CineJoy API) and WebView embed origins
-(Flixer, Atlantic, ArrowTV, 7Movies, Moviepire, Movy) concurrently across
+(Flixer, Atlantic, ArrowTV, Moviepire, Movy) concurrently across
 non-trivial movies, TV series, anime, and Indian titles.
 
 Never bypasses CAPTCHAs, Turnstile, proof-of-work gates, or anti-scraping blocks;
@@ -274,7 +274,15 @@ def probe_punkflix(t: ProbeTitle, timeout: float) -> ProbeResult:
                 timeout=timeout,
             )
             ms = int((time.monotonic() - t0) * 1000)
+            dur_val = mdur or dur_min
             status = "OK" if mcode in range(200, 300) and mnote == "hls ok" else "ERROR"
+            detail = mnote
+            if status == "OK" and t.runtime_min >= 15 and dur_val.endswith("m"):
+                actual_min = int(dur_val[:-1])
+                tol = max(3, int(t.runtime_min * 0.25))
+                if abs(actual_min - t.runtime_min) > tol:
+                    status = "WARN"
+                    detail = f"duration mismatch ({actual_min}m vs {t.runtime_min}m)"
             return ProbeResult(
                 "Punkflix",
                 t.title,
@@ -284,8 +292,8 @@ def probe_punkflix(t: ProbeTitle, timeout: float) -> ProbeResult:
                 ms,
                 audio=maudio or audio,
                 resolution=mres or res_hint,
-                duration_min=mdur or dur_min,
-                detail=mnote,
+                duration_min=dur_val,
+                detail=detail,
             )
         # Direct MP4/MOV range probe
         rcode, _, rhdrs, _ = http_fetch(
@@ -474,7 +482,9 @@ def probe_aniworld(t: ProbeTitle, timeout: float) -> ProbeResult:
         hrefs = list(dict.fromkeys(re.findall(r'href="(/anime/(?:stream/)?[^"/]+)"', text)))
         if not hrefs:
             return ProbeResult("AniWorld", t.title, t.kind, "MISS", code, ms, detail="no anime hits")
-        ep_url = f"{base}{hrefs[0]}/staffel-{t.season}/episode-{t.episode}"
+        want_slug = _slug(t.title.split(":")[0])
+        matched_href = next((h for h in hrefs if want_slug and want_slug in h.lower()), hrefs[0])
+        ep_url = f"{base}{matched_href}/staffel-{t.season}/episode-{t.episode}"
         ecode, efinal, _, eraw = http_fetch(ep_url, referer=final_url, ua=MOBILE_UA, accept="text/html,*/*", timeout=timeout)
         etext = eraw.decode("utf-8", errors="replace")
         ms = int((time.monotonic() - t0) * 1000)
@@ -499,22 +509,21 @@ def probe_miruro(t: ProbeTitle, timeout: float) -> ProbeResult:
         if code not in range(200, 300):
             return ProbeResult("Miruro", t.title, t.kind, "ERROR", code, ms, detail=f"sitemap HTTP {code}")
         xml = raw.decode("utf-8", errors="replace")
-        # Support English & Japanese romaji keywords (e.g. frieren / sousou-no-frieren)
+        # Miruro sitemap uses 32-character alphanumeric IDs: /info/<32-char-id>/<slug>
         tokens = [tok for tok in _slug(t.title.split(":")[0]).split("-") if len(tok) >= 4]
         found = None
         for tok in tokens or [_slug(t.title)]:
-            m = re.search(rf"/info/(\d+)/([^<\"']*{re.escape(tok)}[^<\"']*)", xml, re.I)
+            m = re.search(rf"/info/([A-Za-z0-9_-]{{32}})/([^<\"']*{re.escape(tok)}[^<\"']*)", xml, re.I)
             if m:
                 found = m
                 break
         if not found:
-            # Sitemap loaded cleanly even if romaji slug differs from English TMDB title
-            total_entries = xml.count("/info/")
+            total_entries = len(re.findall(r"/info/[A-Za-z0-9_-]{32}/", xml))
             return ProbeResult("Miruro", t.title, t.kind, "OK" if total_entries > 1000 else "MISS", code, ms, detail=f"sitemap alive ({total_entries} entries)")
         aid, slug = found.group(1), found.group(2).strip("/")
         icode, _, _, _ = http_fetch(f"{base}/info/{aid}/{slug}", referer=f"{base}/", timeout=timeout)
         ms = int((time.monotonic() - t0) * 1000)
-        return ProbeResult("Miruro", t.title, t.kind, "OK" if icode in range(200, 300) else "ERROR", icode, ms, detail=f"info/{aid}/{slug[:24]}")
+        return ProbeResult("Miruro", t.title, t.kind, "OK" if icode in range(200, 300) else "ERROR", icode, ms, detail=f"info/{aid[:8]}../{slug[:22]}")
     except Exception as exc:
         return ProbeResult("Miruro", t.title, t.kind, "ERROR", 0, int((time.monotonic() - t0) * 1000), detail=str(exc)[:80])
 
@@ -523,7 +532,7 @@ def probe_himovies(t: ProbeTitle, timeout: float) -> ProbeResult:
     t0 = time.monotonic()
     base = "https://himovies.bz"
     try:
-        q = urllib.parse.quote_plus(t.title.strip()).lower().replace("+", "-")
+        q = _slug(t.title) or urllib.parse.quote_plus(t.title.strip()).lower().replace("+", "-")
         code, _, _, raw = http_fetch(f"{base}/search/{q}", referer=base, ua=MOBILE_UA, accept="text/html,*/*", timeout=timeout)
         text = raw.decode("utf-8", errors="replace")
         ms = int((time.monotonic() - t0) * 1000)
@@ -532,19 +541,30 @@ def probe_himovies(t: ProbeTitle, timeout: float) -> ProbeResult:
         if code not in range(200, 300):
             return ProbeResult("HiMovies", t.title, t.kind, "ERROR", code, ms, detail=f"HTTP {code}")
         kind = "movie" if t.kind in ("movie", "indian") else "tv"
-        m = re.search(rf'href="(?:https://himovies\.bz)?(/{kind}/[^"]+-([A-Za-z0-9]{{3,40}}))"', text)
-        if not m:
-            return ProbeResult("HiMovies", t.title, t.kind, "MISS", code, ms, detail="no card match")
-        mid = m.group(2)
+        target_norm = _norm(t.title)
+        matched_href = ""
+        matched_id = ""
+        for card in re.findall(r'<div[^>]*class="[^"]*flw-item[^"]*"[^>]*>(.*?)</div>\s*</div>', text, re.S | re.I):
+            am = re.search(rf'href="(?:https://himovies\.bz)?(/{kind}/[^"]+-([A-Za-z0-9]{{3,40}}))"[^>]*>([^<]+)<', card, re.I)
+            if am and _norm(html.unescape(am.group(3))) == target_norm:
+                matched_href, matched_id = am.group(1), am.group(2)
+                break
+        if not matched_id:
+            for am in re.finditer(rf'href="(?:https://himovies\.bz)?(/{kind}/[^"]+-([A-Za-z0-9]{{3,40}}))"[^>]*title="([^"]+)"', text, re.I):
+                if _norm(html.unescape(am.group(3))) == target_norm:
+                    matched_href, matched_id = am.group(1), am.group(2)
+                    break
+        if not matched_id:
+            return ProbeResult("HiMovies", t.title, t.kind, "MISS", code, ms, detail="no exact title match")
         if kind == "movie":
-            scode, _, _, sraw = http_fetch(f"{base}/ajax/episode/list/{mid}", referer=f"{base}{m.group(1)}", ua=MOBILE_UA, timeout=timeout)
+            scode, _, _, sraw = http_fetch(f"{base}/ajax/episode/list/{matched_id}", referer=f"{base}{matched_href}", ua=MOBILE_UA, timeout=timeout)
             stxt = sraw.decode("utf-8", errors="replace")
             servers = re.findall(r'<a[^>]*class="[^"]*link-item[^"]*"[^>]*>(.*?)</a>', stxt, re.S | re.I)
             names = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", n)).strip() for n in servers]
             names = [n for n in names if n]
             ms = int((time.monotonic() - t0) * 1000)
             return ProbeResult("HiMovies", t.title, t.kind, "OK" if names else "MISS", scode, ms, detail=f"servers={','.join(names[:4])}")
-        return ProbeResult("HiMovies", t.title, t.kind, "OK", code, ms, detail=f"id={mid}")
+        return ProbeResult("HiMovies", t.title, t.kind, "OK", code, ms, detail=f"id={matched_id}")
     except Exception as exc:
         return ProbeResult("HiMovies", t.title, t.kind, "ERROR", 0, int((time.monotonic() - t0) * 1000), detail=str(exc)[:80])
 
@@ -562,10 +582,20 @@ def probe_cinego(t: ProbeTitle, timeout: float) -> ProbeResult:
         if code not in range(200, 300):
             return ProbeResult("CineGo", t.title, t.kind, "ERROR", code, ms, detail=f"HTTP {code}")
         kind = "movie" if t.kind in ("movie", "indian") else "series"
-        m = re.search(rf'href="(?:https://cinego\.ws)?(/{kind}/[^"]+)"', text)
-        if not m:
-            return ProbeResult("CineGo", t.title, t.kind, "MISS", code, ms, detail="no card match")
-        return ProbeResult("CineGo", t.title, t.kind, "OK", code, ms, detail=m.group(1)[:42])
+        target_norm = _norm(t.title)
+        matched_href = ""
+        for am in re.finditer(rf'href="(?:https://cinego\.ws)?(/{kind}/[^"]+)"[^>]*>([^<]+)<', text, re.I):
+            if _norm(html.unescape(am.group(2))) == target_norm:
+                matched_href = am.group(1)
+                break
+        if not matched_href:
+            for am in re.finditer(rf'href="(?:https://cinego\.ws)?(/{kind}/[^"]+)"[^>]*title="([^"]+)"', text, re.I):
+                if _norm(html.unescape(am.group(2))) == target_norm:
+                    matched_href = am.group(1)
+                    break
+        if not matched_href:
+            return ProbeResult("CineGo", t.title, t.kind, "MISS", code, ms, detail="no exact title match")
+        return ProbeResult("CineGo", t.title, t.kind, "OK", code, ms, detail=matched_href[:42])
     except Exception as exc:
         return ProbeResult("CineGo", t.title, t.kind, "ERROR", 0, int((time.monotonic() - t0) * 1000), detail=str(exc)[:80])
 
@@ -584,7 +614,17 @@ def probe_ramoflix(t: ProbeTitle, timeout: float) -> ProbeResult:
             return ProbeResult("Ramoflix", t.title, t.kind, "ERROR", code, ms, detail=f"HTTP {code}")
         hits = list(dict.fromkeys(re.findall(r'href="(https://ramoflix\.org/[a-z0-9][^"/?#]+/)"', text, re.I)))
         hits = [h for h in hits if not any(x in h for x in ("/category/", "/genre/", "/tag/", "/wp-", "/page/"))]
-        return ProbeResult("Ramoflix", t.title, t.kind, "OK" if hits else "MISS", code, ms, detail=f"search_hits={len(hits)}")
+        matched_page = ""
+        for hit in hits[:5]:
+            pcode, purl, _, praw = http_fetch(hit, referer=f"{base}/?s={q}", timeout=timeout)
+            if pcode not in range(200, 300):
+                continue
+            ptxt = praw.decode("utf-8", errors="replace")
+            if f'"{t.tmdb_id}"' in ptxt or f":{t.tmdb_id}" in ptxt:
+                matched_page = urllib.parse.urlparse(purl).path
+                break
+        ms = int((time.monotonic() - t0) * 1000)
+        return ProbeResult("Ramoflix", t.title, t.kind, "OK" if matched_page else "MISS", code, ms, detail=matched_page or f"0/{len(hits)} tmdb matches")
     except Exception as exc:
         return ProbeResult("Ramoflix", t.title, t.kind, "ERROR", 0, int((time.monotonic() - t0) * 1000), detail=str(exc)[:80])
 
@@ -646,7 +686,6 @@ def build_jobs(titles: list[ProbeTitle], timeout: float) -> list[tuple[str, Any]
         ("Flixer", f"https://flixer.gd/watch/{route}", "https://flixer.gd/"),
         ("Atlantic", f"https://atlantic.bz/embed/{route}", "https://atlantic.bz/"),
         ("ArrowTV", f"https://arrowtv.net/watch/{route}", "https://arrowtv.net/"),
-        ("7Movies", f"https://7movies.la/{route}/watch", "https://7movies.la/"),
         ("Moviepire", f"https://moviepire.ru/watch/{sample.tmdb_id}", "https://moviepire.ru/"),
         ("Movy", f"https://www.movy.sc/{route}?play=true", "https://www.movy.sc/"),
     ]:

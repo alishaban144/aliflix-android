@@ -101,19 +101,24 @@ internal suspend fun <T> discoverDownloadOptions(
     return DownloadDiscovery(options.values.toList(), true).also(onUpdate)
 }
 
-private val inspectionExecutor = java.util.concurrent.Executors.newFixedThreadPool(4) { task ->
+private val inspectionExecutor = java.util.concurrent.Executors.newFixedThreadPool(12) { task ->
     Thread(task, "download-inspection").apply { isDaemon = true }
 }
 
-/** Closing a blocked HTTP source makes cancellation independent of its read timeout. */
+/** Interrupting the worker cancels blocked OkHttp calls cleanly; closing stays on the owning thread. */
 internal suspend fun <T> inspectDownloadSource(source: androidx.media3.datasource.DataSource,
     read: () -> T): T = suspendCancellableCoroutine { continuation ->
     val future = inspectionExecutor.submit {
         if (continuation.isActive) {
-            val result = runCatching(read)
-            runCatching { source.close() }
-            continuation.resumeWith(result)
+            val result = try {
+                Result.success(read())
+            } catch (error: Throwable) {
+                Result.failure(error)
+            } finally {
+                runCatching { source.close() }
+            }
+            if (continuation.isActive) continuation.resumeWith(result)
         }
     }
-    continuation.invokeOnCancellation { future.cancel(true); runCatching { source.close() } }
+    continuation.invokeOnCancellation { future.cancel(true) }
 }

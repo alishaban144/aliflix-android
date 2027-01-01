@@ -28,13 +28,14 @@ internal object IndianPlaybackCatalogue {
         val hiMovies = selection.source.identity == MobilePlaybackProvider.HIMOVIES
         val base = selection.source.baseUrl.trimEnd('/')
         val query = URLEncoder.encode(selection.media.title.trim(), "UTF-8")
-        val url = if (hiMovies) "$base/search/${query.lowercase(Locale.ROOT).replace('+', '-')}"
+        val hiSlug = slugifyCatalogueTitle(selection.media.title).ifBlank { query.lowercase(Locale.ROOT).replace('+', '-') }
+        val url = if (hiMovies) "$base/search/$hiSlug"
             else "$base/search?keyword=$query"
         val search = page(url, base)
         val verified = findTitle(search, base, selection.media, hiMovies)
         val missingYear = if (verified == null) findTitle(search, base, selection.media, hiMovies, allowMissingYear = true) else null
-        val nearYear = if (verified == null && missingYear == null && selection.media.type == MediaType.MOVIE) {
-            findTitle(search, base, selection.media, hiMovies, maxYearDelta = 2)
+        val nearYear = if (verified == null && missingYear == null) {
+            findTitle(search, base, selection.media, hiMovies, maxYearDelta = if (selection.media.type == MediaType.MOVIE) 2 else 1)
         } else null
         val title = verified ?: missingYear ?: nearYear
             ?: throw ProviderItemUnavailable(selection.source.identity)

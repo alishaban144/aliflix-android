@@ -14,6 +14,7 @@ android {
 
 dependencies {
     implementation("androidx.media3:media3-datasource:1.11.0")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.0")
     implementation("androidx.media3:media3-exoplayer:1.11.0")
     implementation("androidx.media3:media3-exoplayer-hls:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

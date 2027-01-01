@@ -97,15 +97,19 @@ internal class CastStreamRelay(
 
     internal fun transformPlaylist(text: String, req: NativePlaybackRequest): String {
         val normalized = normalizeHlsMediaPlaylist(text)
-        val isPunkflix = req.referer == PUNKFLIX_REFERER || req.url.contains("punkflix.net", ignoreCase = true)
-        return if (isPunkflix) stripPunkflixBrokenSubtitles(normalized) else normalized
+        return if (needsPunkflixSubtitleSanitizer(req.url, req.referer)) stripPunkflixBrokenSubtitles(normalized) else normalized
     }
 
     internal fun rewritePlaylist(text: String, baseUrl: String): String = text.lineSequence().joinToString("\n") { line ->
         if (line.isBlank()) line
         else if (!line.startsWith("#")) register(URI(baseUrl).resolve(line.trim()).toString())
         else URI_ATTR_REGEX.replace(line) { match ->
-            "URI=\"${register(URI(baseUrl).resolve(match.groupValues[1]).toString())}\""
+            val rawUri = match.groupValues[1].trim()
+            if (rawUri.startsWith("data:", ignoreCase = true)) {
+                match.value
+            } else {
+                "URI=\"${register(URI(baseUrl).resolve(rawUri).toString())}\""
+            }
         }
     }
 
@@ -129,7 +133,7 @@ internal class CastStreamRelay(
                     connectTimeout = 15_000
                     readTimeout = 30_000
                     requestMethod = if (head) "HEAD" else "GET"
-                    setRequestProperty("User-Agent", req.userAgent)
+                    setRequestProperty("User-Agent", req.userAgent.ifBlank { DIRECT_BROWSER_UA })
                     PlaybackNavigationPolicy.streamRequestHeadersForMode(req.referer, mode).forEach { (k, v) ->
                         setRequestProperty(k, v)
                     }
@@ -138,7 +142,10 @@ internal class CastStreamRelay(
                     if (URI(url).host.equals(URI(req.url).host, ignoreCase = true) && req.cookie.isNotBlank()) {
                         setRequestProperty("Cookie", req.cookie)
                     }
-                    rangeHeader?.takeIf { RANGE_REGEX.matches(it) }?.let { setRequestProperty("Range", it) }
+                    val looksLikePlaylist = URI(url).rawPath.orEmpty().endsWith(".m3u8", ignoreCase = true)
+                    if (!looksLikePlaylist) {
+                        rangeHeader?.takeIf { RANGE_REGEX.matches(it) }?.let { setRequestProperty("Range", it) }
+                    }
                 }
                 val code = connection.responseCode
                 if (code !in REDIRECT_CODES) {
@@ -176,12 +183,14 @@ internal class CastStreamRelay(
             var lastResult: UpstreamResult? = null
             for ((index, mode) in modes.withIndex()) {
                 val res = openWithMode(req, urlToFetch, head, rangeHeader, mode, noCache)
-                if (res.statusCode !in setOf(403, 429) || index == modes.lastIndex) {
+                val hasRetryAfter = !res.connection.getHeaderField("Retry-After").isNullOrBlank()
+                val retryable = res.statusCode == 403 || (res.statusCode == 429 && !hasRetryAfter)
+                if (!retryable || index == modes.lastIndex) {
                     lastResult?.connection?.disconnect()
                     if (index > 0 && res.statusCode in 200..299) {
-                        PlaybackNavigationPolicy.rememberStreamHeaderMode(urlToFetch, mode)
+                        PlaybackNavigationPolicy.rememberStreamHeaderMode(urlToFetch, mode, req.referer)
                         if (res.finalUrl != urlToFetch) {
-                            PlaybackNavigationPolicy.rememberStreamHeaderMode(res.finalUrl, mode)
+                            PlaybackNavigationPolicy.rememberStreamHeaderMode(res.finalUrl, mode, req.referer)
                         }
                     }
                     return res
@@ -275,7 +284,17 @@ internal class CastStreamRelay(
 
         var reqForFetch = activeReq
         var targetUrl = upstream
+        val cachedManifest = if (!head) InMemoryManifestCache.shared.get(targetUrl) else null
+        if (cachedManifest != null) {
+            val cachedText = cachedManifest.bytes.toString(Charsets.UTF_8)
+            if (cachedText.trimStart().removePrefix("\uFEFF").startsWith("#EXTM3U")) {
+                val transformed = transformPlaylist(cachedText, reqForFetch)
+                send(output, 200, "application/vnd.apple.mpegurl", rewritePlaylist(transformed, cachedManifest.finalUrl).toByteArray())
+                return
+            }
+        }
         var result = openAdaptiveUpstream(reqForFetch, targetUrl, head, headers["range"])
+        var keepAliveReusable = false
         try {
             if (result.statusCode in setOf(401, 403, 410)) {
                 val refreshed = tryRefreshExpiredRequest(routeId)
@@ -307,8 +326,9 @@ internal class CastStreamRelay(
                 }
             }
 
-            if (!head && code == 200 && playlist) {
+            if (!head && code in setOf(200, 206) && playlist) {
                 val bytes = readBounded(response.inputStream, 2_097_152)
+                keepAliveReusable = true
                 val transformed = transformPlaylist(bytes.toString(Charsets.UTF_8), reqForFetch)
                 send(output, 200, "application/vnd.apple.mpegurl", rewritePlaylist(transformed, url).toByteArray())
             } else {
@@ -320,11 +340,14 @@ internal class CastStreamRelay(
                     append(corsHeaders)
                 }
                 output.write(responseHeaders.toByteArray(Charsets.US_ASCII))
-                if (!head) (if (code < 400) response.inputStream else response.errorStream)?.use { it.copyTo(output) }
+                if (!head) {
+                    (if (code < 400) response.inputStream else response.errorStream)?.use { it.copyTo(output) }
+                    keepAliveReusable = code in 200..299
+                }
                 output.flush()
             }
         } finally {
-            result.connection.disconnect()
+            if (!keepAliveReusable) result.connection.disconnect()
         }
     }
 

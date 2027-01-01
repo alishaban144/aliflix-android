@@ -282,36 +282,8 @@ internal fun miruroCataloguePayload(bytes: ByteArray, contentType: String): JSON
 private val miruroAnilistSameAsRegex = Regex("""anilist\.co/anime/([0-9]+)""")
 private val miruroSsrDataRegex = Regex("""__SSR_DATA__\s*=\s*"([^"]+)"""")
 
-internal fun miruroSitemapInfoPaths(xml: String): List<String> {
-    if (!xml.contains("/info/")) return emptyList()
-    val out = LinkedHashSet<String>()
-    var idx = 0
-    while (true) {
-        val start = xml.indexOf("/info/", idx)
-        if (start < 0) break
-        // Require Miruro host prefix or opening tag boundary just before `/info/`
-        val prefix = xml.substring((start - 24).coerceAtLeast(0), start)
-        if (prefix.contains("miruro.tv", ignoreCase = true)) {
-            var end = start + 6
-            while (end < xml.length) {
-                val ch = xml[end]
-                if (ch == '<' || ch == '"' || ch == '\'' || ch == '?' || ch == '#' || ch.isWhitespace()) break
-                end++
-            }
-            val candidate = xml.substring(start, end)
-            val afterInfo = candidate.removePrefix("/info/")
-            val id = afterInfo.substringBefore('/', "")
-            val slug = afterInfo.substringAfter('/', "")
-            if (id.length == 32 && slug.isNotEmpty() && id.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
-                out.add(candidate)
-            }
-            idx = end
-        } else {
-            idx = start + 6
-        }
-    }
-    return out.toList()
-}
+internal fun miruroSitemapInfoPaths(xml: String): List<String> =
+    sharedParseMiruroSitemapEntries(xml).map { (id, slug) -> "/info/$id/$slug" }
 
 private fun miruroSlug(value: String): String =
     Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFKD)

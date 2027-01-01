@@ -107,6 +107,32 @@ class DirectHttpStreamsTest {
         """.trimIndent()
         val clean = stripPunkflixBrokenSubtitles(master)
         assertFalse(clean.contains("SUBTITLES"))
+
+        // Non-English original with untagged "und" Punkflix audio must not claim original-audio match.
+        val undJson = """{"stream":{"original":"https://cdn.example/video.mp4"},"audio":[{"language":"und"}],"duration_ms":1584000}"""
+        val undDe = requireNotNull(parsePunkflixJson(undJson, "de"))
+        assertFalse(undDe.matchesOriginalAudio)
+        assertEquals("video/mp4", undDe.mimeType)
+        val undEn = requireNotNull(parsePunkflixJson(undJson, "en"))
+        assertTrue(undEn.matchesOriginalAudio)
+        assertEquals("video/mp4", undEn.mimeType)
+    }
+
+    @Test
+    fun vixSrcRewriterPromotesItalianOnMultiAudioAndHandlesMultipleGroups() {
+        val multiGroup = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low",NAME="English",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="eng",URI="https://vixsrc.to/a/low/en"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low",NAME="Italian",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="ita",URI="https://vixsrc.to/a/low/it"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="high",NAME="English",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="eng",URI="https://vixsrc.to/a/high/en"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="high",NAME="Italian",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="ita",URI="https://vixsrc.to/a/high/it"
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="high"
+            https://vixsrc.to/v/1080p
+        """.trimIndent()
+        val (rewrittenIt, matchedIt) = rewriteVixSrcMasterAudio(multiGroup, "it")
+        assertTrue(matchedIt)
+        assertEquals(2, Regex("""NAME="Italian",DEFAULT=YES,AUTOSELECT=YES""").findAll(rewrittenIt).count())
+        assertEquals(2, Regex("""NAME="English",DEFAULT=NO""").findAll(rewrittenIt).count())
     }
 
     @Test

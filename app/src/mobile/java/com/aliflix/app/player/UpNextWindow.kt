@@ -8,7 +8,7 @@ internal fun upNextWindowStart(durationMs: Long, segments: List<IntroSegment>): 
     // before the database end timestamp; that must not discard its valid start.
     // On full-length episodes (>= 2 min), reject corrupt crowdsourced outro markers
     // starting in the first half of the episode.
-    val minPlausibleStart = if (durationMs >= 120_000L) durationMs / 2 else 0L
+    val minPlausibleStart = if (durationMs >= 120_000L) durationMs * 3 / 4 else 0L
     val marker = segments.filter {
         it.kind == IntroSegmentKind.OUTRO &&
             it.startMs >= minPlausibleStart &&
