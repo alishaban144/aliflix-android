@@ -23,9 +23,20 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class DownloadQuality(val label: String, val height: Int, val bytes: Long, val estimated: Boolean,
-    val keys: List<StreamKey>, val audioGroupId: String? = null, val hasOriginalSubtitles: Boolean? = null,
-    val subtitleTracks: DownloadSubtitleTracks? = null) {
+internal data class DownloadQuality(
+    val label: String,
+    val height: Int,
+    val bytes: Long,
+    val estimated: Boolean,
+    val keys: List<StreamKey>,
+    val audioGroupId: String? = null,
+    val hasOriginalSubtitles: Boolean? = null,
+    val subtitleTracks: DownloadSubtitleTracks? = null,
+    val width: Int = 0,
+    val releaseInfo: VideoReleaseInfo? = null,
+    val bitrateBps: Long = 0L,
+    val containerLabel: String = "",
+) {
     val sizeLabel get() = if (bytes <= 0) "Size unknown" else (if (estimated) "≈ " else "") + downloadSize(bytes)
 }
 internal data class DownloadSubtitleTracks(
@@ -510,9 +521,182 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
             }
     }
     val requestedLanguage = canonicalSubtitleLanguageCode(language)
+    val forcedSubtitleRegex = Regex("(?i)\\b(forced|foreign[ ._-]*parts?|signs[ ._-]*only|songs[ ._-]*only)\\b")
+    fun androidx.media3.common.Format.isForcedSubtitle(): Boolean =
+        (selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+            forcedSubtitleRegex.containsMatchIn(label.orEmpty())
     fun List<androidx.media3.common.Format>.subtitleLanguages(): Set<String> = filter {
-        androidx.media3.common.MimeTypes.isText(it.sampleMimeType)
+        androidx.media3.common.MimeTypes.isText(it.sampleMimeType) && !it.isForcedSubtitle()
     }.map { canonicalSubtitleLanguageCode(it.language.orEmpty()) }.filter(String::isNotBlank).toSet()
+    val mediaTitle = selection.media.title.ifBlank { request.title }
+    val mediaYear = selection.media.year.take(4).toIntOrNull()
+    val mediaSeason = if (selection.media.type == MediaType.TV) selection.seasonNumber else null
+    val mediaEpisode = if (selection.media.type == MediaType.TV) selection.episodeNumber else null
+    val requestSeedRelease = VideoReleaseInspector.initialFromRequest(selection, request)
+    fun releaseFromFormats(
+        videoFormat: androidx.media3.common.Format?,
+        audioFormats: List<androidx.media3.common.Format>,
+        bytes: Long,
+        headerBytes: ByteArray?,
+        dispositionFileName: String = "",
+        isHls: Boolean = true,
+    ): VideoReleaseInfo? {
+        val width = videoFormat?.width?.coerceAtLeast(0) ?: 0
+        val height = videoFormat?.height?.coerceAtLeast(0) ?: 0
+        val resolution = VideoReleaseParser.resolutionFromDimensions(width, height)
+        var videoCodec = ""
+        var bitDepth = ""
+        var dynamicRange = ""
+        var audioCodec = ""
+        var audioChannels = ""
+        var audioObject = ""
+
+        val codecTokens = buildList {
+            videoFormat?.codecs?.split(',')?.forEach { add(it.trim().lowercase(java.util.Locale.ROOT)) }
+            audioFormats.forEach { af ->
+                af.codecs?.split(',')?.forEach { add(it.trim().lowercase(java.util.Locale.ROOT)) }
+            }
+        }
+        codecTokens.forEach { token ->
+            when {
+                token.startsWith("dvh1") || token.startsWith("dvhe") || token.startsWith("dav1") -> {
+                    dynamicRange = "DV"
+                    bitDepth = "10bit"
+                    if (videoCodec.isBlank()) videoCodec = if (token.startsWith("dav1")) "AV1" else "HEVC"
+                }
+                token.startsWith("hvc1") || token.startsWith("hev1") -> {
+                    if (videoCodec.isBlank()) videoCodec = "HEVC"
+                    val profile = token.split('.').getOrNull(1)?.toIntOrNull()
+                    if (profile == 2 || profile == 4) bitDepth = "10bit"
+                }
+                token.startsWith("avc1") -> {
+                    if (videoCodec.isBlank()) videoCodec = "H264"
+                    if (token.startsWith("avc1.6e")) bitDepth = "10bit"
+                }
+                token.startsWith("av01") -> {
+                    if (videoCodec.isBlank()) videoCodec = "AV1"
+                    val bits = token.split('.').getOrNull(2)?.filter(Char::isDigit)?.toIntOrNull()
+                    if (bits != null && bits >= 10) bitDepth = "${bits}bit"
+                }
+                token.startsWith("vp09") -> {
+                    if (videoCodec.isBlank()) videoCodec = "VP9"
+                    val profile = token.split('.').getOrNull(1)?.toIntOrNull()
+                    if (profile == 2 || profile == 3) bitDepth = "10bit"
+                }
+                token.startsWith("ec-3") || token.contains("ec3") -> audioCodec = "DD+"
+                token.startsWith("ac-3") -> if (audioCodec.isBlank()) audioCodec = "DD"
+                token.startsWith("dtsc") || token.startsWith("dtse") || token.startsWith("dtsh") || token.startsWith("dtsl") -> audioCodec = "DTS"
+                token.startsWith("mp4a") -> if (audioCodec.isBlank()) audioCodec = "AAC"
+                token.startsWith("opus") -> if (audioCodec.isBlank()) audioCodec = "Opus"
+                token.startsWith("flac") -> audioCodec = "FLAC"
+            }
+        }
+        videoFormat?.let { vf ->
+            val mime = vf.sampleMimeType.orEmpty().lowercase(java.util.Locale.ROOT)
+            if (videoCodec.isBlank()) {
+                videoCodec = when (mime) {
+                    MimeTypes.VIDEO_H265, MimeTypes.VIDEO_DOLBY_VISION -> "HEVC"
+                    MimeTypes.VIDEO_AV1 -> "AV1"
+                    MimeTypes.VIDEO_VP9 -> "VP9"
+                    MimeTypes.VIDEO_H264 -> "H264"
+                    else -> ""
+                }
+            }
+            if (vf.colorInfo?.lumaBitdepth == 10 && bitDepth.isBlank()) bitDepth = "10bit"
+            if (dynamicRange.isBlank()) {
+                dynamicRange = when {
+                    mime == MimeTypes.VIDEO_DOLBY_VISION -> { bitDepth = "10bit"; "DV" }
+                    vf.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> { if (bitDepth.isBlank()) bitDepth = "10bit"; "HDR10" }
+                    vf.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> { if (bitDepth.isBlank()) bitDepth = "10bit"; "HLG" }
+                    else -> ""
+                }
+            }
+        }
+        val primaryAudio = audioFormats.firstOrNull { (it.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0 }
+            ?: audioFormats.maxByOrNull { it.channelCount }
+        primaryAudio?.let { af ->
+            val mime = af.sampleMimeType.orEmpty().lowercase(java.util.Locale.ROOT)
+            val label = af.label.orEmpty()
+            if (audioCodec.isBlank()) {
+                audioCodec = when (mime) {
+                    MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_E_AC3 -> "DD+"
+                    MimeTypes.AUDIO_AC3 -> "DD"
+                    MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD -> "DTS"
+                    MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+                    MimeTypes.AUDIO_AAC -> "AAC"
+                    MimeTypes.AUDIO_OPUS -> "Opus"
+                    MimeTypes.AUDIO_FLAC -> "FLAC"
+                    else -> ""
+                }
+            }
+            if (mime == MimeTypes.AUDIO_E_AC3_JOC || label.contains("Atmos", ignoreCase = true)) {
+                audioObject = "Atmos"
+                if (audioCodec.isBlank() || audioCodec == "AAC") audioCodec = "DD+"
+            }
+            audioChannels = when {
+                af.channelCount >= 8 || label.contains("7.1") -> "7.1"
+                af.channelCount == 6 || label.contains("5.1") -> "5.1"
+                af.channelCount == 2 || label.contains("2.0") -> "2.0"
+                else -> ""
+            }
+        }
+        val fps = videoFormat?.frameRate?.takeIf { it > 1f }?.let {
+            String.format(java.util.Locale.ROOT, "%.3f", it).trimEnd('0').trimEnd('.')
+        }.orEmpty()
+        val formatInfo = VideoReleaseInfo(
+            title = mediaTitle,
+            year = mediaYear,
+            season = mediaSeason,
+            episode = mediaEpisode,
+            resolution = resolution,
+            bitDepth = bitDepth,
+            dynamicRange = dynamicRange,
+            sourceType = if (isHls && resolution.isNotBlank()) "WEB" else "",
+            sizeTag = VideoReleaseParser.formatSizeTag(bytes),
+            audioCodec = audioCodec,
+            audioChannels = audioChannels,
+            audioObjectTag = audioObject,
+            videoCodec = videoCodec,
+            frameRate = fps,
+            confidence = ReleaseConfidence.STREAM_DETECTED,
+            sourceSignal = if (isHls) "hls-variant" else "progressive-tracks",
+        ).takeIf { it.hasTechnicalSignals() }
+        val binInfo = headerBytes?.takeIf { it.size >= 16 }?.let {
+            VideoReleaseParser.parseBinaryStreamBytes(it, mediaTitle, mediaYear, mediaSeason, mediaEpisode)
+        }
+        val dispInfo = dispositionFileName.takeIf { VideoReleaseParser.looksInformativeReleaseName(it) }?.let {
+            VideoReleaseParser.parseReleaseString(
+                raw = it,
+                fallbackTitle = mediaTitle,
+                fallbackYear = mediaYear,
+                season = mediaSeason,
+                episode = mediaEpisode,
+                confidence = ReleaseConfidence.EXACT_SOURCE,
+                sourceSignal = "content-disposition",
+            )
+        }
+        val merged = VideoReleaseParser.mergeReleaseInfo(
+            VideoReleaseParser.mergeReleaseInfo(requestSeedRelease, dispInfo),
+            VideoReleaseParser.mergeReleaseInfo(binInfo, formatInfo),
+        )
+        // Always ensure each variant keeps its own resolution/size/videoCodec rather than inheriting another tier's.
+        return merged?.copy(
+            resolution = resolution.ifBlank { merged.resolution },
+            sizeTag = VideoReleaseParser.formatSizeTag(bytes).ifBlank { merged.sizeTag },
+        )
+    }
+    fun readHead(source: androidx.media3.datasource.DataSource, maxBytes: Int = 65_536): ByteArray {
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 16_384))
+        val buf = ByteArray(8_192)
+        var total = 0
+        while (total < maxBytes) {
+            val n = source.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
     suspend fun playlist(url: String): HlsPlaylist {
         val source = factory.createDataSource()
         val spec = DataSpec.Builder().setUri(Uri.parse(url)).setFlags(DataSpec.FLAG_ALLOW_GZIP).build()
@@ -557,35 +741,95 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
     fun List<androidx.media3.common.Format>.hasVideo() = any { it.height > 0 || MimeTypes.isVideo(it.sampleMimeType) }
     if (!request.mimeType.contains("mpegurl", true) && !request.url.substringBefore('?').endsWith(".m3u8")) {
         val source = factory.createDataSource()
-        val size = inspectDownloadSource(source) { source.open(DataSpec(Uri.parse(request.url))) }
+        val (size, headBytes, dispName) = inspectDownloadSource(source) {
+            val len = source.open(DataSpec(Uri.parse(request.url)))
+            val dispHeader = source.responseHeaders.entries
+                .firstOrNull { it.key.equals("Content-Disposition", ignoreCase = true) }
+                ?.value?.firstOrNull()
+            val urlName = runCatching {
+                java.net.URLDecoder.decode(java.net.URI(request.url).path?.substringAfterLast('/').orEmpty(), "UTF-8")
+            }.getOrDefault("")
+            val hint = VideoReleaseParser.parseContentDispositionFileName(dispHeader).ifBlank { urlName }
+            Triple(len, readHead(source, 65_536), hint)
+        }
         val tracks = originalTracks()
         require(tracks.none { it.drmInitData != null }) { "This video is protected." }
         require(tracks.hasVideo()) { "No downloadable video track." }
-        val height = tracks.maxOfOrNull { it.height }?.coerceAtLeast(0) ?: 0
+        val videoTrack = tracks.filter { it.height > 0 || MimeTypes.isVideo(it.sampleMimeType) }.maxByOrNull { it.height }
+        val audioFormats = tracks.filter { MimeTypes.isAudio(it.sampleMimeType) }
+        val rawWidth = videoTrack?.width?.coerceAtLeast(0) ?: 0
+        val rawHeight = videoTrack?.height?.coerceAtLeast(0) ?: 0
+        val stdHeight = VideoReleaseParser.standardResolutionHeight(rawWidth, rawHeight)
+        val resLabel = VideoReleaseParser.resolutionFromDimensions(rawWidth, rawHeight).ifBlank { "Original" }
         val subtitles = DownloadSubtitleTracks(tracks.subtitleLanguages())
-        return@withContext PreparedDownload(selection, request,
-            listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height, size.coerceAtLeast(0), false,
-                emptyList(), subtitleTracks = subtitles)), subtitles.contains(requestedLanguage))
+        val progAudioTracks = audioFormats.mapIndexed { idx, af ->
+            DownloadAudioTrack(
+                label = formatAudioTrackLabel(af.language, af.label),
+                language = af.language,
+                groupId = "mp4-audio",
+                index = idx,
+                original = selection.media.originalLanguage.isNotBlank() &&
+                    canonicalSubtitleLanguageCode(af.language.orEmpty()) == canonicalSubtitleLanguageCode(selection.media.originalLanguage),
+            )
+        }
+        val relInfo = releaseFromFormats(videoTrack, audioFormats, size.coerceAtLeast(0), headBytes, dispName, isHls = false)
+        return@withContext PreparedDownload(
+            selection = selection,
+            playback = request.copy(releaseInfoJson = relInfo?.toJson() ?: request.releaseInfoJson),
+            qualities = listOf(
+                DownloadQuality(
+                    label = resLabel,
+                    height = stdHeight,
+                    bytes = size.coerceAtLeast(0),
+                    estimated = false,
+                    keys = emptyList(),
+                    audioGroupId = if (progAudioTracks.size > 1) "mp4-audio" else null,
+                    subtitleTracks = subtitles,
+                    width = rawWidth,
+                    releaseInfo = relInfo,
+                    bitrateBps = videoTrack?.bitrate?.takeIf { it > 0 }?.toLong() ?: 0L,
+                    containerLabel = if (request.url.substringBefore('?').endsWith(".mkv", true)) "MKV" else "MP4",
+                ),
+            ),
+            hasOriginalSubtitles = subtitles.contains(requestedLanguage),
+            audioTracks = if (progAudioTracks.size > 1) progAudioTracks else emptyList(),
+        )
     }
+    data class SegmentProbe(val length: Long, val headerBytes: ByteArray)
     // A readable VOD segment can be usable even if HTTP did not report its length.
-    suspend fun probeSegment(media: HlsMediaPlaylist): Long? {
+    suspend fun probeSegment(media: HlsMediaPlaylist): SegmentProbe? {
         if (!media.hasEndTag || media.protectionSchemes != null || media.segments.isEmpty() ||
             "#EXT-X-I-FRAMES-ONLY" in media.tags) return null
         val segment = media.segments.first()
+        val initSeg = segment.initializationSegment
         val source = factory.createDataSource()
         return try {
-            inspectDownloadSource(source) {
+            val (length, segHead) = inspectDownloadSource(source) {
                 val uri = UriUtil.resolveToUri(media.baseUri, segment.url)
-                val length = source.open(DataSpec.Builder().setUri(uri).setPosition(segment.byteRangeOffset.coerceAtLeast(0))
+                val openLen = source.open(DataSpec.Builder().setUri(uri).setPosition(segment.byteRangeOffset.coerceAtLeast(0))
                     .setLength(segment.byteRangeLength.takeIf { it > 0 } ?: androidx.media3.common.C.LENGTH_UNSET.toLong()).build())
-                if (source.read(ByteArray(1), 0, 1) == 1) length else null
-            }
+                val head = readHead(source, 32_768)
+                if (head.isNotEmpty()) openLen to head else null
+            } ?: return null
+            val initHead = if (initSeg != null) {
+                val initSource = factory.createDataSource()
+                runCatching {
+                    inspectDownloadSource(initSource) {
+                        val initUri = UriUtil.resolveToUri(media.baseUri, initSeg.url)
+                        initSource.open(DataSpec.Builder().setUri(initUri).setPosition(initSeg.byteRangeOffset.coerceAtLeast(0))
+                            .setLength(initSeg.byteRangeLength.takeIf { it > 0 } ?: androidx.media3.common.C.LENGTH_UNSET.toLong()).build())
+                        readHead(initSource, 32_768)
+                    }
+                }.getOrDefault(ByteArray(0))
+            } else ByteArray(0)
+            val combined = if (initHead.isNotEmpty()) initHead + segHead else segHead
+            SegmentProbe(length, combined)
         } catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
     }
     when (val manifest = playlist(request.url)) {
         is HlsMultivariantPlaylist -> {
             require(manifest.variants.isNotEmpty()) { "No downloadable qualities found." }
-            suspend fun inspectRendition(url: String): Pair<HlsMediaPlaylist, Long>? {
+            suspend fun inspectRendition(url: String): Pair<HlsMediaPlaylist, SegmentProbe>? {
                 val media = try { playlist(url) as? HlsMediaPlaylist }
                     catch (_: Exception) { currentCoroutineContext().ensureActive(); null } ?: return null
                 return media to (probeSegment(media) ?: return null)
@@ -601,12 +845,14 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
             val renditions = (manifest.audios.mapNotNull { it.url } + videoVariants.map { it.value.url })
                 .distinct().associateWith { url -> async { inspectRendition(url.toString()) } }
             val audioTracks = manifest.audios.withIndex().map { (index, rendition) -> async {
-                val (media, firstLength) = rendition.url?.let { renditions.getValue(it).await() } ?: return@async null
+                val (media, segProbe) = rendition.url?.let { renditions.getValue(it).await() } ?: return@async null
                 DownloadAudioTrack(formatAudioTrackLabel(rendition.format.language, rendition.format.label),
-                    rendition.format.language, rendition.groupId, index, estimateSegments(media, firstLength),
+                    rendition.format.language, rendition.groupId, index, estimateSegments(media, segProbe.length),
                     original = selection.media.originalLanguage.isNotBlank() && canonicalSubtitleLanguageCode(rendition.format.language.orEmpty()) == canonicalSubtitleLanguageCode(selection.media.originalLanguage))
             } }.awaitAll().filterNotNull()
-            val embedded = manifest.muxedCaptionFormats.orEmpty().subtitleLanguages()
+            // Do not treat HLS muxedCaptionFormats (often empty CEA-608 declarations) as guaranteed
+            // full subtitles; only trust explicit non-forced #EXT-X-MEDIA:TYPE=SUBTITLES playlists.
+            val embedded = emptySet<String>()
             val videoRenditions = videoVariants.mapNotNull { (index, variant) ->
                 val rendition = renditions.getValue(variant.url).await() ?: return@mapNotNull null
                 if (!matchesTitleLength(rendition.first)) return@mapNotNull null
@@ -617,16 +863,17 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
                 .map { (index, rendition) -> async {
                 currentCoroutineContext().ensureActive()
                 val variant = manifest.variants[index]
-                val (mediaPlaylist, firstLength) = rendition
+                val (mediaPlaylist, segProbe) = rendition
                 val duration = mediaPlaylist.durationUs / 1_000_000.0
-                val audio = manifest.audios.withIndex().filter { it.value.groupId == variant.audioGroupId && audioTracks.any { track -> track.index == it.index } }
-                    .let { tracks -> tracks.firstOrNull { it.value.format.selectionFlags and 1 != 0 } ?: tracks.firstOrNull() }
+                val groupAudios = manifest.audios.withIndex().filter { it.value.groupId == variant.audioGroupId && audioTracks.any { track -> track.index == it.index } }
+                val audio = groupAudios.firstOrNull { it.value.format.selectionFlags and 1 != 0 } ?: groupAudios.firstOrNull()
                 if (variant.audioGroupId != null && audio == null && manifest.audios.any { it.groupId == variant.audioGroupId && it.url != null })
                     return@async null
                 val subtitles = DownloadSubtitleTracks(embedded, buildMap {
-                    manifest.subtitles.forEachIndexed { index, rendition ->
-                        val code = canonicalSubtitleLanguageCode(rendition.format.language.orEmpty())
-                        if (rendition.groupId == variant.subtitleGroupId && code.isNotBlank()) putIfAbsent(code, StreamKey(2, index))
+                    manifest.subtitles.forEachIndexed { subIndex, subRendition ->
+                        if (subRendition.format.isForcedSubtitle()) return@forEachIndexed
+                        val code = canonicalSubtitleLanguageCode(subRendition.format.language.orEmpty())
+                        if (subRendition.groupId == variant.subtitleGroupId && code.isNotBlank()) putIfAbsent(code, StreamKey(2, subIndex))
                     }
                 })
                 val keys = buildList {
@@ -635,31 +882,84 @@ private suspend fun inspectDownloadMedia(selection: PlaybackSelection, request: 
                     subtitles.playlists[requestedLanguage]?.let(::add)
                 }
                 val audioBytes = audio?.let { track -> audioTracks.first { it.index == track.index }.bytes }
-                val bitrate = variant.format.averageBitrate
+                val bitrate = variant.format.averageBitrate.takeIf { it > 0 } ?: variant.format.peakBitrate
                 val bytes = when {
                     mediaPlaylist.segments.all { it.byteRangeLength > 0 } &&
-                        (audioBytes == null || audioBytes > 0) -> estimateSegments(mediaPlaylist, firstLength) + (audioBytes ?: 0)
+                        (audioBytes == null || audioBytes > 0) -> estimateSegments(mediaPlaylist, segProbe.length) + (audioBytes ?: 0)
                     bitrate > 0 && duration > 0 -> (bitrate * duration / 8).toLong()
-                    audioBytes == null || audioBytes > 0 -> estimateSegments(mediaPlaylist, firstLength)
+                    audioBytes == null || audioBytes > 0 -> estimateSegments(mediaPlaylist, segProbe.length)
                         .takeIf { it > 0 }?.plus(audioBytes ?: 0) ?: 0
                     else -> 0
                 }
-                val height = variant.format.height.coerceAtLeast(0)
-                DownloadQuality(if (height > 0) "${height}p" else "Original", height, bytes, true, keys, variant.audioGroupId,
-                    subtitles.contains(requestedLanguage), subtitles)
+                val rawWidth = variant.format.width.coerceAtLeast(0)
+                val rawHeight = variant.format.height.coerceAtLeast(0)
+                val stdHeight = VideoReleaseParser.standardResolutionHeight(rawWidth, rawHeight)
+                val resLabel = VideoReleaseParser.resolutionFromDimensions(rawWidth, rawHeight).ifBlank { "Original" }
+                val relInfo = releaseFromFormats(
+                    videoFormat = variant.format,
+                    audioFormats = groupAudios.map { it.value.format },
+                    bytes = bytes,
+                    headerBytes = segProbe.headerBytes,
+                    isHls = true,
+                )
+                val effectiveBitrate = bitrate.takeIf { it > 0 }?.toLong()
+                    ?: if (bytes > 0 && duration > 30.0) (bytes * 8.0 / duration).toLong() else 0L
+                val container = if (mediaPlaylist.segments.firstOrNull()?.initializationSegment != null) "fMP4" else "TS"
+                DownloadQuality(
+                    label = resLabel,
+                    height = stdHeight,
+                    bytes = bytes,
+                    estimated = true,
+                    keys = keys,
+                    audioGroupId = variant.audioGroupId,
+                    hasOriginalSubtitles = subtitles.contains(requestedLanguage),
+                    subtitleTracks = subtitles,
+                    width = rawWidth,
+                    releaseInfo = relInfo,
+                    bitrateBps = effectiveBitrate,
+                    containerLabel = container,
+                )
             } }.awaitAll().filterNotNull().sortedByDescending { it.height }
             require(qualities.isNotEmpty()) { "No downloadable qualities found." }
             PreparedDownload(selection, request, qualities, qualities.any { it.hasOriginalSubtitles == true }, audioTracks = audioTracks)
         }
         is HlsMediaPlaylist -> {
             require(matchesTitleLength(manifest)) { "The video length doesn't match the selected title." }
-            val firstLength = requireNotNull(probeSegment(manifest)) { "No downloadable video found." }
+            val segProbe = requireNotNull(probeSegment(manifest)) { "No downloadable video found." }
             val tracks = withTimeoutOrNull(4_000) { originalTracks() }.orEmpty()
             require(tracks.isEmpty() || tracks.hasVideo()) { "No downloadable video track." }
-            val height = tracks.maxOfOrNull { it.height }?.coerceAtLeast(0) ?: 0
+            val videoTrack = tracks.filter { it.height > 0 || MimeTypes.isVideo(it.sampleMimeType) }.maxByOrNull { it.height }
+            val audioFormats = tracks.filter { MimeTypes.isAudio(it.sampleMimeType) }
+            val rawWidth = videoTrack?.width?.coerceAtLeast(0) ?: 0
+            val rawHeight = videoTrack?.height?.coerceAtLeast(0) ?: 0
+            val stdHeight = VideoReleaseParser.standardResolutionHeight(rawWidth, rawHeight)
+            val resLabel = VideoReleaseParser.resolutionFromDimensions(rawWidth, rawHeight).ifBlank { "Original" }
             val subtitles = DownloadSubtitleTracks(tracks.subtitleLanguages())
-            PreparedDownload(selection, request, listOf(DownloadQuality(if (height > 0) "${height}p" else "Original", height,
-                estimateSegments(manifest, firstLength), true, emptyList(), subtitleTracks = subtitles)), subtitles.contains(requestedLanguage))
+            val bytes = estimateSegments(manifest, segProbe.length)
+            val duration = manifest.durationUs / 1_000_000.0
+            val effectiveBitrate = videoTrack?.bitrate?.takeIf { it > 0 }?.toLong()
+                ?: if (bytes > 0 && duration > 30.0) (bytes * 8.0 / duration).toLong() else 0L
+            val relInfo = releaseFromFormats(videoTrack, audioFormats, bytes, segProbe.headerBytes, isHls = true)
+            val container = if (manifest.segments.firstOrNull()?.initializationSegment != null) "fMP4" else "TS"
+            PreparedDownload(
+                selection = selection,
+                playback = request.copy(releaseInfoJson = relInfo?.toJson() ?: request.releaseInfoJson),
+                qualities = listOf(
+                    DownloadQuality(
+                        label = resLabel,
+                        height = stdHeight,
+                        bytes = bytes,
+                        estimated = true,
+                        keys = emptyList(),
+                        subtitleTracks = subtitles,
+                        width = rawWidth,
+                        releaseInfo = relInfo,
+                        bitrateBps = effectiveBitrate,
+                        containerLabel = container,
+                    ),
+                ),
+                hasOriginalSubtitles = subtitles.contains(requestedLanguage),
+            )
         }
         else -> error("No downloadable video found.")
     }
@@ -686,49 +986,88 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     }
     val requestedLanguage = canonicalSubtitleLanguageCode(language)
     val originalSubtitles = quality.subtitleTracks?.contains(requestedLanguage) ?: (quality.hasOriginalSubtitles ?: hasOriginalSubtitles)
+    var resolvedRelease = buildDownloadReleaseInfo(selection, playback, quality, audioTracks, audioIndex)
+    val releaseHint = resolvedRelease?.displayReleaseName().orEmpty()
+        .ifBlank { playback.detectedReleaseName }
+        .ifBlank { selection.media.title }
+    val preferredFps = resolvedRelease?.frameRate?.toFloatOrNull()?.takeIf { it > 1f }
+    val expectedDurationSec = (nativeDurationRange(selection)?.let { (it.first + it.last) / 2.0 } ?: 0.0) / 1000.0
+    var matchedTrack: SubtitleTrack? = null
     var vtt = playback.subtitlesVtt.takeIf { playback.subtitleLanguage.isBlank() ||
         canonicalSubtitleLanguageCode(playback.subtitleLanguage) == requestedLanguage }.orEmpty()
     if (!originalSubtitles && vtt.isBlank() && language.isNotBlank()) {
         val sourceCaptions = playback.sourceCaptionTracks(selection.source.identity.displayName)
             .filter { canonicalSubtitleLanguageCode(it.languageCode) == requestedLanguage }
+            .filterNot(::isForcedOrPartialSubtitleTrack)
             .sortedBy { it.hearingImpaired }
         if (sourceCaptions.isNotEmpty()) {
             val repo = SubtitleRepository()
-            vtt = resolveDownloadSubtitleVtt(sourceCaptions, language, maxCandidates = 3, perCandidateTimeoutMs = 8_000L) { track ->
+            resolveDownloadSubtitleResult(sourceCaptions, language, maxCandidates = 3, perCandidateTimeoutMs = 8_000L, selection = selection, durationSeconds = expectedDurationSec) { track ->
                 repo.download(track, selection).getOrNull().orEmpty()
-            }.orEmpty()
+            }?.let { (resolvedVtt, track) ->
+                vtt = resolvedVtt
+                matchedTrack = track
+            }
         }
     }
     if (!originalSubtitles && vtt.isBlank() && selection.source.identity == MobilePlaybackProvider.FLIXER && language.isNotBlank()) {
-        val originals = FlixerSubtitleRepository.tracks(selection).filter { it.languageCode.equals(language, true) }.sortedBy { it.hearingImpaired }
+        val originals = FlixerSubtitleRepository.tracks(selection)
+            .filter { canonicalSubtitleLanguageCode(it.languageCode) == requestedLanguage }
+            .filterNot(::isForcedOrPartialSubtitleTrack)
+            .sortedBy { it.hearingImpaired }
         val repo = SubtitleRepository()
-        vtt = resolveDownloadSubtitleVtt(originals, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L) { track ->
+        resolveDownloadSubtitleResult(originals, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L, selection = selection, durationSeconds = expectedDurationSec) { track ->
             repo.download(track, selection).getOrNull().orEmpty()
-        }.orEmpty()
+        }?.let { (resolvedVtt, track) ->
+            vtt = resolvedVtt
+            matchedTrack = track
+        }
     }
     if (!originalSubtitles && vtt.isBlank() && language.isNotBlank()) {
         val repo = SubtitleRepository()
+        val isHls = playback.mimeType.contains("mpegurl", true) || playback.url.substringBefore('?').endsWith(".m3u8", true)
+        val fingerprint = if (!isHls) {
+            withTimeoutOrNull(3_000L) { subtitleVideoFingerprint(playback) }
+        } else null
         val tracks = try {
-            withTimeout(20_000) { repo.search(selection, language).getOrThrow() }
+            withTimeout(20_000) {
+                repo.search(selection, language, fingerprint = fingerprint, filenameHint = releaseHint).getOrThrow()
+            }
         } catch (error: Exception) {
             if (error is CancellationException && error !is TimeoutCancellationException) throw error
             emptyList()
         }
-        val candidates = mobileSubtitleCandidates(normalizeMobileSubtitleTracks(tracks), language,
-            selection.seasonNumber, selection.episodeNumber, selection.media.title)
-        vtt = resolveDownloadSubtitleVtt(candidates, language, maxCandidates = 5, perCandidateTimeoutMs = 12_000L) { track ->
+        val candidates = mobileSubtitleCandidates(
+            tracks = normalizeMobileSubtitleTracks(tracks),
+            language = language,
+            season = selection.seasonNumber,
+            episode = selection.episodeNumber,
+            releaseHint = releaseHint,
+            preferredFps = preferredFps,
+        )
+        resolveDownloadSubtitleResult(candidates, language, maxCandidates = 6, perCandidateTimeoutMs = 12_000L, selection = selection, durationSeconds = expectedDurationSec) { track ->
             repo.download(track, selection).getOrNull().orEmpty()
-        }.orEmpty()
+        }?.let { (resolvedVtt, track) ->
+            vtt = resolvedVtt
+            matchedTrack = track
+            if (track.hashMatched) {
+                resolvedRelease = VideoReleaseInspector.corroborateFromVerifiedSubtitle(resolvedRelease, selection, track)
+            }
+        }
         if (vtt.isBlank()) {
             val flixerFallback = runCatching {
                 FlixerSubtitleRepository.tracks(selection)
                     .filter { canonicalSubtitleLanguageCode(it.languageCode) == requestedLanguage }
+                    .filterNot(::isForcedOrPartialSubtitleTrack)
                     .sortedBy { it.hearingImpaired }
             }.getOrDefault(emptyList())
             if (flixerFallback.isNotEmpty()) {
-                vtt = resolveDownloadSubtitleVtt(flixerFallback, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L) { track ->
+                resolveDownloadSubtitleResult(flixerFallback, language, maxCandidates = 3, perCandidateTimeoutMs = 5_000L, selection = selection, durationSeconds = expectedDurationSec) { track ->
                     repo.download(track, selection).getOrNull().orEmpty()
-                }.orEmpty()
+                }?.let { (resolvedVtt, track) ->
+                    vtt = resolvedVtt
+                    matchedTrack = track
+                }
             }
         }
         if (vtt.isBlank()) {
@@ -738,9 +1077,18 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
     val chosenAudio = audioIndex?.takeIf { it >= 0 }?.let { idx ->
         audioTracksFor(quality).firstOrNull { it.index == idx }
     }
-    val saved = playback.copy(subtitlesVtt = if (language.isBlank()) "" else vtt, subtitleLanguage = language.lowercase(),
-        preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(), offlineDownloadId = playbackProgressKey(selection),
-        offlineAutoSubtitles = autoSubtitles, releaseInfoJson = buildDownloadReleaseInfo(selection, playback, quality, audioTracks, audioIndex)?.toJson() ?: playback.releaseInfoJson)
+    val subtitleLabel = matchedTrack?.releaseName?.takeIf { it.isNotBlank() }
+        ?: matchedTrack?.fileName?.takeIf { it.isNotBlank() }
+        ?: playback.subtitleLabel
+    val saved = playback.copy(
+        subtitlesVtt = if (language.isBlank()) "" else vtt,
+        subtitleLanguage = language.lowercase(),
+        subtitleLabel = if (language.isBlank()) "" else subtitleLabel,
+        preferEmbeddedSubtitles = originalSubtitles && language.isNotBlank(),
+        offlineDownloadId = playbackProgressKey(selection),
+        offlineAutoSubtitles = autoSubtitles,
+        releaseInfoJson = resolvedRelease?.toJson() ?: playback.releaseInfoJson,
+    )
     val size = estimatedDownloadQuality(quality, audioTracks, audioIndex)
     val keys = downloadStreamKeys(quality, audioTracks, audioIndex)
     val requestedKeys = when {
@@ -755,6 +1103,8 @@ internal suspend fun PreparedDownload.downloadRequest(quality: DownloadQuality, 
         .put("estimate", size.bytes)
         .put("sizeEstimated", size.estimated)
         .put("audioAll", audioIndex == -1)
+    if (server.isNotBlank()) metadataJson.put("server", server)
+    if (subtitleLabel.isNotBlank() && language.isNotBlank()) metadataJson.put("subtitleRelease", subtitleLabel)
     chosenAudio?.language?.takeIf { it.isNotBlank() }?.let { metadataJson.put("audioLang", it) }
     chosenAudio?.label?.takeIf { it.isNotBlank() }?.let { metadataJson.put("audioLabel", it) }
     return DownloadRequest.Builder(playbackProgressKey(selection), Uri.parse(playback.url))
@@ -769,13 +1119,16 @@ private fun buildDownloadReleaseInfo(
     audioTracks: List<DownloadAudioTrack>,
     audioIndex: Int?,
 ): VideoReleaseInfo? {
-    val seed = VideoReleaseInspector.initialFromRequest(selection, playback)
+    val seed = VideoReleaseParser.mergeReleaseInfo(
+        VideoReleaseInspector.initialFromRequest(selection, playback),
+        quality.releaseInfo,
+    )
     val media = selection.media
     val title = media.title.ifBlank { playback.title }
     val year = media.year.take(4).toIntOrNull()
     val season = if (media.type == MediaType.TV) selection.seasonNumber else null
     val episode = if (media.type == MediaType.TV) selection.episodeNumber else null
-    val res = if (quality.height > 0) VideoReleaseParser.resolutionFromDimensions(0, quality.height) else ""
+    val res = if (quality.height > 0 || quality.width > 0) VideoReleaseParser.resolutionFromDimensions(quality.width, quality.height) else ""
     val sizeTag = VideoReleaseParser.formatSizeTag(estimatedDownloadQuality(quality, audioTracks, audioIndex).bytes)
     val audioSpec = audioTracks.firstOrNull { it.index == audioIndex }?.label.orEmpty()
     val parsedAudio = if (audioSpec.isNotBlank()) {
@@ -798,13 +1151,16 @@ private fun buildDownloadReleaseInfo(
     return VideoReleaseParser.mergeReleaseInfo(seed, fromQuality)
 }
 
-internal suspend fun resolveDownloadSubtitleVtt(
+internal suspend fun resolveDownloadSubtitleResult(
     candidates: List<SubtitleTrack>,
     language: String,
     maxCandidates: Int = 5,
     perCandidateTimeoutMs: Long = 12_000L,
+    selection: PlaybackSelection? = null,
+    durationSeconds: Double = 0.0,
     download: suspend (SubtitleTrack) -> List<SubtitleCue>,
-): String? {
+): Pair<String, SubtitleTrack>? {
+    var fallback: Pair<String, SubtitleTrack>? = null
     for (candidate in candidates.take(maxCandidates)) {
         val cues = try {
             withTimeoutOrNull(perCandidateTimeoutMs) { download(candidate) }.orEmpty()
@@ -814,15 +1170,30 @@ internal suspend fun resolveDownloadSubtitleVtt(
             emptyList()
         }
         if (cues.isEmpty() || !subtitleLanguageIsPlausible(cues, language)) continue
-        return nativeSubtitlesVtt(
+        val vtt = nativeSubtitlesVtt(
             JSONArray().apply {
                 cues.forEach { put(JSONArray().put(it.startSeconds).put(it.endSeconds).put(it.text)) }
             }.toString(),
             0.0,
         )
+        if (selection != null && durationSeconds > 120.0 &&
+            !automaticCaptionCoversMovie(cues, selection, (durationSeconds * 1000.0).toLong())
+        ) {
+            if (fallback == null) fallback = vtt to candidate
+            continue
+        }
+        return vtt to candidate
     }
-    return null
+    return fallback
 }
+
+internal suspend fun resolveDownloadSubtitleVtt(
+    candidates: List<SubtitleTrack>,
+    language: String,
+    maxCandidates: Int = 5,
+    perCandidateTimeoutMs: Long = 12_000L,
+    download: suspend (SubtitleTrack) -> List<SubtitleCue>,
+): String? = resolveDownloadSubtitleResult(candidates, language, maxCandidates, perCandidateTimeoutMs, null, 0.0, download)?.first
 
 internal fun isDownloadAudioMismatch(error: Throwable): Boolean =
     error is DirectAudioLanguageMismatchException ||

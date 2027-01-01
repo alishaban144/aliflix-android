@@ -526,7 +526,7 @@ private suspend fun DownloadOption.pickerRequest(
                                 if (playbackProgressKey(value) in blocked) Text("In Downloads", color = AliflixContentSecondary, fontSize = 12.sp)
                                 else if (key in session.errors) Text("Unavailable", color = AliflixError, fontSize = 12.sp)
                                 else if (exceptions.any { it.first == key }) readyItems[key]?.let { alternative ->
-                                    Text("${alternative.sourceLabel} · ${alternative.quality.label}", color = AliflixContentSecondary, fontSize = 12.sp)
+                                    Text("${alternative.displayTagLine} · ${alternative.quality.label}", color = AliflixContentSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             if (exceptions.any { it.first == key }) {
@@ -557,10 +557,15 @@ private suspend fun DownloadOption.pickerRequest(
                                     optionId = available.id
                                     if (!active) chosenAudio = "Default"
                                 }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(available.quality.label, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                                    Text(available.sourceLabel, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall)
+                                    Text(available.displayTagLine, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    val exactName = available.exactReleaseName
+                                    if (exactName.isNotBlank()) {
+                                        Text(exactName, color = AliflixContentTertiary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
+                                Spacer(Modifier.width(10.dp))
                                 val sized = if (active) estimate(available.source, available.quality) else available.quality
                                 Text(sized.sizeLabel, color = AliflixContentSecondary, style = MaterialTheme.typography.labelSmall)
                                 Spacer(Modifier.width(12.dp))

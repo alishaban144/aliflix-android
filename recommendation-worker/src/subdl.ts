@@ -265,7 +265,8 @@ export function parseSubdlSearchDocument(
     const exactIdentity = expectedImdbId
       ? resultImdbId === expectedImdbId && (resultTmdbId === undefined || resultTmdbId === tmdbId)
       : resultTmdbId === tmdbId;
-    return exactIdentity && (!resultType || resultType === mediaType);
+    const typeMatches = !resultType || resultType === mediaType || (mediaType === 'tv' && resultType === 'series');
+    return exactIdentity && typeMatches;
   });
   if (!resultMatches) return [];
 
@@ -436,7 +437,7 @@ async function fetchOpenSubtitles(
   try {
     const path = mediaType === 'movie'
       ? `movie/${encodeURIComponent(imdbId)}.json`
-      : `series/${encodeURIComponent(imdbId)}:${season || 1}:${episode || 1}.json`;
+      : `series/${encodeURIComponent(imdbId)}:${season ?? 1}:${episode ?? 1}.json`;
     const extras = new URLSearchParams();
     if (videoHash && videoSize) { extras.set('videoHash', videoHash); extras.set('videoSize', String(videoSize)); }
     if (filename) extras.set('filename', filename);
@@ -460,11 +461,15 @@ async function fetchOpenSubtitles(
         code: rawLang.length <= 3 ? rawLang.toUpperCase() : rawLang.slice(0, 2).toUpperCase(),
         name: rawLang.toUpperCase(),
       };
-      const releaseName = (typeof item.movieReleaseName === 'string' && item.movieReleaseName.trim()) ||
-        (typeof item.subtitleFileName === 'string' && item.subtitleFileName.trim()) ||
-        'OpenSubtitles track';
+      const rawRelease = (typeof item.movieReleaseName === 'string' && item.movieReleaseName.trim()) ||
+        (typeof item.subtitleFileName === 'string' && item.subtitleFileName.trim()) || '';
+      const rawId = typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id).trim() : '';
+      const releaseName = rawRelease || (rawId ? `OpenSubtitles ${rawId}` : 'OpenSubtitles track');
       const fileName = (typeof item.subtitleFileName === 'string' && item.subtitleFileName.trim()) ||
         `${releaseName}.srt`;
+      const fpsVal = (typeof item.fps === 'string' || typeof item.fps === 'number') && String(item.fps).trim() && String(item.fps).trim() !== '0'
+        ? String(item.fps).trim()
+        : undefined;
       const downloadToken = encodeDownloadToken(rawUrl);
       if (!downloadToken) continue;
       tracks.push({
@@ -473,8 +478,9 @@ async function fetchOpenSubtitles(
         languageName: meta.name,
         releaseName,
         fileName,
-        hearingImpaired: false,
+        hearingImpaired: item.hearingImpaired === true || item.hi === true || item.hi === 1,
         format: 'srt',
+        ...(fpsVal ? { fps: fpsVal } : {}),
         downloadToken,
         ...(videoHash && (item.moviehash_match === true || item.moviehash === videoHash) ? { hashMatched: true } : {}),
       });

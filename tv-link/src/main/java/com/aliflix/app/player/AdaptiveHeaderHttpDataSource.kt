@@ -20,11 +20,12 @@ class AdaptiveHeaderHttpDataSource(
     private val refererProvider: () -> String,
 ) : DataSource {
     private var activeUpstream: DataSource? = null
-    private val listeners = mutableListOf<TransferListener>()
+    private val listeners = linkedSetOf<TransferListener>()
 
     override fun addTransferListener(transferListener: TransferListener) {
-        listeners.add(transferListener)
-        activeUpstream?.addTransferListener(transferListener)
+        if (listeners.add(transferListener)) {
+            activeUpstream?.addTransferListener(transferListener)
+        }
     }
 
     override fun open(dataSpec: DataSpec): Long {

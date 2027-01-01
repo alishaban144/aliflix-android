@@ -323,6 +323,18 @@ internal object CineJoyNativeCatalog {
                 // Do not make a single CDN probe a playback gate. Media3 owns media loading,
                 // retries and audio selection; a transient 502 must not erase resume progress.
                 val video = CineJoyHlsProbe.preferredVideos(manifest.video, lowQuality).firstOrNull()
+                val hlsRelease = VideoReleaseParser.parseHlsMasterManifest(
+                    manifest = body,
+                    preferredHeight = video?.height,
+                    title = selection.media.title,
+                    year = selection.media.year.take(4).toIntOrNull(),
+                    season = if (selection.media.type == MediaType.TV) selection.seasonNumber else null,
+                    episode = if (selection.media.type == MediaType.TV) selection.episodeNumber else null,
+                )
+                val audioLangs = extractHlsAudioLanguages(body)
+                val sourceAudio = (audioLangs.firstOrNull { languageMatches(it, selection.media.originalLanguage) }
+                    ?: audioLangs.firstOrNull())
+                    ?.let(::normalizedAudioLanguage).orEmpty()
                 val request = NativePlaybackRequest(
                     url = master,
                     mimeType = "application/x-mpegURL",
@@ -336,6 +348,8 @@ internal object CineJoyNativeCatalog {
                     preferredVideoWidth = video?.width ?: 0,
                     preferredVideoHeight = video?.height ?: 0,
                     sourceSubtitleOptions = entry.captions,
+                    sourceAudioLanguage = sourceAudio,
+                    releaseInfoJson = hlsRelease?.toJson().orEmpty(),
                 )
                 // A foreground/preload race must verify usable media before this server wins.
                 // Pinned recovery can still use the catalogue without a speculative gate.

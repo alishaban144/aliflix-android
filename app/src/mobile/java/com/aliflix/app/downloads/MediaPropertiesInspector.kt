@@ -95,7 +95,7 @@ internal object MediaPropertiesInspector {
         downloads: OfflineDownloads,
         saved: SavedDownload,
     ): MediaPropertiesModel = withContext(Dispatchers.IO) {
-        val streamProbe = runCatching { probeOfflineDownload(downloads.offlineFactory(), saved) }.getOrNull()
+        val streamProbe = runCatching { probeOfflineDownload(downloads.offlinePlaybackFactory(saved.playback), saved) }.getOrNull()
         initialOfflineProperties(saved).copy(
             probing = false,
             sections = assembleOfflineSections(saved, streamProbe),
@@ -277,7 +277,10 @@ internal object MediaPropertiesInspector {
                                 .mapNotNull { formatLangLabel(it.format.language, it.format.label) }
                         }.orEmpty()
                     }.distinct()
-                val subLangs = playlist.subtitles.mapNotNull { formatLangLabel(it.format.language, it.format.label) }.distinct()
+                val subKeys = saved.download.request.streamKeys.filter { it.groupIndex == 2 }
+                val subLangs = subKeys.mapNotNull {
+                    playlist.subtitles.getOrNull(it.streamIndex)?.let { r -> formatLangLabel(r.format.language, r.format.label) }
+                }.distinct()
                 val container = if (mediaPl?.segments?.firstOrNull()?.initializationSegment != null) "HLS · fMP4" else "HLS · MPEG-TS"
                 OfflineStreamProbe(
                     containerLabel = container,
@@ -408,6 +411,9 @@ internal object MediaPropertiesInspector {
         val providerName = sel.source.identity.displayName.ifBlank {
             runCatching { Uri.parse(saved.playback.referer).host.orEmpty() }.getOrDefault("")
         }
+        val sourceDisplay = saved.server.removePrefix("$providerName / ").removePrefix("$providerName · ").trim()
+            .takeUnless { it.isBlank() || it.equals(providerName, ignoreCase = true) }
+            ?.let { "$providerName · $it" } ?: providerName
         val container = probe?.containerLabel?.takeIf(String::isNotBlank)
             ?: if (saved.playback.mimeType.contains("mpegurl", true) || d.request.uri.toString().contains(".m3u8", true)) "HLS" else "MP4"
 
@@ -425,7 +431,7 @@ internal object MediaPropertiesInspector {
                 add(MediaPropertyRow("Episode", "S${sel.seasonNumber} E${sel.episodeNumber}"))
             }
             if (saved.quality.isNotBlank()) add(MediaPropertyRow("Quality", saved.quality))
-            if (providerName.isNotBlank()) add(MediaPropertyRow("Source", providerName))
+            if (sourceDisplay.isNotBlank()) add(MediaPropertyRow("Source", sourceDisplay))
             saved.releaseInfo?.let { rel ->
                 if (rel.sourceType.isNotBlank()) add(MediaPropertyRow("Release source", rel.sourceType))
                 if (rel.bitDepth.isNotBlank()) add(MediaPropertyRow("Bit depth", rel.bitDepth))
@@ -449,11 +455,17 @@ internal object MediaPropertiesInspector {
             val audioLabel = probe?.audioLanguages?.takeIf { it.isNotEmpty() }?.joinToString(", ")
                 ?: saved.playback.sourceAudioLanguage.takeIf(String::isNotBlank)?.let { formatLangLabel(it, "") }
             if (!audioLabel.isNullOrBlank()) add(MediaPropertyRow("Audio", audioLabel))
-            val subsCount = (probe?.subtitleLanguages?.size ?: 0) + if (saved.playback.subtitlesVtt.isNotBlank()) 1 else 0
-            if (subsCount > 0) {
-                val subDesc = probe?.subtitleLanguages?.takeIf { it.isNotEmpty() }?.joinToString(", ")
-                    ?: saved.playback.subtitleLabel.ifBlank { saved.playback.subtitleLanguage }
-                add(MediaPropertyRow("Subtitles", subDesc))
+            val subParts = buildList {
+                probe?.subtitleLanguages?.forEach { if (it.isNotBlank() && it !in this) add(it) }
+                if (saved.playback.subtitlesVtt.isNotBlank()) {
+                    val external = saved.playback.subtitleLabel.ifBlank {
+                        formatLangLabel(saved.playback.subtitleLanguage, "") ?: saved.playback.subtitleLanguage
+                    }
+                    if (external.isNotBlank() && external !in this) add(external)
+                }
+            }
+            if (subParts.isNotEmpty()) {
+                add(MediaPropertyRow("Subtitles", subParts.joinToString(" · "), selectable = saved.playback.subtitleLabel.isNotBlank()))
             }
         }
 

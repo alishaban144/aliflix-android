@@ -678,7 +678,9 @@ internal fun NativePlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!state.isLocalMedia) OutlinedButton(
+                        val isOfflineError = state.availableProviders.isEmpty() ||
+                            state.error.startsWith("Download unavailable", ignoreCase = true)
+                        if (!state.isLocalMedia && !isOfflineError) OutlinedButton(
                             onClick = {
                                 moreInitialSources = true
                                 moreVisible = true

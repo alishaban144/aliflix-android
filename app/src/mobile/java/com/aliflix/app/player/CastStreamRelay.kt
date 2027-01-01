@@ -128,13 +128,16 @@ internal class CastStreamRelay(
         try {
             for (redirect in 0..5) {
                 connection = URL(url).openConnection() as HttpURLConnection
+                val effectiveMode = if (PlaybackNavigationPolicy.omitsRefererForStreamUrl(url)) {
+                    StreamHeaderMode.NO_REFERER
+                } else mode
                 connection.apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
                     readTimeout = 30_000
                     requestMethod = if (head) "HEAD" else "GET"
                     setRequestProperty("User-Agent", req.userAgent.ifBlank { DIRECT_BROWSER_UA })
-                    PlaybackNavigationPolicy.streamRequestHeadersForMode(req.referer, mode).forEach { (k, v) ->
+                    PlaybackNavigationPolicy.streamRequestHeadersForMode(req.referer, effectiveMode).forEach { (k, v) ->
                         setRequestProperty(k, v)
                     }
                     setRequestProperty("Accept-Encoding", "identity")
@@ -158,8 +161,7 @@ internal class CastStreamRelay(
                 connection = null
                 url = next
             }
-            val finalConn = checkNotNull(connection)
-            return UpstreamResult(finalConn, url, finalConn.responseCode)
+            throw java.io.IOException("Too many redirects")
         } catch (error: Throwable) {
             connection?.disconnect()
             throw error

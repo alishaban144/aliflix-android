@@ -49,14 +49,33 @@ object FuzzyTranscriptAligner {
         "french" to "fr", "fr" to "fr", "fra" to "fr", "fre" to "fr",
         "spanish" to "es", "es" to "es", "spa" to "es",
         "italian" to "it", "it" to "it", "ita" to "it",
-        "portuguese" to "pt", "pt" to "pt", "por" to "pt",
+        "portuguese" to "pt", "pt" to "pt", "por" to "pt", "pob" to "pt",
         "japanese" to "ja", "ja" to "ja", "jpn" to "ja",
         "korean" to "ko", "ko" to "ko", "kor" to "ko",
         "russian" to "ru", "ru" to "ru", "rus" to "ru",
+        "ukrainian" to "uk", "uk" to "uk", "ukr" to "uk",
         "turkish" to "tr", "tr" to "tr", "tur" to "tr",
         "hindi" to "hi", "hi" to "hi", "hin" to "hi",
         "chinese" to "zh", "zh" to "zh", "zho" to "zh", "chi" to "zh",
+        "dutch" to "nl", "nl" to "nl", "nld" to "nl", "dut" to "nl",
+        "polish" to "pl", "pl" to "pl", "pol" to "pl",
+        "swedish" to "sv", "sv" to "sv", "swe" to "sv",
+        "danish" to "da", "da" to "da", "dan" to "da",
+        "norwegian" to "no", "no" to "no", "nor" to "no",
+        "finnish" to "fi", "fi" to "fi", "fin" to "fi",
+        "romanian" to "ro", "ro" to "ro", "ron" to "ro", "rum" to "ro",
+        "czech" to "cs", "cs" to "cs", "ces" to "cs", "cze" to "cs",
+        "hungarian" to "hu", "hu" to "hu", "hun" to "hu",
+        "greek" to "el", "el" to "el", "ell" to "el", "gre" to "el",
+        "hebrew" to "he", "he" to "he", "heb" to "he",
+        "persian" to "fa", "fa" to "fa", "fas" to "fa", "per" to "fa",
+        "indonesian" to "id", "id" to "id", "ind" to "id",
+        "thai" to "th", "th" to "th", "tha" to "th",
+        "vietnamese" to "vi", "vi" to "vi", "vie" to "vi",
     )
+
+    private fun isCjkChar(ch: Char): Boolean =
+        ch in '\u3040'..'\u30FF' || ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
 
     fun whisperLanguageToIso(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -72,7 +91,15 @@ object FuzzyTranscriptAligner {
             .lowercase()
         if (cleaned.isBlank()) return emptyList()
         return tokenRegex.findAll(cleaned).flatMap { match ->
-            expandAndNormalizeToken(match.value).asSequence()
+            val token = match.value
+            if (token.length >= 3 && token.any(::isCjkChar)) {
+                val cjk = token.filter(::isCjkChar)
+                if (cjk.length >= 2) {
+                    (0 until cjk.length - 1).asSequence().map { cjk.substring(it, it + 2) }
+                } else sequenceOf(cjk)
+            } else {
+                expandAndNormalizeToken(token).asSequence()
+            }
         }.filter { it.isNotEmpty() && it !in fillers }.toList()
     }
 
@@ -129,17 +156,29 @@ object FuzzyTranscriptAligner {
         word.replace("ae", "a").replace("oe", "o").replace("ue", "u")
 
     private fun stripArabicClitic(word: String): String {
-        if (word.length < 5) return word
-        for (prefix in arrayOf("وال", "فال", "بال", "كال")) {
-            if (word.startsWith(prefix) && word.length - prefix.length >= 3) return word.removePrefix(prefix)
+        if (word.length < 4) return word
+        var w = word
+        for (prefix in arrayOf("وال", "فال", "بال", "كال", "لل")) {
+            if (w.startsWith(prefix) && w.length - prefix.length >= 3) {
+                w = w.removePrefix(prefix)
+                break
+            }
         }
-        val first = word[0]
-        if (first in charArrayOf('و', 'ف', 'ب') && word.length >= 5) return word.substring(1)
-        return word
+        if (w == word && w.length >= 5 && w[0] in charArrayOf('و', 'ف', 'ب', 'ل')) {
+            w = w.substring(1)
+        }
+        for (suffix in arrayOf("ها", "هم", "كم", "نا", "هن")) {
+            if (w.endsWith(suffix) && w.length - suffix.length >= 3) {
+                w = w.removeSuffix(suffix)
+                break
+            }
+        }
+        return w
     }
 
     fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
         if (abs(a.length - b.length) > maxDist) return maxDist + 1
+        var prevPrev = IntArray(b.length + 1)
         var prev = IntArray(b.length + 1) { it }
         var curr = IntArray(b.length + 1)
         for (i in 1..a.length) {
@@ -150,15 +189,13 @@ object FuzzyTranscriptAligner {
                 val cost = if (ai == b[j - 1]) 0 else 1
                 var best = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
                 if (i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == b[j - 1]) {
-                    // Optimal string alignment transposition bonus handled via adjacent swap below if needed;
-                    // handled below with two-row history? Even simpler: keep len>=8 <=2 edit distance!
-                    best = min(best, prev[j - 1] + cost)
+                    best = min(best, prevPrev[j - 2] + 1)
                 }
                 curr[j] = best
                 if (best < rowMin) rowMin = best
             }
             if (rowMin > maxDist) return maxDist + 1
-            val tmp = prev; prev = curr; curr = tmp
+            val tmp = prevPrev; prevPrev = prev; prev = curr; curr = tmp
         }
         return prev[b.length]
     }
@@ -253,7 +290,8 @@ object FuzzyTranscriptAligner {
                 val w = toks[k]
                 val tMid = cue.startSeconds + dur * (k + 0.5) / m
                 val docFreq = df[w] ?: 1
-                val isContent = w.length >= 4 && w !in commonStopwords && docFreq.toDouble() / cueCount <= 0.35
+                val isContent = (w.length >= 4 || (w.length == 2 && w.any(::isCjkChar))) &&
+                    w !in commonStopwords && docFreq.toDouble() / cueCount <= 0.35
                 val rawIdf = ln((cueCount + 1.0) / (docFreq + 0.5))
                 val idf = (if (isContent) max(2.1, rawIdf) else min(1.3, rawIdf)).coerceIn(0.65, 5.5)
                 val sIdx = subStream.size
@@ -268,10 +306,19 @@ object FuzzyTranscriptAligner {
 
         for ((clipIdx, rawClip) in clips.withIndex()) {
             cancelled()
-            if (rawClip.size < 4) continue
+            if (rawClip.isEmpty()) continue
             val heard = rawClip.flatMap { hw ->
                 if (!hw.start.isFinite() || !hw.end.isFinite() || hw.end < hw.start) emptyList()
-                else normalizeTokens(hw.text).map { tok -> HeardTok(tok, hw.start, max(hw.start + 0.04, hw.end)) }
+                else {
+                    val toks = normalizeTokens(hw.text)
+                    val span = (hw.end - hw.start).coerceAtLeast(0.04)
+                    val m = toks.size.coerceAtLeast(1)
+                    toks.mapIndexed { k, tok ->
+                        val tStart = if (m == 1) hw.start else hw.start + span * k / m
+                        val tEnd = if (m == 1) max(hw.start + 0.04, hw.end) else hw.start + span * (k + 1) / m
+                        HeardTok(tok, tStart, max(tStart + 0.04, tEnd))
+                    }
+                }
             }.fold(mutableListOf<HeardTok>()) { acc, tok ->
                 if (acc.lastOrNull()?.let { it.word == tok.word && tok.start - it.start < 0.25 } != true) acc.add(tok)
                 acc
@@ -285,17 +332,22 @@ object FuzzyTranscriptAligner {
 
             for (hIdx in heard.indices) {
                 val hw = heard[hIdx]
-                exactIndex[hw.word]?.forEach { sIdx ->
+                val exactHits = exactIndex[hw.word]
+                exactHits?.forEach { sIdx ->
                     if (abs(hw.start - subStream[sIdx].start) <= maxOffsetSeconds) {
                         pairs.add(hIdx to sIdx)
                         pairSims.add(1.0)
                     }
                 }
-                if (hw.word.length >= 4 && (exactIndex[hw.word]?.isEmpty() != false)) {
+                // Also run fuzzy lookup when exact hits are absent or rare (<= 2) for longer content words
+                // so a Whisper homophone/proper-noun typo isn't blocked by one accidental word match elsewhere.
+                if (hw.word.length >= 4 && (exactHits.isNullOrEmpty() || (hw.word.length >= 5 && exactHits.size <= 2))) {
                     val similarWords = fuzzyCache.getOrPut(hw.word) {
                         vocabList.mapNotNull { v ->
-                            val s = tokenSimilarity(hw.word, v)
-                            if (s >= 0.78) v to s else null
+                            if (v == hw.word) null else {
+                                val s = tokenSimilarity(hw.word, v)
+                                if (s >= 0.78) v to s else null
+                            }
                         }
                     }
                     for ((vWord, sim) in similarWords) {

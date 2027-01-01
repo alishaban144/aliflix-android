@@ -31,30 +31,50 @@ internal fun subtitleVideoHash(size: Long, first: ByteArray, last: ByteArray): S
 internal suspend fun subtitleVideoFingerprint(request: NativePlaybackRequest): SubtitleVideoFingerprint? = withContext(Dispatchers.IO) {
     if (request.mimeType !in setOf("video/mp4", "video/x-matroska", "video/webm")) return@withContext null
     fun range(start: Long, end: Long): Pair<ByteArray, Long>? {
-        val connection = URL(request.url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 2000; connection.readTimeout = 2000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("Range", "bytes=$start-$end")
-            connection.setRequestProperty("Accept-Encoding", "identity")
-            connection.setRequestProperty("User-Agent", request.userAgent)
-            connection.setRequestProperty("Referer", request.referer)
-            if (request.cookie.isNotBlank()) connection.setRequestProperty("Cookie", request.cookie)
-            if (connection.responseCode != 206) return null
-            val match = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(connection.getHeaderField("Content-Range").orEmpty()) ?: return null
-            if (match.groupValues[1].toLong() != start || match.groupValues[2].toLong() != end) return null
-            val bytes = ByteArray(65536)
-            connection.inputStream.use { input ->
-                var count = 0
-                while (count < bytes.size) {
-                    val read = input.read(bytes, count, bytes.size - count)
-                    if (read < 0) return null
-                    count += read
+        val initialHost = runCatching { URI(request.url).host?.lowercase() }.getOrNull()
+        var currentUrl = request.url
+        for (hop in 0..4) {
+            val currentUri = runCatching { URI(currentUrl) }.getOrNull() ?: return null
+            val scheme = currentUri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return null
+            val connection = URL(currentUrl).openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = 2000; connection.readTimeout = 2000
+                connection.instanceFollowRedirects = false
+                connection.setRequestProperty("Range", "bytes=$start-$end")
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                if (request.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", request.userAgent)
+                PlaybackNavigationPolicy.streamRequestHeaders(currentUrl, request.referer).forEach { (k, v) ->
+                    connection.setRequestProperty(k, v)
                 }
-                if (input.read() != -1) return null
-            }
-            return bytes to match.groupValues[3].toLong()
-        } finally { connection.disconnect() }
+                val curHost = currentUri.host?.lowercase()
+                if (request.cookie.isNotBlank() && curHost != null && curHost == initialHost) {
+                    connection.setRequestProperty("Cookie", request.cookie)
+                }
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val loc = connection.getHeaderField("Location")?.trim().orEmpty()
+                    if (loc.isBlank() || hop == 4) return null
+                    currentUrl = currentUri.resolve(loc).toString()
+                    continue
+                }
+                if (code != 206) return null
+                val match = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(connection.getHeaderField("Content-Range").orEmpty()) ?: return null
+                if (match.groupValues[1].toLong() != start || match.groupValues[2].toLong() != end) return null
+                val bytes = ByteArray(65536)
+                connection.inputStream.use { input ->
+                    var count = 0
+                    while (count < bytes.size) {
+                        val read = input.read(bytes, count, bytes.size - count)
+                        if (read < 0) return null
+                        count += read
+                    }
+                    if (input.read() != -1) return null
+                }
+                return bytes to match.groupValues[3].toLong()
+            } finally { connection.disconnect() }
+        }
+        return null
     }
     try {
         val first = range(0, 65535) ?: return@withContext null

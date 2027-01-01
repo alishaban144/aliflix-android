@@ -161,7 +161,7 @@ internal object DownloadShareHelper {
                 val tempFile = File(sharedDirectory(context), "$targetName.${System.nanoTime()}.part")
                 try {
                     onProgress(0.02f)
-                    OfflineDownloadExporter.exportToMp4(downloads.offlineFactory(), saved, tempFile, onProgress)
+                    OfflineDownloadExporter.exportToMp4(downloads.offlinePlaybackFactory(saved.playback), saved, tempFile, onProgress)
                     if (targetFile.exists()) targetFile.delete()
                     check(tempFile.isFile && tempFile.length() > 0L && tempFile.renameTo(targetFile)) {
                         "Export failed"
@@ -228,6 +228,11 @@ internal object DownloadShareHelper {
 }
 
 private object OfflineDownloadExporter {
+    private data class Aes128Info(
+        val keyUri: Uri,
+        val iv: ByteArray,
+    )
+
     private data class SegmentSlice(
         val uri: Uri,
         val initUri: Uri?,
@@ -235,6 +240,8 @@ private object OfflineDownloadExporter {
         val initLength: Long,
         val offset: Long,
         val length: Long,
+        val initEncryption: Aes128Info? = null,
+        val encryption: Aes128Info? = null,
     )
 
     private data class StreamSpec(
@@ -312,12 +319,13 @@ private object OfflineDownloadExporter {
         val streams = resolveHlsStreams(factory, rootUri, streamKeys)
         check(streams.isNotEmpty() && streams.all { it.slices.isNotEmpty() }) { "Offline stream missing" }
 
+        val keyCache = HashMap<Uri, ByteArray>()
         // Probe segment 0 of each selected playlist to gather exact MediaFormat + initial PTS.
         val discoveredTracks = mutableListOf<TrackHeader>()
         val firstPtsByStream = LongArray(streams.size) { Long.MAX_VALUE }
         for ((streamIdx, stream) in streams.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val (tracks, firstPts) = probeStreamHeader(factory, streamIdx, stream)
+            val (tracks, firstPts) = probeStreamHeader(factory, streamIdx, stream, keyCache)
             discoveredTracks += tracks
             firstPtsByStream[streamIdx] = firstPts
         }
@@ -336,9 +344,18 @@ private object OfflineDownloadExporter {
         var muxerStarted = false
         try {
             val muxerTrackMap = HashMap<Pair<Int, Int>, Int>()
+            var addedAudioTracks = 0
             for (header in discoveredTracks) {
-                val trackIndex = muxer.addTrack(header.mediaFormat)
-                muxerTrackMap[header.streamIndex to header.extractorTrackId] = trackIndex
+                if (header.trackType == C.TRACK_TYPE_AUDIO && addedAudioTracks > 0) {
+                    runCatching { muxer.addTrack(header.mediaFormat) }.onSuccess { trackIndex ->
+                        muxerTrackMap[header.streamIndex to header.extractorTrackId] = trackIndex
+                        addedAudioTracks++
+                    }
+                } else {
+                    val trackIndex = muxer.addTrack(header.mediaFormat)
+                    muxerTrackMap[header.streamIndex to header.extractorTrackId] = trackIndex
+                    if (header.trackType == C.TRACK_TYPE_AUDIO) addedAudioTracks++
+                }
             }
             muxer.start()
             muxerStarted = true
@@ -382,23 +399,29 @@ private object OfflineDownloadExporter {
                     val segmentSpecs = buildList {
                         if (chunkExtractor == null && initUri != null) {
                             add(
-                                DataSpec.Builder()
-                                    .setUri(initUri)
-                                    .setPosition(slice.initOffset.coerceAtLeast(0L))
-                                    .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong())
-                                    .build(),
+                                CachedSegmentSpec(
+                                    dataSpec = DataSpec.Builder()
+                                        .setUri(initUri)
+                                        .setPosition(slice.initOffset.coerceAtLeast(0L))
+                                        .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong())
+                                        .build(),
+                                    encryption = slice.initEncryption,
+                                ),
                             )
                         }
                         add(
-                            DataSpec.Builder()
-                                .setUri(slice.uri)
-                                .setPosition(slice.offset.coerceAtLeast(0L))
-                                .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong())
-                                .build(),
+                            CachedSegmentSpec(
+                                dataSpec = DataSpec.Builder()
+                                    .setUri(slice.uri)
+                                    .setPosition(slice.offset.coerceAtLeast(0L))
+                                    .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong())
+                                    .build(),
+                                encryption = slice.encryption,
+                            ),
                         )
                     }
 
-                    val reader = SequentialCacheDataReader(factory, segmentSpecs)
+                    val reader = SequentialCacheDataReader(factory, segmentSpecs, keyCache)
                     try {
                         val input = DefaultExtractorInput(reader, 0L, C.LENGTH_UNSET.toLong())
                         val extractor = chunkExtractor ?: extractorFactory.createExtractor(
@@ -455,17 +478,21 @@ private object OfflineDownloadExporter {
                         slices = toSegmentSlices(videoPlaylist),
                     )
                 }
-                val audioKey = streamKeys.firstOrNull { it.groupIndex == 1 }
-                val audioRendition = when {
-                    audioKey != null -> rootPlaylist.audios.getOrNull(audioKey.streamIndex)
-                    variant.audioGroupId != null -> rootPlaylist.audios.firstOrNull {
-                        it.groupId == variant.audioGroupId && it.url != null && (it.format.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0
-                    } ?: rootPlaylist.audios.firstOrNull { it.groupId == variant.audioGroupId && it.url != null }
-                    else -> null
-                }
-                val audioUri = audioRendition?.url
-                if (audioUri != null && audioUri != variant.url) {
-                    val audioPlaylist = readPlaylist(factory, audioUri) as? HlsMediaPlaylist
+                val audioKeys = streamKeys.filter { it.groupIndex == 1 }
+                val audioRenditions = if (audioKeys.isNotEmpty()) {
+                    audioKeys.mapNotNull { rootPlaylist.audios.getOrNull(it.streamIndex) }
+                } else if (variant.audioGroupId != null) {
+                    listOfNotNull(
+                        rootPlaylist.audios.firstOrNull {
+                            it.groupId == variant.audioGroupId && it.url != null && (it.format.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0
+                        } ?: rootPlaylist.audios.firstOrNull { it.groupId == variant.audioGroupId && it.url != null },
+                    )
+                } else emptyList()
+                val addedAudioUris = mutableSetOf<Uri>()
+                for (audioRendition in audioRenditions) {
+                    val audioUri = audioRendition.url ?: continue
+                    if (audioUri == variant.url || !addedAudioUris.add(audioUri)) continue
+                    val audioPlaylist = runCatching { readPlaylist(factory, audioUri) as? HlsMediaPlaylist }.getOrNull()
                     if (audioPlaylist != null) {
                         result += StreamSpec(
                             playlistUri = audioUri,
@@ -496,10 +523,41 @@ private object OfflineDownloadExporter {
         }
     }
 
+    private fun parseEncryptionIv(rawIv: String?, sequenceNumber: Long): ByteArray {
+        val out = ByteArray(16)
+        val hex = rawIv?.trim()?.removePrefix("0x")?.removePrefix("0X").orEmpty()
+        if (hex.isNotBlank()) {
+            val padded = hex.padStart(32, '0').takeLast(32)
+            for (i in 0 until 16) {
+                out[i] = padded.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0
+            }
+            return out
+        }
+        var seq = sequenceNumber
+        for (i in 15 downTo 8) {
+            out[i] = (seq and 0xFFL).toByte()
+            seq = seq ushr 8
+        }
+        return out
+    }
+
     private fun toSegmentSlices(playlist: HlsMediaPlaylist): List<SegmentSlice> =
-        playlist.segments.map { seg ->
+        playlist.segments.mapIndexed { idx, seg ->
             val segUri = UriUtil.resolveToUri(playlist.baseUri, seg.url)
             val init = seg.initializationSegment
+            val seqNum = playlist.mediaSequence + idx.toLong()
+            val segEnc = seg.fullSegmentEncryptionKeyUri?.takeIf { it.isNotBlank() }?.let { keyUri ->
+                Aes128Info(
+                    keyUri = UriUtil.resolveToUri(playlist.baseUri, keyUri),
+                    iv = parseEncryptionIv(seg.encryptionIV, seqNum),
+                )
+            }
+            val initEnc = init?.fullSegmentEncryptionKeyUri?.takeIf { it.isNotBlank() }?.let { keyUri ->
+                Aes128Info(
+                    keyUri = UriUtil.resolveToUri(playlist.baseUri, keyUri),
+                    iv = parseEncryptionIv(init.encryptionIV, playlist.mediaSequence),
+                )
+            }
             SegmentSlice(
                 uri = segUri,
                 initUri = init?.let { UriUtil.resolveToUri(playlist.baseUri, it.url) },
@@ -507,6 +565,8 @@ private object OfflineDownloadExporter {
                 initLength = init?.byteRangeLength ?: C.LENGTH_UNSET.toLong(),
                 offset = seg.byteRangeOffset.coerceAtLeast(0L),
                 length = seg.byteRangeLength,
+                initEncryption = initEnc,
+                encryption = segEnc,
             )
         }
 
@@ -514,24 +574,31 @@ private object OfflineDownloadExporter {
         factory: DataSource.Factory,
         streamIdx: Int,
         stream: StreamSpec,
+        keyCache: MutableMap<Uri, ByteArray>,
     ): Pair<List<TrackHeader>, Long> {
         val slice = stream.slices.firstOrNull() ?: return emptyList<TrackHeader>() to Long.MAX_VALUE
         val specs = buildList {
             slice.initUri?.let {
                 add(
-                    DataSpec.Builder().setUri(it).setPosition(slice.initOffset.coerceAtLeast(0L))
-                        .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong()).build(),
+                    CachedSegmentSpec(
+                        dataSpec = DataSpec.Builder().setUri(it).setPosition(slice.initOffset.coerceAtLeast(0L))
+                            .setLength(if (slice.initLength > 0L) slice.initLength else C.LENGTH_UNSET.toLong()).build(),
+                        encryption = slice.initEncryption,
+                    ),
                 )
             }
             add(
-                DataSpec.Builder().setUri(slice.uri).setPosition(slice.offset.coerceAtLeast(0L))
-                    .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong()).build(),
+                CachedSegmentSpec(
+                    dataSpec = DataSpec.Builder().setUri(slice.uri).setPosition(slice.offset.coerceAtLeast(0L))
+                        .setLength(if (slice.length > 0L) slice.length else C.LENGTH_UNSET.toLong()).build(),
+                    encryption = slice.encryption,
+                ),
             )
         }
         val headers = LinkedHashMap<Int, TrackHeader>()
         var minPts = Long.MAX_VALUE
         var tracksEnded = false
-        val reader = SequentialCacheDataReader(factory, specs)
+        val reader = SequentialCacheDataReader(factory, specs, keyCache)
         try {
             val input = DefaultExtractorInput(reader, 0L, C.LENGTH_UNSET.toLong())
             val extractor = DefaultHlsExtractorFactory().createExtractor(
@@ -611,36 +678,74 @@ private object OfflineDownloadExporter {
         if (format.bitrate > 0) mf.setInteger(MediaFormat.KEY_BIT_RATE, format.bitrate)
         return mf
     }
-}
+    private data class CachedSegmentSpec(
+        val dataSpec: DataSpec,
+        val encryption: Aes128Info? = null,
+    )
 
-private class SequentialCacheDataReader(
-    private val factory: DataSource.Factory,
-    private val specs: List<DataSpec>,
-) : DataReader {
-    private var currentIndex = -1
-    private var activeSource: DataSource? = null
+    private class SequentialCacheDataReader(
+        private val factory: DataSource.Factory,
+        private val specs: List<CachedSegmentSpec>,
+        private val keyCache: MutableMap<Uri, ByteArray>,
+    ) : DataReader {
+        private var currentIndex = -1
+        private var activeSource: DataSource? = null
+        private var activeStream: java.io.InputStream? = null
 
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        while (true) {
-            if (activeSource == null) {
-                currentIndex++
-                if (currentIndex >= specs.size) return C.RESULT_END_OF_INPUT
-                val ds = factory.createDataSource()
-                ds.open(specs[currentIndex])
-                activeSource = ds
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            while (true) {
+                if (activeSource == null && activeStream == null) {
+                    currentIndex++
+                    if (currentIndex >= specs.size) return C.RESULT_END_OF_INPUT
+                    val spec = specs[currentIndex]
+                    val enc = spec.encryption
+                    if (enc != null) {
+                        val keyBytes = keyCache.getOrPut(enc.keyUri) {
+                            val keyDs = if ("data".equals(enc.keyUri.scheme, ignoreCase = true)) {
+                                androidx.media3.datasource.DataSchemeDataSource()
+                            } else {
+                                factory.createDataSource()
+                            }
+                            DataSourceInputStream(keyDs, DataSpec(enc.keyUri)).use { it.readBytes() }
+                        }
+                        val ds = factory.createDataSource()
+                        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                            init(
+                                javax.crypto.Cipher.DECRYPT_MODE,
+                                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                                javax.crypto.spec.IvParameterSpec(enc.iv),
+                            )
+                        }
+                        activeStream = javax.crypto.CipherInputStream(DataSourceInputStream(ds, spec.dataSpec), cipher)
+                    } else {
+                        val ds = factory.createDataSource()
+                        ds.open(spec.dataSpec)
+                        activeSource = ds
+                    }
+                }
+                val cipherStream = activeStream
+                if (cipherStream != null) {
+                    val n = cipherStream.read(buffer, offset, length)
+                    if (n >= 0) return n
+                    runCatching { cipherStream.close() }
+                    activeStream = null
+                    continue
+                }
+                val ds = activeSource!!
+                val n = ds.read(buffer, offset, length)
+                if (n != C.RESULT_END_OF_INPUT && n >= 0) return n
+                runCatching { ds.close() }
+                activeSource = null
             }
-            val ds = activeSource!!
-            val n = ds.read(buffer, offset, length)
-            if (n != C.RESULT_END_OF_INPUT && n >= 0) return n
-            runCatching { ds.close() }
+        }
+
+        fun close() {
+            activeStream?.let { runCatching { it.close() } }
+            activeStream = null
+            activeSource?.let { runCatching { it.close() } }
             activeSource = null
         }
-    }
-
-    fun close() {
-        activeSource?.let { runCatching { it.close() } }
-        activeSource = null
     }
 }
 

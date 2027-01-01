@@ -1537,7 +1537,10 @@ class TvActivity : ComponentActivity() {
             }
             ensureActive()
             if (winner == null) {
-                if (manualSwitch && !manualWrapped && providerCycle.canWrapAround(contentKey, rollbackStream?.first)) {
+                if (manualSwitch && !manualWrapped &&
+                    (providerCycle.canWrapAround(contentKey, rollbackStream?.first) ||
+                        (rollbackStream == null && excludedFamilies.isNotEmpty()))
+                ) {
                     val wrapExcluded = providerCycle.wrapAroundForManualSwitch(contentKey, rollbackStream?.first, rollbackStream?.second?.url.orEmpty())
                     android.util.Log.i("AliflixTV", "manual_switch_wrap excluded=$wrapExcluded pos=$resume")
                     startStandaloneMedia(

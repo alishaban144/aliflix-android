@@ -634,31 +634,51 @@ internal object VideoReleaseInspector {
     )
 
     private fun httpPeek(url: String, request: NativePlaybackRequest, maxBytes: Int): HttpPeekResult? = runCatching {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 2_000
-            connection.readTimeout = 2_500
-            connection.instanceFollowRedirects = true
-            connection.setRequestProperty("Range", "bytes=0-${maxBytes - 1}")
-            connection.setRequestProperty("Accept-Encoding", "identity")
-            if (request.userAgent.isNotBlank()) connection.setRequestProperty("User-Agent", request.userAgent)
-            if (request.referer.isNotBlank()) connection.setRequestProperty("Referer", request.referer)
-            if (request.cookie.isNotBlank() && URI(url).host == URI(request.url).host) {
-                connection.setRequestProperty("Cookie", request.cookie)
+        val client = SharedCatalogueHttp.clientWithTimeouts(
+            base = SharedCatalogueHttp.streamingClient,
+            connectTimeoutMs = 2_000,
+            readTimeoutMs = 2_500,
+        ).newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val initialHost = runCatching { URI(request.url).host?.lowercase(Locale.ROOT) }.getOrNull()
+        var currentUrl = url
+        for (hop in 0..4) {
+            val currentUri = runCatching { URI(currentUrl) }.getOrNull() ?: return@runCatching null
+            val scheme = currentUri.scheme?.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") return@runCatching null
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(currentUrl)
+                .header("Range", "bytes=0-${maxBytes - 1}")
+                .header("Accept-Encoding", "identity")
+            if (request.userAgent.isNotBlank()) reqBuilder.header("User-Agent", request.userAgent)
+            PlaybackNavigationPolicy.streamRequestHeaders(currentUrl, request.referer).forEach { (k, v) ->
+                reqBuilder.header(k, v)
             }
-            val code = connection.responseCode
-            if (code !in 200..299) return@runCatching null
-            val totalLength = connection.getHeaderField("Content-Range")
-                ?.substringAfter('/', "")
-                ?.trim()
-                ?.toLongOrNull()
-                ?: connection.contentLengthLong.takeIf { it > 0L && code == 200 }
-                ?: 0L
-            val bytes = connection.inputStream.use { readBoundedBytes(it, maxBytes) }
-            HttpPeekResult(bytes, connection.getHeaderField("Content-Disposition"), totalLength)
-        } finally {
-            connection.disconnect()
+            val curHost = currentUri.host?.lowercase(Locale.ROOT)
+            if (request.cookie.isNotBlank() && curHost != null && curHost == initialHost) {
+                reqBuilder.header("Cookie", request.cookie)
+            }
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                if (response.code in 300..399) {
+                    val loc = response.header("Location")?.trim().orEmpty()
+                    if (loc.isBlank() || hop == 4) return@runCatching null
+                    currentUrl = currentUri.resolve(loc).toString()
+                    return@use
+                }
+                if (response.code !in 200..299) return@runCatching null
+                val totalLength = response.header("Content-Range")
+                    ?.substringAfter('/', "")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?: response.header("Content-Length")?.trim()?.toLongOrNull()?.takeIf { it > 0L && response.code == 200 }
+                    ?: 0L
+                val bytes = response.body?.byteStream()?.use { readBoundedBytes(it, maxBytes) } ?: return@runCatching null
+                return@runCatching HttpPeekResult(bytes, response.header("Content-Disposition"), totalLength)
+            }
         }
+        null
     }.getOrNull()
 
     private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray {

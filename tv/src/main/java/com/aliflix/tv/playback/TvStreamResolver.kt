@@ -548,10 +548,12 @@ class TvStreamResolver(private val context: Activity) {
                     val hit = attemptOrNull {
                         withTimeoutOrNull(4_500L) { directCatalogs.resolvePunkflix(media, season, episode) }
                     }
-                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow, expectedDurationRangeMs = tvExpectedDurationRangeMs(media.runtimeMinutes))) {
+                    if (hit != null && preProbeStream(hit.stream, preferLowBitrate = preferLow)) {
                         val elapsed = SystemClock.elapsedRealtime() - started
-                        val expectedMin = media.runtimeMinutes.takeIf { it > 0 }
-                            ?: attemptOrNull { withTimeoutOrNull(800L) { metadata.await().runtimeMinutes } } ?: 0
+                        val expectedMin = if (media.type == TvMediaType.TV) 0 else {
+                            media.runtimeMinutes.takeIf { it > 0 }
+                                ?: attemptOrNull { withTimeoutOrNull(800L) { metadata.await().runtimeMinutes } } ?: 0
+                        }
                         val expectedRange = tvExpectedDurationRangeMs(expectedMin)
                         val durationMismatch = expectedRange != null && hit.durationMs > 0L && hit.durationMs !in expectedRange
                         if (durationMismatch) {
@@ -718,7 +720,7 @@ class TvStreamResolver(private val context: Activity) {
             }
             if (!isExcluded("Miruro")) {
                 launch(Dispatchers.IO) {
-                    val miruro = attemptOrNull { withTimeoutOrNull(7_000L) { directCatalogs.resolveMiruroEmbed(media, episode) } }
+                    val miruro = attemptOrNull { withTimeoutOrNull(7_000L) { directCatalogs.resolveMiruroEmbed(media, season, episode) } }
                     if (miruro != null && !isExcluded(miruro.label)) {
                         awaitWebViewSlotReady()
                         webGate.withPermit {

@@ -109,7 +109,7 @@ internal fun claimDetailPreload(selection: PlaybackSelection, explicitProvider: 
     val activity = LocalActivity.current as? ComponentActivity ?: return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val preferences = remember(activity) { com.aliflix.app.data.PlaybackProviderRepository(activity) }.preferences.collectAsState().value
-    val selection = remember(media.key, episode?.seasonNumber, episode?.number, preferences) {
+    val selection = remember(media.key, episode?.seasonNumber, episode?.number, episode?.runtime, episodes, preferences) {
         PlaybackSelection(media, episode?.seasonNumber, episode?.number, episode?.title, episodes, preferences.sourceFor(media))
     }
     LaunchedEffect(selection.key, selection.source, enabled, lifecycle) {

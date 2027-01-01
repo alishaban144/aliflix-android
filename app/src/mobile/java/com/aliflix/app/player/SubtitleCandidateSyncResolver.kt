@@ -65,6 +65,7 @@ internal object SubtitleCandidateSyncResolver {
                 clips = whisperClips,
                 currentPositionSeconds = positionSeconds,
                 requireWideClock = hasWideSpan && !allowLocalScene,
+                maxOffsetSeconds = 585.0,
                 cancelled = cancelled,
             )
             if (fuzzy != null && fuzzy.status == SyncStatus.SYNCED &&
@@ -146,8 +147,9 @@ internal object SubtitleCandidateSyncResolver {
             }
         }
 
-        // E. Acoustic Silero windows (either relaxed global or explicit local scene).
-        if (!sameLanguageAsSpoken && acousticWindows.isNotEmpty()) {
+        // E. Acoustic Silero windows (also covers same-language dubbed/paraphrased tracks
+        //    where lexical wording diverges from fan-translated subtitles).
+        if (acousticWindows.isNotEmpty()) {
             val acoustic = SubtitleAudioSyncEngine.align(
                 SyncRequest(
                     cues = cues,
@@ -241,11 +243,11 @@ internal object SubtitleCandidateSyncResolver {
                 val capacity = Semaphore(4)
                 fun enqueue(tracks: List<SubtitleTrack>, limit: Int) {
                     val filtered = tracks.filter { track ->
+                        val dedupKey = track.downloadToken.ifBlank { track.id }
                         canonicalSubtitleLanguageCode(track.languageCode) == canonicalCaption &&
-                            track.downloadToken != activeTrackToken &&
-                            !track.releaseName.contains("forced", ignoreCase = true) &&
-                            !track.fileName.contains("forced", ignoreCase = true) &&
-                            queued.add(track.downloadToken)
+                            (activeTrackToken.isNullOrBlank() || track.downloadToken != activeTrackToken) &&
+                            !isForcedOrPartialSubtitleTrack(track) &&
+                            queued.add(dedupKey)
                     }
                     // Prioritize distinct release editions (WEB-DL, WEBRip, BluRay, DVD, HDTV)
                     // so we test different episode cuts instead of duplicates of the same wrong rip.
@@ -273,7 +275,7 @@ internal object SubtitleCandidateSyncResolver {
                         } catch (_: Exception) {
                             emptyList()
                         }
-                        enqueue(fresh, if (fetchProviderCandidates == null) 8 else 4)
+                        enqueue(fresh, 8)
                     }
                 }
             }.buffer(12)
@@ -324,8 +326,13 @@ internal object SubtitleCandidateSyncResolver {
         }
         val candidate = bestSwitch
         if (candidate != null) {
-            val activeScore = if (activeGlobal?.correction?.regions?.isEmpty() == true && abs(activeGlobal.correction!!.rate - 1.0) < 0.0002) {
-                activeGlobal.score * 2.0 + 2.0 + (if (abs(activeGlobal.correction!!.offset) <= 2.0) 1.5 else 0.0)
+            val activeCorr = activeGlobal?.correction
+            val activeScore = if (activeCorr != null && activeCorr.regions.isEmpty() && abs(activeCorr.rate - 1.0) < 0.0002) {
+                activeGlobal.score * 2.0 +
+                    2.0 +
+                    (if (abs(activeCorr.offset) <= 2.0) 1.5 else 0.0) +
+                    0.8 +
+                    (if (activeGlobal.agreeingWindows >= 2) 0.6 else 0.0)
             } else -1.0
             if (bestRank > activeScore + 0.35) return candidate
         }
@@ -353,12 +360,13 @@ internal object SubtitleCandidateSyncResolver {
     private fun editionBucket(track: SubtitleTrack): String {
         val text = "${track.releaseName} ${track.fileName}".uppercase()
         return when {
-            Regex("\\b(AMZN|AMAZON|NF|NETFLIX|DSNP|DISNEY|HMAX|MAX|ATVP|HULU)\\b").containsMatchIn(text) -> "STREAM"
+            // Check HDTV/PDTV/DSR BEFORE MAX so "HDTV.ReEnc-Max" never masquerades as HBO Max.
+            Regex("\\b(HDTV|PDTV|DSR)\\b").containsMatchIn(text) -> "HDTV"
+            Regex("\\b(AMZN|AMAZON|NF|NETFLIX|DSNP|DISNEY|HMAX|HBOMAX|ATVP|HULU|PCOK|PMTP)\\b").containsMatchIn(text) -> "STREAM"
             Regex("\\bWEB[.\\-_ ]?DL\\b").containsMatchIn(text) -> "WEBDL"
             Regex("\\bWEB[.\\-_ ]?RIP\\b").containsMatchIn(text) -> "WEBRIP"
             Regex("\\b(BLURAY|BLU[.\\-_ ]?RAY|BDRIP|BRRIP)\\b").containsMatchIn(text) -> "BLURAY"
             Regex("\\b(DVD|DVDRIP)\\b").containsMatchIn(text) -> "DVD"
-            Regex("\\b(HDTV|PDTV|DSR)\\b").containsMatchIn(text) -> "HDTV"
             else -> "OTHER"
         }
     }

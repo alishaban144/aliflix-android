@@ -41,8 +41,33 @@ internal object MultilingualSubtitleAsrSync {
     private val ISO_639_2_TO_1 = mapOf(
         "ara" to "ar",
         "eng" to "en",
-        "deu" to "de",
-        "ger" to "de",
+        "deu" to "de", "ger" to "de",
+        "fra" to "fr", "fre" to "fr",
+        "spa" to "es",
+        "ita" to "it",
+        "por" to "pt", "pob" to "pt",
+        "jpn" to "ja",
+        "kor" to "ko",
+        "zho" to "zh", "chi" to "zh",
+        "rus" to "ru",
+        "ukr" to "uk",
+        "tur" to "tr",
+        "hin" to "hi",
+        "nld" to "nl", "dut" to "nl",
+        "pol" to "pl",
+        "swe" to "sv",
+        "dan" to "da",
+        "nor" to "no",
+        "fin" to "fi",
+        "ron" to "ro", "rum" to "ro",
+        "ces" to "cs", "cze" to "cs",
+        "hun" to "hu",
+        "ell" to "el", "gre" to "el",
+        "heb" to "he",
+        "fas" to "fa", "per" to "fa",
+        "ind" to "id",
+        "tha" to "th",
+        "vie" to "vi",
     )
 
     @Suppress("UNUSED_PARAMETER")
@@ -144,15 +169,36 @@ internal object MultilingualSubtitleAsrSync {
                     gate.withPermit {
                         currentCoroutineContext().ensureActive()
                         cancelled()
-                        val json = withTimeoutOrNull(9_500L) {
+                        val wavBytes = dialogueWav(clip, normalizeQuietAudio = true)
+                        var json = withTimeoutOrNull(9_500L) {
                             transcribeAudioTimingWav(
-                                wavBytes = dialogueWav(clip, normalizeQuietAudio = true),
+                                wavBytes = wavBytes,
                                 languageHint = hint,
                                 baseUrl = baseUrl,
                             )
                         }
+                        var workerWords = json?.let { parseGroqDialogue(it, clip) }.orEmpty()
+                        // If a manifest language hint produced zero words (common on mislabeled dubs),
+                        // retry once with Whisper auto-detection (no hint) before giving up on the clip.
+                        if (hint != null && json != null && workerWords.isEmpty()) {
+                            currentCoroutineContext().ensureActive()
+                            cancelled()
+                            val autoJson = withTimeoutOrNull(8_500L) {
+                                transcribeAudioTimingWav(
+                                    wavBytes = wavBytes,
+                                    languageHint = null,
+                                    baseUrl = baseUrl,
+                                )
+                            }
+                            if (autoJson != null) {
+                                val autoWords = parseGroqDialogue(autoJson, clip)
+                                if (autoWords.isNotEmpty()) {
+                                    json = autoJson
+                                    workerWords = autoWords
+                                }
+                            }
+                        }
                         val detected = FuzzyTranscriptAligner.whisperLanguageToIso(json?.optString("language")) ?: hint
-                        val workerWords = json?.let { parseGroqDialogue(it, clip) }.orEmpty()
                         // Only invoke on-device fallback when Worker ASR failed/timed out (json == null),
                         // serialized so Android's single SpeechRecognizer never throws ERROR_RECOGNIZER_BUSY (8).
                         val words = when {

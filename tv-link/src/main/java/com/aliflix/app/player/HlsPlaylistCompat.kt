@@ -84,7 +84,7 @@ fun normalizeHlsMediaPlaylist(playlist: String): String {
         }
     }
 
-    if (!changed) return playlist
+    if (!changed) return withoutBom
     val joined = out.joinToString("\n")
     return if (endsWithNewline && !joined.endsWith('\n')) "$joined\n" else joined
 }

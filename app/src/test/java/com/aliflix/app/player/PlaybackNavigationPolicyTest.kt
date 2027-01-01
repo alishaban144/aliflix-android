@@ -13,15 +13,11 @@ class PlaybackNavigationPolicyTest {
             "https://moviepire.ru/watch/66732?s=2&e=3",
             "https://arrowtv.net/watch/movie/1083381",
             "https://atlantic.bz/embed/movie/1083381",
-            "https://7movies.la/movie/27205/watch",
-            "https://67movies.nl/watch/movie/27205",
             "https://player.vidlove.cc/embed/tv/66732/2/3",
             "https://www.345movie.nl/watch/movie/27205",
             "https://345movie.nl/home",
             "https://456movie.nl/movie/watch/27205",
             "https://player.456movie.nl/tv/watch/66732",
-            "https://67movies.nl/watch/movie/27205",
-            "https://www.67movie.nl/watch",
             "https://player.videasy.to/tv/66732/2/3",
             "https://vidlink.pro/tv/66732/2/3",
             "https://111movies.net/tv/66732/2/3",
@@ -62,6 +58,8 @@ class PlaybackNavigationPolicyTest {
             "https://bcine.ru/movie/1083381",
             "https://doraby.com/movie/1083381",
             "https://anikuro.to/watch",
+            "https://7movies.la/movie/27205/watch",
+            "https://67movies.nl/watch/movie/27205",
         ).forEach { url ->
             assertFalse(url, PlaybackNavigationPolicy.isAllowedTopLevel(url))
         }

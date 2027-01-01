@@ -62,7 +62,6 @@ internal class NativeAudioSelection(
         val decodedNewAudio = evidence.second > 0 && (evidence.first != baseline.first || evidence.second > baseline.second)
         val decoderMatches = actual?.let { nativeAudioDecoderMatches(format, it) } == true
         val unlabeledNoConflict = actual != null &&
-            (format.language.isNullOrBlank() || format.language == "und") &&
             (actual.language.isNullOrBlank() || actual.language == "und") &&
             (format.label.isNullOrBlank() || actual.label.isNullOrBlank() || format.label == actual.label) &&
             (format.sampleMimeType == null || actual.sampleMimeType == null || format.sampleMimeType == actual.sampleMimeType) &&

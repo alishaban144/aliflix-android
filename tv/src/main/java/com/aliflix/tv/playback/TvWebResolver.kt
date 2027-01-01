@@ -101,7 +101,15 @@ internal class TvWebResolver(private val activity: Activity) {
         val parent = candidate.parentUrl
         val top = parent ?: candidate.embedUrl
         val topHost = runCatching { URI(top).host }.getOrNull()?.takeIf { !it.isNullOrBlank() } ?: return@withContext null
-        val allowed = setOf(topHost) + batch.mapNotNull { runCatching { URI(it.embedUrl).host }.getOrNull() }
+        val hosterRedirectHosts = if (
+            topHost.endsWith("aniworld.to", ignoreCase = true) ||
+            topHost.endsWith("serienstream.to", ignoreCase = true) ||
+            topHost.endsWith("s.to", ignoreCase = true)
+        ) setOf(
+            "voe.sx", "vidoza.net", "streamtape.com", "doodstream.com", "d000d.com",
+            "filemoon.sx", "vidmoly.to", "vidmoly.me", "loadx.ws", "luluvdo.com", "mixdrop.ag",
+        ) else emptySet()
+        val allowed = setOf(topHost) + hosterRedirectHosts + batch.mapNotNull { runCatching { URI(it.embedUrl).host }.getOrNull() }
         val origins = nativePlaybackOriginRules(topHost) + allowed.map { "https://$it" }
         val cookies = runCatching { CookieManager.getInstance() }.getOrNull()
         val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return@withContext null

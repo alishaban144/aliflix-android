@@ -124,26 +124,148 @@ private fun looksPersianOrUrdu(text: String): Boolean {
     return markerCount >= 3 || distinctiveWords >= 4
 }
 
-/** Reject explicitly wrong episodes, then rank matching release tokens without guessing offsets. */
+private val FORCED_OR_PARTIAL_SUBTITLE_REGEX = Regex(
+    "(?i)(?:^|[ ._\\[\\]()-])(?:forced|foreign[ ._-]*parts?|non[ ._-]*english|signs[ ._-]*only|songs[ ._-]*only|trailer|sample|cd[ ._-]?[12]|disc[ ._-]?[12]|part[ ._-]?[12](?:[ ._-]*of[ ._-]*2)?)(?:$|[ ._\\[\\]()-])",
+)
+
+private val STREAMING_SERVICE_REGEX = Regex(
+    "(?i)(?:^|[ ._\\[\\]()-])(nf|netflix|amzn|amazon|dsnp|disney|atvp|apple|hmax|max|hulu|pmtp|pcok|criterion|mubi)(?:$|[ ._\\[\\]()-])",
+)
+
+private fun sourceFamily(sourceType: String): String = when (sourceType.uppercase(java.util.Locale.ROOT)) {
+    "WEB-DL", "WEBRIP", "WEB" -> "WEB"
+    "BLURAY", "BDRIP", "BRRIP", "REMUX" -> "DISC"
+    "HDTV" -> "TV"
+    "DVDRIP", "HDRIP" -> "DVD"
+    else -> ""
+}
+
+private fun canonicalStreamingService(raw: String): String = when (raw.lowercase(java.util.Locale.ROOT)) {
+    "nf", "netflix" -> "nf"
+    "amzn", "amazon" -> "amzn"
+    "dsnp", "disney" -> "dsnp"
+    "atvp", "apple" -> "atvp"
+    "hmax", "max" -> "max"
+    else -> raw.lowercase(java.util.Locale.ROOT)
+}
+
+internal fun isForcedOrPartialSubtitleTrack(track: SubtitleTrack): Boolean =
+    FORCED_OR_PARTIAL_SUBTITLE_REGEX.containsMatchIn("${track.releaseName} ${track.fileName}")
+
+internal fun subtitleReleaseMatchScore(
+    track: SubtitleTrack,
+    releaseHint: String,
+    preferredFps: Float? = null,
+): Int {
+    val label = "${track.releaseName} ${track.fileName}"
+    var score = 0
+    if (isForcedOrPartialSubtitleTrack(track)) score -= 500
+
+    val hintClean = releaseHint.trim()
+    val hintInfo = hintClean.takeIf { it.isNotBlank() }?.let {
+        VideoReleaseParser.parseReleaseString(it, confidence = ReleaseConfidence.STREAM_DETECTED)
+    }
+    val trackInfo = VideoReleaseParser.parseReleaseString(label, confidence = ReleaseConfidence.STREAM_DETECTED)
+
+    if (hintInfo != null && trackInfo != null) {
+        if (hintInfo.releaseGroup.isNotBlank() && trackInfo.releaseGroup.isNotBlank() &&
+            hintInfo.releaseGroup.equals(trackInfo.releaseGroup, ignoreCase = true)
+        ) {
+            score += 45
+        }
+        val hintEd = hintInfo.edition.uppercase(java.util.Locale.ROOT)
+        val trackEd = trackInfo.edition.uppercase(java.util.Locale.ROOT)
+        when {
+            hintEd.isNotBlank() && trackEd.isNotBlank() && hintEd == trackEd -> score += 35
+            hintEd.isNotBlank() && trackEd.isNotBlank() && hintEd != trackEd -> score -= 40
+            hintEd.isBlank() && trackEd in setOf("EXTENDED", "DIRECTORS.CUT", "UNRATED", "IMAX") -> score -= 28
+        }
+        val hintSrc = hintInfo.sourceType.uppercase(java.util.Locale.ROOT)
+        val trackSrc = trackInfo.sourceType.uppercase(java.util.Locale.ROOT)
+        if (hintSrc.isNotBlank() && trackSrc.isNotBlank()) {
+            when {
+                hintSrc == trackSrc -> score += 25
+                sourceFamily(hintSrc).isNotBlank() && sourceFamily(hintSrc) == sourceFamily(trackSrc) -> score += 18
+                sourceFamily(hintSrc).isNotBlank() && sourceFamily(trackSrc).isNotBlank() -> score -= 12
+            }
+        }
+        if (hintInfo.videoCodec.isNotBlank() && trackInfo.videoCodec.isNotBlank()) {
+            val hHevc = hintInfo.videoCodec.contains("265", true) || hintInfo.videoCodec.contains("hevc", true)
+            val tHevc = trackInfo.videoCodec.contains("265", true) || trackInfo.videoCodec.contains("hevc", true)
+            val hAvc = hintInfo.videoCodec.contains("264", true) || hintInfo.videoCodec.contains("avc", true)
+            val tAvc = trackInfo.videoCodec.contains("264", true) || trackInfo.videoCodec.contains("avc", true)
+            if ((hHevc && tHevc) || (hAvc && tAvc)) score += 6
+        }
+        if (hintInfo.resolution.isNotBlank() && trackInfo.resolution.equals(hintInfo.resolution, ignoreCase = true)) {
+            score += 5
+        }
+    }
+
+    val hintServices = STREAMING_SERVICE_REGEX.findAll(hintClean).map { canonicalStreamingService(it.groupValues[1]) }.toSet()
+    if (hintServices.isNotEmpty()) {
+        val trackServices = STREAMING_SERVICE_REGEX.findAll(label).map { canonicalStreamingService(it.groupValues[1]) }.toSet()
+        if (hintServices.any { it in trackServices }) score += 14
+    }
+
+    val targetFps = preferredFps?.takeIf { it > 1f } ?: hintInfo?.frameRate?.toFloatOrNull()?.takeIf { it > 1f }
+    val trackFps = track.fps?.toFloatOrNull()?.takeIf { it > 1f }
+    if (targetFps != null && trackFps != null) {
+        val diff = kotlin.math.abs(targetFps - trackFps)
+        score += when {
+            diff <= 0.05f -> 20
+            diff <= 0.15f -> 6
+            (targetFps in 24.8f..25.2f) != (trackFps in 24.8f..25.2f) -> -25
+            else -> -8
+        }
+    }
+
+    if (hintClean.isNotBlank()) {
+        val hintTokens = hintClean.lowercase(java.util.Locale.ROOT).split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && it !in setOf("https", "http", "com", "m3u8", "mp4", "mkv", "video", "stream", "web") }
+            .toSet()
+        if (hintTokens.isNotEmpty()) {
+            val overlap = label.lowercase(java.util.Locale.ROOT).split(Regex("[^a-z0-9]+"))
+                .distinct().count { it in hintTokens }
+            score += (overlap * 3).coerceAtMost(24)
+        }
+    }
+
+    if (!track.hearingImpaired) score += 4
+    if (track.format.lowercase(java.util.Locale.ROOT) in setOf("srt", "vtt")) score += 2
+    return score
+}
+
+/** Reject explicitly wrong episodes, then rank by moviehash + weighted release/edition/FPS match. */
 internal fun mobileSubtitleCandidates(
-    tracks: List<SubtitleTrack>, language: String, season: Int?, episode: Int?, releaseHint: String = "",
+    tracks: List<SubtitleTrack>,
+    language: String,
+    season: Int?,
+    episode: Int?,
+    releaseHint: String = "",
+    preferredFps: Float? = null,
 ): List<SubtitleTrack> {
     val episodePattern = Regex("(?i)(?:s(\\d{1,2})[ ._-]*e(\\d{1,3})|(\\d{1,2})x(\\d{1,3}))")
-    val hint = releaseHint.lowercase().split(Regex("[^a-z0-9]+"))
-        .filter { it.length >= 3 && it !in setOf("https", "com", "m3u8", "mp4", "video", "stream") }.toSet()
-    fun score(track: SubtitleTrack) = (track.releaseName + " " + track.fileName).lowercase()
-        .split(Regex("[^a-z0-9]+" )).distinct().count { it in hint }
-    return tracks.filter { canonicalSubtitleLanguageCode(it.languageCode) == canonicalSubtitleLanguageCode(language) }
-        .filter { track -> canonicalSubtitleLanguageCode(language) != "AR" ||
-            !Regex("(?i)(?:^|[ ._\\[\\]()-])(?:persian|farsi|fas|per|urdu|fa|ur)(?:$|[ ._\\[\\]()-])")
-                .containsMatchIn("${track.languageName} ${track.fileName} ${track.releaseName}") }
+    val langCode = canonicalSubtitleLanguageCode(language)
+    val filtered = tracks.filter { canonicalSubtitleLanguageCode(it.languageCode) == langCode }
+        .filter { track ->
+            langCode != "AR" ||
+                !Regex("(?i)(?:^|[ ._\\[\\]()-])(?:persian|farsi|fas|per|urdu|fa|ur)(?:$|[ ._\\[\\]()-])")
+                    .containsMatchIn("${track.languageName} ${track.fileName} ${track.releaseName}")
+        }
         .filter { track ->
             val identity = episodePattern.find(track.fileName) ?: episodePattern.find(track.releaseName)
             season == null || episode == null || identity == null ||
                 (identity.groupValues[1].ifEmpty { identity.groupValues[3] }.toInt() == season &&
                     identity.groupValues[2].ifEmpty { identity.groupValues[4] }.toInt() == episode)
-        }.sortedWith(compareByDescending<SubtitleTrack> { it.hashMatched }.thenByDescending(::score).thenBy { it.hearingImpaired }
-            .thenBy { it.format.lowercase() !in setOf("srt", "vtt") })
+        }
+    val nonForced = filtered.filterNot(::isForcedOrPartialSubtitleTrack)
+    val pool = nonForced.ifEmpty { filtered }
+    return pool.sortedWith(
+        compareByDescending<SubtitleTrack> { it.hashMatched }
+            .thenByDescending { subtitleReleaseMatchScore(it, releaseHint, preferredFps) }
+            .thenBy { it.hearingImpaired }
+            .thenBy { it.format.lowercase(java.util.Locale.ROOT) !in setOf("srt", "vtt") },
+    )
 }
 
 internal fun normalizeMobileSubtitleTracks(tracks: List<SubtitleTrack>): List<SubtitleTrack> = tracks.map { track ->
@@ -151,10 +273,15 @@ internal fun normalizeMobileSubtitleTracks(tracks: List<SubtitleTrack>): List<Su
         if (raw in setOf("SUB", "UNKNOWN", "UND")) canonicalSubtitleLanguageCode(track.languageName) else raw
     }
     val namedCode = canonicalSubtitleLanguageCode(track.languageName)
-    val knownCodes = com.aliflix.app.model.SubtitleLanguage.entries.map { it.code }
-    val safeCode = if (code in knownCodes && namedCode in knownCodes && code != namedCode) "UND" else code
-    val name = com.aliflix.app.model.SubtitleLanguage.entries.firstOrNull { it.code == code }?.displayName
-        ?: java.util.Locale.forLanguageTag(code.lowercase()).getDisplayLanguage(java.util.Locale.ENGLISH).takeIf { it.isNotBlank() }
+    val knownCodes = com.aliflix.app.model.SubtitleLanguage.entries.map { it.code }.toSet()
+    val safeCode = when {
+        code in knownCodes && namedCode in knownCodes && code != namedCode -> "UND"
+        code in knownCodes -> code
+        namedCode in knownCodes -> namedCode
+        else -> code
+    }
+    val name = com.aliflix.app.model.SubtitleLanguage.entries.firstOrNull { it.code == safeCode }?.displayName
+        ?: java.util.Locale.forLanguageTag(safeCode.lowercase()).getDisplayLanguage(java.util.Locale.ENGLISH).takeIf { it.isNotBlank() }
         ?: track.languageName
     track.copy(languageCode = safeCode, languageName = if (safeCode == "UND") track.languageName else name)
 }.groupBy { it.downloadToken.ifBlank { it.id } }.values.map { copies -> copies.firstOrNull { it.hashMatched } ?: copies.first() }

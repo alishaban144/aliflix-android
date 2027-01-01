@@ -353,7 +353,7 @@ internal object MultiWindowAudioProbe {
         val mime = target.mimeType.takeIf { it.isNotBlank() }
         val factory: DataSource.Factory = when (kind) {
             ProbeSourceKind.LOCAL_URI -> DefaultDataSource.Factory(context)
-            ProbeSourceKind.OFFLINE_DOWNLOAD -> DefaultDataSource.Factory(context, OfflineDownloads.get(context).offlineFactory())
+            ProbeSourceKind.OFFLINE_DOWNLOAD -> DefaultDataSource.Factory(context, OfflineDownloads.get(context).offlinePlaybackFactory(request))
             ProbeSourceKind.COMPANION_AUDIO, ProbeSourceKind.ONLINE_STREAM -> StartupStreamCache.mediaFactory(context, target)
         }
         val item: MediaItem = when (kind) {
@@ -383,6 +383,11 @@ internal object MultiWindowAudioProbe {
     private fun extractUsableClip(rawPcm: PlayedDialoguePcm, evidence: List<SpeechWindow>): PlayedDialoguePcm? {
         dialogueRecoverySample(rawPcm, evidence)?.let { return it }
         if (rawPcm.frames.size < 200) return null
+        // When neural/VAD evidence IS present for this anchor and confirms virtually zero speech
+        // (e.g., loud orchestral score or credits), skip RMS fallback so we don't send pure music to Whisper.
+        if (evidence.isNotEmpty() && evidence.maxOf { w -> w.speech.maxOrNull() ?: 0.0 } < 0.12) {
+            return null
+        }
         val targetLen = minOf(800, rawPcm.frames.size)
         val step = 50
         var bestStart = 0
@@ -470,6 +475,8 @@ internal object MultiWindowAudioProbe {
         var latestDuration = knownDurationSeconds
         var currentFloor = 0.0
         var currentAnchorEnd = initialAnchors.first().endSeconds
+        var completedAnchors = 0
+        var plannedAnchors = initialAnchors.size
         try {
             withTimeout(budgetMs) {
                 withContext(Dispatchers.IO) { capture.awaitNeuralReady() }
@@ -524,6 +531,7 @@ internal object MultiWindowAudioProbe {
                 var silenceSkips = 0
                 var completed = 0
                 val totalPlanned = queue.size
+                plannedAnchors = totalPlanned
 
                 capture.reset()
                 selectedAudioReady.set(true)
@@ -584,6 +592,8 @@ internal object MultiWindowAudioProbe {
                     runInterruptible(Dispatchers.IO) { capture.awaitNeuralIdle(timeoutMs = 700L) }
                     val probedWindows = withContext(Dispatchers.Default) { capture.softSpeechWindows(minRunSeconds = 4.5) }
                     completed++
+                    completedAnchors = completed
+                    plannedAnchors = max(totalPlanned, completed + queue.size)
 
                     val anchorEvidence = probedWindows.filter { w ->
                         val wEnd = w.start + w.speech.size.toDouble() / SPEECH_HZ
@@ -633,8 +643,8 @@ internal object MultiWindowAudioProbe {
                 onProgress(
                     ProbeProgress(
                         windows = existingWindows + finalWindows,
-                        anchorsCompleted = 1,
-                        totalAnchors = 1,
+                        anchorsCompleted = completedAnchors,
+                        totalAnchors = max(plannedAnchors, completedAnchors.coerceAtLeast(1)),
                         mediaDurationSeconds = latestDuration,
                         pcmClips = collectedPcmClips.toList(),
                     )

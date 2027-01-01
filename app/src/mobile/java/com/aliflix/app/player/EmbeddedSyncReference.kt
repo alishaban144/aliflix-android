@@ -24,6 +24,7 @@ internal class EmbeddedSyncReference {
     @Synchronized fun reset() { tracks.clear(); complete = false; valid = true; epoch++ }
     @Synchronized fun token() = epoch
     @Synchronized fun invalidate(token: Long) { if (token == epoch) { complete = false; valid = false } }
+    @Synchronized fun markIncomplete(token: Long) { if (token == epoch) { complete = false } }
     @Synchronized fun finish(token: Long) { if (token == epoch && valid) complete = true }
     @Synchronized fun add(token: Long, track: Int, cues: List<SubtitleCue>) {
         if (token != epoch || !valid) return
@@ -76,7 +77,7 @@ internal class ReferenceExtractorsFactory(private val reference: EmbeddedSyncRef
                 return result
             }
             override fun seek(position: Long, timeUs: Long) {
-                if (position != 0L || timeUs != 0L) reference.invalidate(token)
+                if (position != 0L || timeUs != 0L) reference.markIncomplete(token)
                 extractor.seek(position, timeUs)
             }
         }

@@ -20,6 +20,7 @@ data class SyncRequest(
     val allowLocalSceneFallback: Boolean = true,
     val requireWideSpan: Boolean = false,
     val verifyLargeOffset: Boolean = false,
+    val allowAcousticPiecewise: Boolean = false,
 )
 
 data class SyncResult(
@@ -201,6 +202,7 @@ object SubtitleAudioSyncEngine {
             shortClip = shortClip,
             requireWideSpan = request.requireWideSpan,
             holdout = holdout,
+            allowAcousticPiecewise = request.allowAcousticPiecewise,
             cancelled = cancelled,
         )
         if (globalResult.status == SyncStatus.SYNCED || globalResult.status == SyncStatus.AMBIGUOUS) {
@@ -260,6 +262,7 @@ object SubtitleAudioSyncEngine {
         shortClip: Boolean,
         requireWideSpan: Boolean,
         holdout: List<AnalyzedWindow>,
+        allowAcousticPiecewise: Boolean,
         cancelled: () -> Unit,
     ): SyncResult {
         val span = if (fitting.size >= 2) fitting.last().midSeconds - fitting.first().midSeconds else 0.0
@@ -272,6 +275,7 @@ object SubtitleAudioSyncEngine {
         var sawContradiction = false
         var bestSeenScore = 0.0
         var bestSeenPsr = 0.0
+        var bimodalAcousticCurves: List<CoarseCurve>? = null
 
         var rateIdx = 0
         while (rateIdx < candidateRates.size) {
@@ -296,6 +300,7 @@ object SubtitleAudioSyncEngine {
                 }
                 if (hasBimodalCutClusters(curves)) {
                     sawContradiction = true
+                    bimodalAcousticCurves = curves
                     rejections.add("contradiction:bimodal_cut")
                     continue
                 }
@@ -342,6 +347,37 @@ object SubtitleAudioSyncEngine {
         }
 
         if (acceptedModels.isEmpty()) {
+            // Acoustic ALASS-style piecewise commercial-break recovery when explicitly enabled
+            // (Layer 3 after candidate switching) and strong rate=1.0 peaks form >= 2 clean act-break clusters.
+            val cutCurves = if (allowAcousticPiecewise) bimodalAcousticCurves else null
+            if (cutCurves != null && holdout.isEmpty()) {
+                val anchors = cutCurves.filter { it.peakScore >= 0.45 && it.peakPsr >= 3.6 }.map { c ->
+                    val off = c.offsetOf(c.peakIdx)
+                    PiecewiseActBreakAligner.SyncAnchor(
+                        audioTime = c.window.midSeconds,
+                        subTime = c.window.midSeconds - off,
+                        weight = (c.peakScore * c.peakPsr * 4.0).coerceIn(6.0, 24.0),
+                        source = "acoustic_cut",
+                    )
+                }
+                val piecewise = PiecewiseActBreakAligner.solve(
+                    cues = rawCues,
+                    anchors = anchors,
+                    speechWindows = fitting.map { it.window },
+                )
+                if (piecewise != null) {
+                    return SyncResult(
+                        status = SyncStatus.SYNCED,
+                        correction = piecewise,
+                        reason = "acoustic_piecewise_act_breaks",
+                        windowsUsed = fitting.size + extra.size,
+                        agreeingWindows = anchors.size,
+                        score = piecewise.confidence,
+                        psr = cutCurves.maxOf { it.peakPsr },
+                        margin = 0.15,
+                    )
+                }
+            }
             val reason = if (sawContradiction) {
                 "contradiction:${rejections.distinct().take(4).joinToString(";")}"
             } else {
@@ -1173,7 +1209,7 @@ object SubtitleAudioSyncEngine {
             agreeing.maxOf { it.window.midSeconds } - agreeing.minOf { it.window.midSeconds }
         } else 0.0
         if (rate != 1.0) {
-            val minCaptionedDrift = if (abs(rate - 1.0) < 0.002) 1.0 else 1.8
+            val minCaptionedDrift = if (abs(rate - 1.0) < 0.002) 0.65 else 1.8
             if (agreeingSpan * abs(rate - 1.0) < minCaptionedDrift) {
                 onReject("insufficient_drift_span:$rate:${"%.2f".format(agreeingSpan)}")
                 return null

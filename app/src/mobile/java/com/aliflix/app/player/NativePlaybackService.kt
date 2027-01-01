@@ -104,8 +104,10 @@ class NativePlaybackService : MediaSessionService() {
             val match = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
                 (0 until group.length).map { group to it }
             }.firstOrNull { (group, index) ->
-                group.isTrackSupported(index) && !group.getTrackFormat(index).id.orEmpty().contains("aliflix-external") &&
-                    canonicalSubtitleLanguageCode(group.getTrackFormat(index).language.orEmpty()) == language.uppercase()
+                val format = group.getTrackFormat(index)
+                group.isTrackSupported(index) && !format.id.orEmpty().contains("aliflix-external") &&
+                    !isForcedEmbeddedTextFormat(format) &&
+                    canonicalSubtitleLanguageCode(format.language.orEmpty()) == language.uppercase()
             }
             if (match != null) {
                 embeddedSubtitlesActive = true
@@ -243,7 +245,10 @@ class NativePlaybackService : MediaSessionService() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory {
                 when {
                     request?.isLocalMedia == true -> DefaultDataSource.Factory(this).createDataSource()
-                    request?.offlineDownloadId?.isNotBlank() == true -> DefaultDataSource(this, com.aliflix.app.downloads.OfflineDownloads.get(this).offlineFactory().createDataSource())
+                    request?.offlineDownloadId?.isNotBlank() == true -> {
+                        val current = checkNotNull(request)
+                        DefaultDataSource(this, com.aliflix.app.downloads.OfflineDownloads.get(this).offlinePlaybackFactory(current).createDataSource())
+                    }
                     else -> {
                 val fragments = androidx.media3.datasource.DataSource.Factory {
                     val source = scopedHttp.createDataSource()
@@ -285,6 +290,7 @@ class NativePlaybackService : MediaSessionService() {
                 while (embeddedLanguageSample.size > 80) embeddedLanguageSample.removeFirst()
                 if (!subtitleLanguageIsPlausible(embeddedLanguageSample.toList(), request?.subtitleLanguage.orEmpty())) {
                     embeddedSubtitlesActive = false
+                    embeddedSubtitleRejectedRevision++
                     request = request?.copy(preferEmbeddedSubtitles = false)
                     localPlayer.trackSelectionParameters = localPlayer.trackSelectionParameters.buildUpon()
                         .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
@@ -341,6 +347,7 @@ class NativePlaybackService : MediaSessionService() {
                 }.firstOrNull { (group, index) ->
                     val format = group.getTrackFormat(index)
                     group.isTrackSupported(index) && !format.id.orEmpty().contains("aliflix-external") &&
+                        !isForcedEmbeddedTextFormat(format) &&
                         canonicalSubtitleLanguageCode(format.language.orEmpty()) == language
                 } ?: return
                 embeddedSubtitlesActive = true
@@ -509,8 +516,9 @@ class NativePlaybackService : MediaSessionService() {
             audioChoicePrefs.getString("language:$mediaKey", null)
         }
         val preferredAudio = (companionAudio?.sourceAudioLanguage ?: next.sourceAudioLanguage)
-            .ifBlank { next.startupAudioLanguage }.takeIf { it.isNotBlank() }?.substringBefore('-')
+            .takeIf { it.isNotBlank() }?.substringBefore('-')
             ?: scopedSavedAudio
+            ?: next.startupAudioLanguage.takeIf { it.isNotBlank() }?.substringBefore('-')
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .setPreferredAudioLanguage(preferredAudio)
@@ -523,15 +531,21 @@ class NativePlaybackService : MediaSessionService() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setMinVideoSize(0, 0)
             .build()
-        externalCaptionCues = if (next.offlineDownloadId.isNotBlank() && !next.offlineAutoSubtitles) emptyList()
+        val attachExternalSubtitles = next.subtitlesVtt.isNotBlank() &&
+            (next.offlineDownloadId.isBlank() || next.offlineAutoSubtitles)
+        externalCaptionCues = if (!attachExternalSubtitles) emptyList()
             else parseTimedTextSubtitleCues(next.subtitlesVtt)
         originalCaptionJson = externalCaptionCues.takeIf { it.isNotEmpty() }?.let(::subtitleCuesJson)
         val delay = (application as AliflixApplication).playerSettingsStore.settings.value.subtitleDelaySeconds
         appliedCaptionDelaySeconds = delay
-        val initialVtt = if (externalCaptionCues.isEmpty()) next.subtitlesVtt else correctedMobileVtt(externalCaptionCues, null, delay)
+        val initialVtt = when {
+            !attachExternalSubtitles -> ""
+            externalCaptionCues.isEmpty() -> next.subtitlesVtt
+            else -> correctedMobileVtt(externalCaptionCues, null, delay)
+        }
         val prepared = next.copy(subtitlesVtt = initialVtt)
         request = prepared
-        externalCaptionCues = parseTimedTextSubtitleCues(initialVtt)
+        externalCaptionCues = if (attachExternalSubtitles) parseTimedTextSubtitleCues(initialVtt) else emptyList()
         embeddedSubtitlesActive = false
         embeddedLanguageSample.clear()
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
@@ -539,7 +553,7 @@ class NativePlaybackService : MediaSessionService() {
             .setPreferredTextLanguage(next.subtitleLanguage)
             .setSelectUndeterminedTextLanguage(false)
             // Enable embedded text only after onTracksChanged finds this exact language.
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, next.subtitlesVtt.isBlank()).build()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !attachExternalSubtitles).build()
         // CastStreamRelay is created lazily inside relayConverter() only when a Cast device connects.
         relay = null
         playbackReady = false; playbackFailure = null; hasSelectedAudio = false
@@ -560,7 +574,11 @@ class NativePlaybackService : MediaSessionService() {
         activeHttpFactory = OkHttpDataSource.Factory(okStreaming)
             .setUserAgent(next.userAgent.ifBlank { DIRECT_BROWSER_UA })
             .setTransferListener(NetworkPlaybackProfile.transferListener())
-        val saved = if (next.offlineDownloadId.isNotBlank()) com.aliflix.app.downloads.OfflineDownloads.get(this).manager.downloadIndex.getDownload(next.offlineDownloadId) else null
+        val saved = if (next.offlineDownloadId.isNotBlank()) {
+            val store = com.aliflix.app.downloads.OfflineDownloads.get(this)
+            store.entries.value.firstOrNull { it.id == next.offlineDownloadId }?.download
+                ?: store.manager.downloadIndex.getDownload(next.offlineDownloadId)
+        } else null
         require(next.offlineDownloadId.isBlank() || saved?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED) { "Download unavailable" }
         val artworkUri = selection?.media?.backdropUrl?.let(android.net.Uri::parse)
             ?: next.localThumbnailPath
@@ -570,7 +588,7 @@ class NativePlaybackService : MediaSessionService() {
             .setMimeType(next.mimeType.takeIf { it.isNotBlank() }).setMediaMetadata(MediaMetadata.Builder().setTitle(next.title)
                 .setSubtitle(selection?.episodeTitle)
                 .setArtworkUri(artworkUri).build())
-        if (next.subtitlesVtt.isNotBlank()) {
+        if (attachExternalSubtitles) {
             val file = java.io.File(cacheDir, "native-playback-subtitles.vtt").apply { writeText(initialVtt) }
             val lang = next.subtitleLanguage.ifBlank { "en" }
             itemBuilder.setSubtitleConfigurations(listOf(MediaItem.SubtitleConfiguration.Builder(android.net.Uri.fromFile(file))
@@ -635,7 +653,7 @@ class NativePlaybackService : MediaSessionService() {
     }
 
     private fun applySavedAudioChoice(tracks: androidx.media3.common.Tracks) {
-        if (preferredAudioLabelApplied || companionAudio != null || request?.startupAudioLanguage?.isNotBlank() == true) return
+        if (preferredAudioLabelApplied || companionAudio != null) return
         val savedLabel = selection?.let {
             getSharedPreferences("native-audio-choice", MODE_PRIVATE).getString("label:${it.source.identity.name}:${it.key}", null)
         }
@@ -688,7 +706,10 @@ class NativePlaybackService : MediaSessionService() {
                                 lowQuality = false, validate = {}, onServer = {},
                             )
                         MobilePlaybackProvider.SERIENSTREAM ->
-                            SerienstreamNativeCatalog.resolve(sel, posMs, emptySet(), null, false, {}, {})
+                            SerienstreamNativeCatalog.resolve(
+                                sel, posMs, emptySet(), null, false, {}, {},
+                                audioLanguage = current.sourceAudioLanguage.takeIf { it.isNotBlank() },
+                            )
                         else -> null
                     }
                 }
@@ -1257,6 +1278,16 @@ class NativePlaybackService : MediaSessionService() {
 
         internal var embeddedSubtitlesActive = false
             private set
+        @Volatile
+        internal var embeddedSubtitleRejectedRevision: Long = 0L
+            private set
+        private val FORCED_EMBEDDED_TEXT_PATTERN =
+            Regex("(?i)\\b(forced|foreign[ ._-]*parts?|signs[ ._-]*only|songs[ ._-]*only)\\b")
+
+        private fun isForcedEmbeddedTextFormat(format: androidx.media3.common.Format): Boolean =
+            (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
+                FORCED_EMBEDDED_TEXT_PATTERN.containsMatchIn(format.label.orEmpty()) ||
+                FORCED_EMBEDDED_TEXT_PATTERN.containsMatchIn(format.id.orEmpty())
         internal var playbackReady = false
             private set
         internal var activeRequestId: String? = null

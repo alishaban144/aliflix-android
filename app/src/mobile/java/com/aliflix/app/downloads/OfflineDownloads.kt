@@ -40,6 +40,7 @@ internal data class SavedDownload(
                 sourceSignal = "provider-title",
             )
         },
+    val server: String = "",
 ) {
     val id get() = download.request.id
     val selection get() = nativeSelection(playback.selectionJson)
@@ -167,7 +168,13 @@ internal class OfflineDownloads private constructor(val context: Context) {
                     val json = JSONObject(String(d.request.data, Charsets.UTF_8))
                     val playback = NativePlaybackRequest.fromJson(json.getString("playback"))
                     val cachedRelease = VideoReleaseInfo.fromJson(preferences.getString("release:${d.request.id}", null))
-                    val baseSaved = SavedDownload(d, playback, json.optString("quality"), json.optLong("estimate"))
+                    val baseSaved = SavedDownload(
+                        download = d,
+                        playback = playback,
+                        quality = json.optString("quality"),
+                        estimate = json.optLong("estimate"),
+                        server = json.optString("server"),
+                    )
                     val mergedRelease = VideoReleaseParser.mergeReleaseInfo(baseSaved.releaseInfo, cachedRelease)
                     if (mergedRelease != baseSaved.releaseInfo) baseSaved.copy(releaseInfo = mergedRelease) else baseSaved
                 }.getOrNull()?.let(::add)
@@ -194,7 +201,7 @@ internal class OfflineDownloads private constructor(val context: Context) {
             var anyUpdated = false
             for (saved in candidates) {
                 val probed = runCatching {
-                    VideoReleaseInspector.inspectOfflineDownload(saved, offlineFactory())
+                    VideoReleaseInspector.inspectOfflineDownload(saved, offlinePlaybackFactory(saved.playback))
                 }.getOrNull() ?: continue
                 preferences.edit().putString("release:${saved.id}", probed.toJson()).apply()
                 anyUpdated = true
@@ -217,6 +224,24 @@ internal class OfflineDownloads private constructor(val context: Context) {
 
     fun offlineFactory(): CacheDataSource.Factory = CacheDataSource.Factory().setCache(cache)
         .setUpstreamDataSourceFactory(null).setCacheWriteDataSinkFactory(null)
+
+    fun offlinePlaybackFactory(request: NativePlaybackRequest): DataSource.Factory {
+        val base = offlineFactory()
+        val referer = request.referer.trim()
+        val compat = DataSource.Factory {
+            val hlsCompat = HlsPlaylistCompatDataSource(base.createDataSource())
+            if (needsPunkflixSubtitleSanitizer(request.url, referer)) {
+                PunkflixPlaylistSanitizerDataSource(hlsCompat)
+            } else hlsCompat
+        }
+        if (referer != CineJoyNativeCatalog.REFERER) return compat
+        val fragments = DataSource.Factory {
+            CineJoyFragmentDataSource(compat.createDataSource(), request.url)
+        }
+        return DataSource.Factory {
+            CineJoyAudioPlaylistDataSource(fragments.createDataSource(), request.url, fragments)
+        }
+    }
 
     private fun cacheFactory(request: NativePlaybackRequest): CacheDataSource.Factory = CacheDataSource.Factory().setCache(cache)
         .setUpstreamDataSourceFactory(downloadHttpFactory(request)).setCacheWriteDataSinkFactory {
@@ -359,14 +384,23 @@ internal fun downloadHttpFactory(request: NativePlaybackRequest): DataSource.Fac
         val dataSource = DataSchemeDataSource()
         object : DataSource {
             private var active: DataSource? = null
-            private val listeners = mutableListOf<TransferListener>()
+            private val listeners = linkedSetOf<TransferListener>()
+            private val attachedHttp = linkedSetOf<TransferListener>()
+            private val attachedData = linkedSetOf<TransferListener>()
             override fun addTransferListener(transferListener: TransferListener) {
-                listeners.add(transferListener)
-                active?.addTransferListener(transferListener)
+                if (listeners.add(transferListener)) {
+                    val cur = active
+                    if (cur === httpSource && attachedHttp.add(transferListener)) httpSource.addTransferListener(transferListener)
+                    else if (cur === dataSource && attachedData.add(transferListener)) dataSource.addTransferListener(transferListener)
+                }
             }
             override fun open(dataSpec: DataSpec): Long {
-                val target = if ("data".equals(dataSpec.uri.scheme, ignoreCase = true)) dataSource else httpSource
-                listeners.forEach(target::addTransferListener)
+                val isData = "data".equals(dataSpec.uri.scheme, ignoreCase = true)
+                val target = if (isData) dataSource else httpSource
+                val attached = if (isData) attachedData else attachedHttp
+                listeners.forEach { listener ->
+                    if (attached.add(listener)) target.addTransferListener(listener)
+                }
                 active = target
                 return target.open(dataSpec)
             }

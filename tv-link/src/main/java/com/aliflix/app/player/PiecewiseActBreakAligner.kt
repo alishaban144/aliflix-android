@@ -81,6 +81,14 @@ object PiecewiseActBreakAligner {
             return anchor.weight * if (scaled <= 1.0) scaled * scaled else 2.0 * scaled - 1.0
         }
 
+        val sortedWeights = sorted.map { it.weight.coerceAtLeast(1.0) }.sorted()
+        val medianWeight = sortedWeights[sortedWeights.size / 2]
+        val effectiveSplitPenalty = if (splitPenalty == 16.0) {
+            (splitPenalty * (medianWeight / 15.0).coerceIn(0.45, 2.5))
+        } else {
+            splitPenalty
+        }
+
         // DP: dp[i][k] = min total cost for anchors 0..i ending on offset level k.
         val dp = Array(n) { DoubleArray(m) { Double.POSITIVE_INFINITY } }
         val prev = Array(n) { IntArray(m) { -1 } }
@@ -98,7 +106,7 @@ object PiecewiseActBreakAligner {
             }
             for (k in 0 until m) {
                 val stay = dp[i - 1][k]
-                val switch = bestPrevCost + splitPenalty
+                val switch = bestPrevCost + effectiveSplitPenalty
                 val local = fitCost(sorted[i], levels[k])
                 if (stay <= switch) {
                     dp[i][k] = stay + local

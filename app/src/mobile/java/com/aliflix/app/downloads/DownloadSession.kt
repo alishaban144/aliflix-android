@@ -92,7 +92,7 @@ internal class DownloadSession private constructor(private val activity: Compone
                 android.os.SystemClock.elapsedRealtime() - (discoveryTimestamps[id] ?: 0L) < 600_000)) return
         jobs.remove(jobKey)?.cancel()
         discoveries[id] = DownloadDiscovery(); errors.remove(id)
-        jobs.keys.filter { it.startsWith("discover:${selection.media.key}") && it != jobKey }.toList().forEach { jobs.remove(it)?.cancel() }
+        jobs.keys.filter { it.startsWith("discover:${selection.media.key}:") && it != jobKey }.toList().forEach { jobs.remove(it)?.cancel() }
         jobs[jobKey] = scope.launch(start = CoroutineStart.LAZY) {
             val owner = coroutineContext[Job]
             try {
@@ -116,7 +116,7 @@ internal class DownloadSession private constructor(private val activity: Compone
         val signature = "$route:${selections.map { it.first }}:$retry"
         if (tierSignatures[group] == signature) return
         jobs.remove(group)?.cancel()
-        pending.keys.filter { it.startsWith(selections.first().second.media.key) }.toList().forEach { pending.remove(it) }
+        pending.keys.filter { it.startsWith("${selections.first().second.media.key}:") }.toList().forEach { pending.remove(it) }
         tierSignatures[group] = signature
         val cached = prepared.filter { (key, _) -> key !in errors && validatedTiers[key] == route &&
             android.os.SystemClock.elapsedRealtime() - (timestamps[key] ?: 0L) < 600_000 }.toMutableMap()

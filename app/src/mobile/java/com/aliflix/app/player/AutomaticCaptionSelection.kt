@@ -18,7 +18,7 @@ internal fun rankCompleteSubtitleCandidates(tracks: List<SubtitleTrack>, frameRa
     val hdtvEdition = Regex("(?i)(?:hdtv|pdtv|dsr)")
     val palEdition = Regex("(?i)(?:^|[ ._()\\[\\]-])(?:pal|25r)(?:$|[ ._()\\[\\]-])")
     return tracks.sortedWith(compareByDescending<SubtitleTrack> { it.hashMatched }
-        .thenBy { split.containsMatchIn(it.fileName + " " + it.releaseName) }
+        .thenBy { split.containsMatchIn(it.fileName + " " + it.releaseName) || isForcedOrPartialSubtitleTrack(it) }
         .thenBy { it.hearingImpaired }
         .thenBy { track ->
             val name = track.fileName + " " + track.releaseName
@@ -54,4 +54,4 @@ internal fun automaticCaptionCoversMovie(cues: List<SubtitleCue>, selection: Pla
 internal fun interleaveSubtitleCandidates(primary: List<SubtitleTrack>, secondary: List<SubtitleTrack>): List<SubtitleTrack> =
     (0 until maxOf(primary.size, secondary.size)).flatMap { index ->
         listOfNotNull(primary.getOrNull(index), secondary.getOrNull(index))
-    }.distinctBy { it.downloadToken }
+    }.distinctBy { it.downloadToken.ifBlank { it.id } }

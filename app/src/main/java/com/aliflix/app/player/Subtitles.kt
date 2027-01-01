@@ -74,13 +74,19 @@ class SubtitleRepository(
 ) {
     private val baseUrl = baseUrl.trimEnd('/')
 
-    suspend fun search(selection: PlaybackSelection, preferredLanguage: String? = null,
-        fingerprint: SubtitleVideoFingerprint? = null): Result<List<SubtitleTrack>> = runCatching {
+    suspend fun search(
+        selection: PlaybackSelection,
+        preferredLanguage: String? = null,
+        fingerprint: SubtitleVideoFingerprint? = null,
+        filenameHint: String? = null,
+    ): Result<List<SubtitleTrack>> = runCatching {
         withContext(Dispatchers.IO) {
+            val effectiveFileName = fingerprint?.fileName?.trim()?.takeIf(String::isNotBlank)
+                ?: filenameHint?.trim()?.takeIf(String::isNotBlank)
             val query = buildString {
                 append("$baseUrl/v3/subtitles?type=${selection.media.type.routeName}")
                 append("&tmdbId=${selection.media.id}")
-                if (preferredLanguage != null || fingerprint != null) {
+                if (preferredLanguage != null || fingerprint != null || effectiveFileName != null) {
                     append("&mode=phone")
                 }
                 if (preferredLanguage != null) {
@@ -88,7 +94,9 @@ class SubtitleRepository(
                 }
                 fingerprint?.let {
                     append("&videoHash=${it.hash}&videoSize=${it.size}")
-                    append("&filename=${java.net.URLEncoder.encode(it.fileName, "UTF-8")}")
+                }
+                if (effectiveFileName != null) {
+                    append("&filename=${java.net.URLEncoder.encode(effectiveFileName.take(220), "UTF-8")}")
                 }
                 if (selection.media.type == MediaType.TV) {
                     append("&season=${selection.seasonNumber ?: 1}")
@@ -101,6 +109,7 @@ class SubtitleRepository(
                 throw SubtitleException("Subtitle results did not match this title")
             }
             val tracks = document.optJSONArray("tracks") ?: return@withContext emptyList()
+            val preferredCode = preferredLanguage?.let(::canonicalSubtitleLanguageCode)?.takeIf(String::isNotBlank)
             (0 until tracks.length()).mapNotNull { index ->
                 val item = tracks.optJSONObject(index) ?: return@mapNotNull null
                 val id = item.optString("id").trim()
@@ -119,12 +128,20 @@ class SubtitleRepository(
                     hashMatched = item.optBoolean("hashMatched", false),
                 )
             }.distinctBy(SubtitleTrack::id)
+             // Stable sort: put preferred language (or English) first while preserving Worker's
+             // hashMatched + release-match ranking within each language group.
              .sortedWith(
                  compareBy<SubtitleTrack> { track ->
-                     if (track.languageCode.equals("EN", ignoreCase = true) ||
-                         track.languageName.equals("EN", ignoreCase = true) ||
-                         track.languageName.equals("English", ignoreCase = true)) 0 else 1
-                 }.thenBy { it.languageName }
+                     val code = canonicalSubtitleLanguageCode(track.languageCode)
+                     when {
+                         preferredCode != null && code == preferredCode -> 0
+                         code == "EN" || track.languageName.equals("English", ignoreCase = true) -> 1
+                         else -> 2
+                     }
+                 }.thenBy { track ->
+                     val code = canonicalSubtitleLanguageCode(track.languageCode)
+                     if (preferredCode != null && code == preferredCode) "" else track.languageName
+                 },
              )
         }
     }.onFailure { if (it is CancellationException) throw it }
@@ -227,7 +244,7 @@ internal fun extractSubtitleFromZip(bytes: ByteArray, preferredName: String, sea
     val entries = mutableListOf<Entry>()
     var archiveTotal = 0
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-        repeat(100) {
+        repeat(500) {
             val entry = zip.nextEntry ?: return@use
             val name = entry.name.substringAfterLast('/').substringAfterLast('\\')
             if (!entry.isDirectory && name.substringAfterLast('.', "").lowercase() in SUPPORTED_EXTENSIONS) {
@@ -253,20 +270,28 @@ internal fun extractSubtitleFromZip(bytes: ByteArray, preferredName: String, sea
     if (entries.isEmpty()) throw SubtitleException("The subtitle archive has no supported text file")
     val eligible = if (season != null && episode != null) {
         val pattern = Regex("(?i)(?:s(\\d{1,2})[ ._-]*e(\\d{1,3})|(\\d{1,2})x(\\d{1,3}))")
+        val epOnlyPattern = Regex("(?i)(?:^|[ ._\\-\\[(])(?:ep(?:isode)?[ ._-]?|e)(\\d{1,3})(?:$|[ ._\\-\\])])")
         val identified = entries.map { entry -> entry to pattern.find(entry.name) }
         val exact = identified.filter { (_, match) -> match != null &&
             (match.groupValues[1].ifEmpty { match.groupValues[3] }).toInt() == season &&
             (match.groupValues[2].ifEmpty { match.groupValues[4] }).toInt() == episode }.map { it.first }
         exact.ifEmpty {
-            if (entries.size == 1 && identified.single().second == null) entries
-            else throw SubtitleException("This archive has no exact file for the selected episode")
+            val epOnlyMatches = if (season == 1 && identified.all { it.second == null }) {
+                entries.filter { entry -> epOnlyPattern.find(entry.name)?.groupValues?.get(1)?.toIntOrNull() == episode }
+            } else emptyList()
+            epOnlyMatches.ifEmpty {
+                if (entries.size == 1 && identified.single().second == null) entries
+                else throw SubtitleException("This archive has no exact file for the selected episode")
+            }
         }
     } else entries
     val basename=preferredName.substringAfterLast('/').substringAfterLast('\\')
     eligible.singleOrNull { it.name.equals(basename,ignoreCase=true) }?.let { return it.bytes }
     if(requireExactMember) {
         val forced=Regex("(?i)forced|foreign[ ._-]*parts")
+        val nonForced = eligible.filterNot { forced.containsMatchIn(it.name) }
         if(eligible.size==1 && (!forced.containsMatchIn(eligible.single().name) || forced.containsMatchIn(basename)))return eligible.single().bytes
+        if(!forced.containsMatchIn(basename) && nonForced.size == 1) return nonForced.single().bytes
         throw SubtitleException("This archive has no unambiguous file for the selected subtitle")
     }
     val preferredStem = basename.substringBeforeLast('.').lowercase()

@@ -74,10 +74,33 @@ class WebPlayerController(
 
     private fun rememberNativeStream(candidate: JSONObject?) {
         val url = candidate?.optString("url").orEmpty()
-        if (candidate != null && !PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url) &&
-            shouldReplaceNativeStream(nativeStream, candidate)) {
+        if (candidate == null || PlaybackNavigationPolicy.isIgnoredNonFeatureMediaUrl(url)) return
+        val existing = nativeStream
+        val candidateHint = candidate.optString("releaseHint").trim()
+        val existingHint = existing?.optString("releaseHint").orEmpty().trim()
+        val mergedHint = when {
+            candidateHint.isNotBlank() && VideoReleaseParser.looksInformativeReleaseName(candidateHint) &&
+                (existingHint.isBlank() || candidateHint.length > existingHint.length) -> candidateHint
+            else -> existingHint.ifBlank { candidateHint }
+        }
+        val candidateCaptions = candidate.optJSONArray("captions")
+        val existingCaptions = existing?.optJSONArray("captions")
+        val mergedCaptions = when {
+            candidateCaptions != null && candidateCaptions.length() > (existingCaptions?.length() ?: 0) -> candidateCaptions
+            else -> existingCaptions ?: candidateCaptions
+        }
+        if (shouldReplaceNativeStream(existing, candidate)) {
+            if (mergedHint.isNotBlank()) candidate.put("releaseHint", mergedHint)
+            if (mergedCaptions != null && mergedCaptions.length() > 0) candidate.put("captions", mergedCaptions)
             nativeStream = candidate
             nativeStreamReceivedAt = SystemClock.elapsedRealtime()
+        } else if (existing != null) {
+            if (mergedHint.isNotBlank() && mergedHint != existingHint) {
+                existing.put("releaseHint", mergedHint)
+            }
+            if (mergedCaptions != null && mergedCaptions.length() > (existingCaptions?.length() ?: 0)) {
+                existing.put("captions", mergedCaptions)
+            }
         }
     }
 
@@ -108,10 +131,12 @@ class WebPlayerController(
             rawReferer
         }
         if (selection.source.identity != MobilePlaybackProvider.FLIXER && shouldAwaitHlsMaster(stream, SystemClock.elapsedRealtime() - nativeStreamReceivedAt)) return null
+        val capturedCaptions = stream.optJSONArray("captions")?.takeIf { it.length() > 0 }?.toString().orEmpty()
         return NativePlaybackRequest(url, stream.optString("mimeType", "video/mp4"),
             requestReferer, view.settings.userAgentString,
             CookieManager.getInstance().getCookie(url).orEmpty(),
             selection.media.title, positionMs, true, selectionJson = selection.nativeJson(),
+            sourceSubtitleOptions = capturedCaptions,
             detectedReleaseName = stream.optString("releaseHint").takeIf {
                 VideoReleaseParser.looksInformativeReleaseName(it)
             }.orEmpty())
@@ -1249,11 +1274,15 @@ class WebPlayerController(
                                 ?: activeSelection?.entryUrl.orEmpty()
                             val pathOnly = targetUrl.substringBefore('?').substringBefore('#').lowercase()
                             val isMaster = pathOnly.contains("master") || pathOnly.contains("playlist")
+                            val urlFileHint = runCatching {
+                                java.net.URLDecoder.decode(URI(targetUrl).path?.substringAfterLast('/').orEmpty(), "UTF-8")
+                            }.getOrDefault("").takeIf { VideoReleaseParser.looksInformativeReleaseName(it) }.orEmpty()
                             val candidate = JSONObject()
                                 .put("url", targetUrl)
                                 .put("mimeType", "application/x-mpegURL")
                                 .put("referer", reqReferer)
                                 .put("manifestKind", if (isMaster) "master" else "variant")
+                                .apply { if (urlFileHint.isNotBlank()) put("releaseHint", urlFileHint) }
                             view?.post {
                                 if (nativePreparation) rememberNativeStream(candidate)
                             }

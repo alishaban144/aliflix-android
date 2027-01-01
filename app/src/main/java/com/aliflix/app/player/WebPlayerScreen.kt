@@ -148,7 +148,7 @@ fun WebPlayerScreen(
         ) return@LaunchedEffect
         subtitleSearching = true
         subtitleSearchError = null
-        subtitleRepository.search(selection)
+        subtitleRepository.search(selection, preferredLanguage = preferredSubtitleLanguage.code)
             .onSuccess { subtitleTracks = it }
             .onFailure { subtitleSearchError = it.message ?: "Subtitles are temporarily unavailable" }
         subtitleSearching = false

@@ -48,8 +48,8 @@ export function speechTimingWords(raw: unknown, duration: number): { language: s
     if (!segment || typeof segment !== 'object') return false;
     const s = segment as Record<string, unknown>;
     return typeof s.start === 'number' && typeof s.end === 'number' &&
-      typeof s.no_speech_prob === 'number' && s.no_speech_prob < 0.65 &&
-      typeof s.avg_logprob === 'number' && s.avg_logprob > -1.25;
+      typeof s.no_speech_prob === 'number' && s.no_speech_prob < 0.72 &&
+      typeof s.avg_logprob === 'number' && s.avg_logprob > -1.35;
   });
   const words = value.words.slice(0, 240).flatMap(item => {
     if (!item || typeof item !== 'object') return [];
@@ -105,8 +105,8 @@ async function transcribeViaGroq(
     await upstream.body?.cancel();
     return { ok: false, status: upstream.status, json: null };
   }
-  const raw = await boundedBytes(upstream.body, 65_536);
   try {
+    const raw = await boundedBytes(upstream.body, 262_144);
     return { ok: true, status: 200, json: JSON.parse(new TextDecoder().decode(raw)) };
   } catch {
     return { ok: false, status: 502, json: null };
@@ -165,7 +165,7 @@ async function transcribeViaWorkersAi(
     if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) continue;
     if (start < 0 || end <= start || end > duration + 0.5 || text.length === 0) continue;
     const hasQuality = typeof s.no_speech_prob === 'number' && typeof s.avg_logprob === 'number';
-    if (hasQuality && ((s.no_speech_prob as number) >= 0.65 || (s.avg_logprob as number) <= -1.25)) continue;
+    if (hasQuality && ((s.no_speech_prob as number) >= 0.72 || (s.avg_logprob as number) <= -1.35)) continue;
 
     // If Workers AI returns word timestamps inside a segment, use them directly.
     if (Array.isArray(s.words) && s.words.length > 0) {
@@ -210,27 +210,39 @@ export async function subtitleAudioTiming(request: Request, env: RecommendationE
   const cached = await caches.default.match(cacheKey);
   if (cached) return cached;
 
-  let timing: { language: string; words: { text: string; start: number; end: number }[] } | null = null;
+  let timing: { language: string; words: { text: string; start: number; end: number }[]; interpolated?: boolean } | null = null;
 
   if (env.GROQ_API_KEY) {
     for (const model of ['whisper-large-v3', 'whisper-large-v3-turbo']) {
       const attempt = await transcribeViaGroq(bytes, languageHint, model, env.GROQ_API_KEY);
       if (attempt.ok && attempt.json != null) {
-        timing = speechTimingWords(attempt.json, duration);
-        break;
+        try {
+          timing = speechTimingWords(attempt.json, duration);
+          break;
+        } catch {
+          // Malformed upstream JSON: fall through to turbo / Workers AI instead of failing hard.
+        }
       }
     }
   }
 
   if (!timing && env.AI) {
-    timing = await transcribeViaWorkersAi(bytes, languageHint, env.AI, duration);
+    const aiResult = await transcribeViaWorkersAi(bytes, languageHint, env.AI, duration);
+    if (aiResult) {
+      timing = { ...aiResult, interpolated: true };
+    }
   }
 
   if (!timing) {
     throw new ServiceError('SPEECH_UNAVAILABLE', 'Audio matching is temporarily unavailable', 503, true);
   }
 
-  const response = Response.json(timing, { headers: { 'Cache-Control': 'public, max-age=86400' } });
-  await caches.default.put(cacheKey, response.clone());
+  const cacheMaxAge = timing.words.length > 0 ? 86400 : 0;
+  const response = Response.json(timing, {
+    headers: { 'Cache-Control': cacheMaxAge > 0 ? `public, max-age=${cacheMaxAge}` : 'no-store' },
+  });
+  if (timing.words.length > 0) {
+    await caches.default.put(cacheKey, response.clone());
+  }
   return response;
 }

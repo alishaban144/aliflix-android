@@ -219,9 +219,24 @@ internal class LinkedSiteCatalog(private val activity: ComponentActivity) {
                     expectedDuration = nativeDurationRange(selection),
                     requireAudioLanguage = selection.source.identity == MobilePlaybackProvider.FILMO,
                 )
+                val variantInfo = link.variant.takeIf { it.isNotBlank() }?.let {
+                    VideoReleaseParser.parseReleaseString(
+                        raw = it,
+                        fallbackTitle = selection.media.title,
+                        fallbackYear = selection.media.year.take(4).toIntOrNull(),
+                        season = if (selection.media.type == MediaType.TV) selection.seasonNumber else null,
+                        episode = if (selection.media.type == MediaType.TV) selection.episodeNumber else null,
+                        confidence = ReleaseConfidence.STREAM_DETECTED,
+                        sourceSignal = "site-variant",
+                    )
+                }
+                val mergedRelease = VideoReleaseParser.mergeReleaseInfo(
+                    VideoReleaseInspector.initialFromRequest(selection, request),
+                    variantInfo,
+                )
                 val resolved=request.copy(sourceAudioLanguage=link.language,sourceAudioOptions=JSONArray().apply {
                     links.distinctBy { it.language }.forEach { put(JSONObject().put("language",it.language).put("label",it.audioLabel)) }
-                }.toString())
+                }.toString(), releaseInfoJson = mergedRelease?.toJson() ?: request.releaseInfoJson)
                 link.label to resolved
             } catch(timeout:TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive();throw timeout

@@ -112,4 +112,83 @@ class DownloadDiscoveryTest {
         assertFalse(downloadProviderOrder(PlaybackSelection(Media(218, MediaType.MOVIE, "The Terminator"))).any { it.isAnimeNative })
     }
 
+    @Test fun richDownloadTagLineFormatsAllProvidersWithStandardResolutionAndDeduplicatesCdnMirrors() = runTest {
+        val atlanticSelection = PlaybackSelection(
+            Media(438631, MediaType.MOVIE, "Dune", year = "2021"),
+            source = PlaybackSource(MobilePlaybackProvider.ATLANTIC),
+        )
+        val release = com.aliflix.app.player.VideoReleaseInfo(
+            title = "Dune",
+            year = 2021,
+            resolution = "2160p",
+            sourceType = "WEB",
+            videoCodec = "HEVC",
+            bitDepth = "10bit",
+            dynamicRange = "HDR10",
+            audioCodec = "DD+",
+            audioChannels = "5.1",
+            releaseGroup = "FLUX",
+            confidence = com.aliflix.app.player.ReleaseConfidence.EXACT_SOURCE,
+            rawReleaseName = "Dune.2021.2160p.WEB.HEVC.10bit.HDR10.DDP5.1-FLUX",
+        )
+        val atlanticQuality = DownloadQuality(
+            label = "2160p",
+            height = 2160,
+            bytes = 29_300_000_000L,
+            estimated = true,
+            keys = listOf(StreamKey(0, 0)),
+            audioGroupId = "aud",
+            width = 3840,
+            releaseInfo = release,
+            containerLabel = "HLS",
+        )
+        val atlanticPrepared = PreparedDownload(
+            selection = atlanticSelection,
+            playback = NativePlaybackRequest(
+                url = "https://cdn.totallyacdn.fun/movies/438631/master.m3u8?token=abc",
+                mimeType = "application/x-mpegURL",
+                referer = "https://atlantic.bz/",
+                userAgent = "ua",
+                cookie = "",
+                title = "Dune",
+                positionMs = 0L,
+                playing = false,
+                sourceAudioLanguage = "en",
+            ),
+            qualities = listOf(atlanticQuality),
+            hasOriginalSubtitles = false,
+            server = "Atlantic",
+            audioTracks = listOf(DownloadAudioTrack("English", "en", "aud", 0)),
+        )
+        val duplicateBare = PreparedDownload(
+            selection = atlanticSelection.copy(source = PlaybackSource(MobilePlaybackProvider.ARROWTV)),
+            playback = atlanticPrepared.playback.copy(
+                url = "https://cdn.totallyacdn.fun/movies/438631/master.m3u8?token=xyz",
+            ),
+            qualities = listOf(DownloadQuality("2160p", 2160, 29_300_000_000L, true, listOf(StreamKey(0, 0)))),
+            hasOriginalSubtitles = false,
+            server = "ArrowTV",
+            audioTracks = emptyList(),
+        )
+        val option = DownloadOption(atlanticQuality, atlanticPrepared)
+        assertTrue(option.displayTagLine.contains("Atlantic"))
+        assertTrue(option.displayTagLine.contains("English"))
+        assertTrue(option.displayTagLine.contains("HEVC"))
+        assertTrue(option.displayTagLine.contains("10bit"))
+        assertTrue(option.displayTagLine.contains("HDR10"))
+        assertTrue(option.displayTagLine.contains("DD+ 5.1"))
+        assertTrue(option.displayTagLine.contains("FLUX"))
+        assertEquals("Dune.2021.2160p.WEB.HEVC.10bit.HDR10.DDP5.1-FLUX", option.exactReleaseName)
+
+        // Duplicate CDN URLs across two providers collapse to the richer metadata copy.
+        val deduped = discoverDownloadOptions(listOf(1, 2), attempt = { id ->
+            if (id == 1) duplicateBare else atlanticPrepared
+        })
+        assertEquals(1, deduped.options.size)
+        assertEquals(MobilePlaybackProvider.ATLANTIC, deduped.options.single().source.selection.source.identity)
+        assertEquals(2160, com.aliflix.app.player.VideoReleaseParser.standardResolutionHeight(3840, 1608))
+        assertEquals(1080, com.aliflix.app.player.VideoReleaseParser.standardResolutionHeight(1920, 804))
+        assertEquals(720, com.aliflix.app.player.VideoReleaseParser.standardResolutionHeight(1280, 536))
+    }
+
 }

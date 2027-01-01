@@ -146,3 +146,44 @@ it('falls back to Workers AI @cf/openai/whisper-large-v3-turbo when both Groq mo
   expect(json.words[0].start).toBeCloseTo(0.5, 3);
   expect(json.words[2].end).toBeCloseTo(2.5, 3);
 });
+
+it('handles >65KB Groq JSON, falls back on malformed JSON, and never caches empty words', async () => {
+  vi.spyOn(caches.default, 'match').mockResolvedValue(undefined);
+  const putSpy = vi.spyOn(caches.default, 'put').mockResolvedValue(undefined);
+  const bigPadding = 'x'.repeat(80_000);
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response('not-valid-json{{{', { status: 200 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      language: 'english',
+      padding: bigPadding,
+      words: [{ word: 'Recovered', start: 0.5, end: 1.0 }],
+      segments: [{ start: 0.4, end: 1.2, no_speech_prob: 0.1, avg_logprob: -0.2 }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+  const ok = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=en', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav(),
+    }),
+    { GROQ_API_KEY: 'test' } as any,
+  );
+  expect(ok.status).toBe(200);
+  const okJson = await ok.json() as { words: Array<{ text: string }> };
+  expect(okJson.words.map(w => w.text)).toEqual(['Recovered']);
+  expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+  putSpy.mockClear();
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    language: 'english',
+    words: [],
+    segments: [{ start: 0, end: 4, no_speech_prob: 0.95, avg_logprob: -0.2 }],
+  }));
+  const empty = await subtitleAudioTiming(
+    new Request('https://test/v3/subtitles/audio-timing?language=en', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav(),
+    }),
+    { GROQ_API_KEY: 'test' } as any,
+  );
+  expect(empty.status).toBe(200);
+  expect(empty.headers.get('Cache-Control')).toBe('no-store');
+  expect(putSpy).not.toHaveBeenCalled();
+});

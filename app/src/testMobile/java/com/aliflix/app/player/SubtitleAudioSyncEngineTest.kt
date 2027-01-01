@@ -615,4 +615,55 @@ class SubtitleAudioSyncEngineTest {
             assertEquals(b.endSeconds, a.endSeconds, 1e-6)
         }
     }
+
+    @Test fun acousticPiecewiseRecoveryAlignsCommercialCutsWithoutEmbeddedReferenceAndFuzzyHandlesTranspositionAndCjk() {
+        val cues = filmCues(seed = 1234L, count = 2000)
+        val cutIndex = cues.indexOfFirst { it.startSeconds >= 1800.0 }
+        val cutReference = cues.mapIndexed { idx, cue ->
+            val shift = if (idx < cutIndex) 3.5 else 19.5
+            cue.copy(startSeconds = cue.startSeconds + shift, endSeconds = cue.endSeconds + shift, text = "Ref")
+        }
+        val sparseWindows = renderWindows(
+            cutReference,
+            offset = 0.0,
+            starts = listOf(800.0, 920.0, 1200.0, 2300.0, 2450.0, 2900.0),
+            windowSeconds = 20,
+        )
+        val res = SubtitleAudioSyncEngine.align(
+            SyncRequest(
+                cues = cues,
+                windows = sparseWindows,
+                currentPositionSeconds = 2450.0,
+                mediaDurationSeconds = 4000.0,
+                allowLocalSceneFallback = true,
+                allowAcousticPiecewise = true,
+            ),
+        )
+        assertEquals("Acoustic piecewise failed: $res", SyncStatus.SYNCED, res.status)
+        val corr = requireNotNull(res.correction)
+        assertTrue("Expected >= 2 regions, got ${corr.regions}", corr.regions.size >= 2)
+        assertEquals(3.5, corr.regions.first().offset, 0.35)
+        assertEquals(19.5, corr.regions.last().offset, 0.35)
+
+        // Damerau transposition ("frineds" <-> "friends", "teh" <-> "the") + CJK bigram alignment.
+        val cjkCues = listOf(
+            SubtitleCue(10.0, 13.0, "これはとても大切な秘密の話です"),
+            SubtitleCue(14.0, 17.0, "明日一緒に東京へ行こうと思います"),
+            SubtitleCue(18.0, 21.0, "絶対に忘れてはいけない約束だから"),
+            SubtitleCue(22.0, 25.0, "みんな待っているから急ごう"),
+        )
+        val shiftedWords = listOf(
+            HeardWord("これはとても大切な秘密の話です", 16.2, 19.2),
+            HeardWord("明日一緒に東京へ行こうと思います", 20.2, 23.2),
+            HeardWord("絶対に忘れてはいけない約束だから", 24.2, 27.2),
+        )
+        val cjkMatch = FuzzyTranscriptAligner.alignWordsToCues(
+            cues = cjkCues,
+            clips = listOf(shiftedWords),
+            currentPositionSeconds = 20.0,
+            requireWideClock = false,
+        )
+        assertNotNull("Expected CJK bigram fuzzy alignment to succeed", cjkMatch?.correction)
+        assertEquals(6.2, cjkMatch!!.correction!!.offset, 0.50)
+    }
 }

@@ -466,4 +466,41 @@ describe('SubDL subtitle proxy', () => {
     expect(result.tracks).toHaveLength(1);
     expect(result.tracks[0].releaseName).toContain('WEB-DL');
   });
+
+  it('does not collapse multiple OpenSubtitles tracks with generic labels and ranks filename matches first', async () => {
+    const mergedEnv = {
+      ...env,
+      WYZIE_API_KEY: 'private-wyzie-key',
+      CURSOR_SIGNING_SECRET: 'test-cursor-secret-for-wyzie-aes',
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === 'api.themoviedb.org') return Response.json({ imdb_id: 'tt1160419' });
+      if (url.hostname === 'sub.wyzie.io') {
+        return Response.json([
+          { id: 'w-forced', url: 'https://sub.wyzie.io/c/forced?tok=1', language: 'en', display: 'English', release: 'Dune.2021.1080p.WEB-DL.FLUX.Forced', fileName: 'Dune.2021.1080p.WEB-DL.FLUX.Forced.srt', format: 'srt', source: 'subsource' },
+          { id: 'w-flux', url: 'https://sub.wyzie.io/c/flux?tok=2', language: 'en', display: 'English', release: 'Dune.2021.1080p.WEB-DL.DDP5.1-FLUX', fileName: 'Dune.2021.1080p.WEB-DL.DDP5.1-FLUX.srt', format: 'srt', source: 'subsource' },
+        ]);
+      }
+      if (url.hostname === 'api.subdl.com') return Response.json({ status: true, results: [], subtitles: [] });
+      if (url.hostname === 'opensubtitles-v3.strem.io') {
+        return Response.json({
+          subtitles: [
+            { id: '101', url: 'https://opensubtitles-v3.strem.io/file/101.srt', lang: 'eng' },
+            { id: '102', url: 'https://opensubtitles-v3.strem.io/file/102.srt', lang: 'eng' },
+          ],
+        });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const result = await searchMergedSubtitles(
+      mergedEnv,
+      new URL('https://worker.test/v3/subtitles?mode=phone&type=movie&tmdbId=438631&language=EN&filename=Dune.2021.1080p.WEB-DL.DDP5.1-FLUX.mkv'),
+    );
+    expect(result.tracks.length).toBe(4);
+    expect(result.tracks[0].releaseName).toContain('FLUX');
+    expect(result.tracks[0].releaseName).not.toContain('Forced');
+    expect(result.tracks[result.tracks.length - 1].releaseName).toContain('Forced');
+  });
 });

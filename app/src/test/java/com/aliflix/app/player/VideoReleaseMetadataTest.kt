@@ -142,4 +142,64 @@ class VideoReleaseMetadataTest {
         assertTrue(restored.sanitizedFileName().endsWith(".mp4"))
         assertTrue(restored.sanitizedFileName().contains("PSA"))
     }
+
+    @Test
+    fun mapsWidescreenHlsDimensionsAndParsesMp4AndMpegTsBinaryCodecs() {
+        val widescreenManifest = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x1608,FRAME-RATE=23.976,CODECS="avc1.640028,mp4a.40.2"
+            4k.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x804,CODECS="avc1.640028,mp4a.40.2"
+            hd.m3u8
+        """.trimIndent()
+        val parsed = VideoReleaseParser.parseHlsMasterManifest(widescreenManifest, title = "Dune", year = 2021)!!
+        assertEquals("2160p", parsed.resolution)
+        assertEquals("23.976", parsed.frameRate)
+        assertEquals(360, VideoReleaseParser.standardResolutionHeight(640, 266))
+        assertFalse(VideoReleaseParser.looksInformativeReleaseName("video_1080p"))
+        assertFalse(VideoReleaseParser.looksInformativeReleaseName("stream_720p.m3u8"))
+        assertTrue(VideoReleaseParser.looksInformativeReleaseName("Dune.2021.2160p.WEB-DL.DDP5.1-FLUX"))
+
+        // Synthetic MP4 hvcC (10-bit HEVC) + colr (PQ / HDR10) + dOps (Opus) payload.
+        val mp4Buf = ByteBuffer.allocate(96)
+        mp4Buf.putInt(24)
+        mp4Buf.put("hvcC".toByteArray(Charsets.ISO_8859_1))
+        mp4Buf.put(1) // configurationVersion
+        mp4Buf.put(2) // general_profile_idc = Main10 (2)
+        repeat(18) { mp4Buf.put(0) }
+        mp4Buf.putInt(19)
+        mp4Buf.put("colr".toByteArray(Charsets.ISO_8859_1))
+        mp4Buf.put("nclx".toByteArray(Charsets.ISO_8859_1))
+        mp4Buf.putShort(9) // BT.2020
+        mp4Buf.putShort(16) // PQ (SMPTE ST 2084 -> HDR10)
+        mp4Buf.putShort(9)
+        mp4Buf.put(0)
+        mp4Buf.putInt(12)
+        mp4Buf.put("dOps".toByteArray(Charsets.ISO_8859_1))
+        mp4Buf.putInt(0)
+        val mp4Parsed = VideoReleaseParser.parseBinaryStreamBytes(mp4Buf.array(), title = "Dune")!!
+        assertEquals("HEVC", mp4Parsed.videoCodec)
+        assertEquals("10bit", mp4Parsed.bitDepth)
+        assertEquals("HDR10", mp4Parsed.dynamicRange)
+        assertEquals("Opus", mp4Parsed.audioCodec)
+
+        // Synthetic 2-packet MPEG-TS (0x47 sync bytes) containing PAT (PID 0) + PMT (PID 0x100) with HEVC (0x24) + DD+ (0x87).
+        val ts = ByteArray(188 * 2)
+        ts[0] = 0x47; ts[1] = 0x40; ts[2] = 0x00; ts[3] = 0x10
+        ts[188] = 0x47; ts[189] = 0x41; ts[190] = 0x00; ts[191] = 0x10
+        ts[192] = 0x00 // pointer_field
+        ts[193] = 0x02 // table_id = PMT
+        val sectionLen = 9 + 5 + 5 + 4
+        ts[194] = (0xB0 or ((sectionLen shr 8) and 0x0F)).toByte()
+        ts[195] = (sectionLen and 0xFF).toByte()
+        // program_number(2), version(1), sec(1), last(1), pcr(2), program_info_len(2) -> bytes 196..204
+        ts[203] = 0xF0.toByte(); ts[204] = 0x00
+        // ES 1: HEVC (0x24)
+        ts[205] = 0x24; ts[206] = 0xE1.toByte(); ts[207] = 0x01; ts[208] = 0xF0.toByte(); ts[209] = 0x00
+        // ES 2: E-AC-3 / DD+ (0x87)
+        ts[210] = 0x87.toByte(); ts[211] = 0xE1.toByte(); ts[212] = 0x02; ts[213] = 0xF0.toByte(); ts[214] = 0x00
+        val tsParsed = VideoReleaseParser.parseBinaryStreamBytes(ts, title = "Dune")!!
+        assertEquals("HEVC", tsParsed.videoCodec)
+        assertEquals("DD+", tsParsed.audioCodec)
+    }
 }

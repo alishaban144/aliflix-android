@@ -381,7 +381,8 @@ internal class PlaybackSpeechBuffer(
                             // conversation. Retain bounded, already played context
                             // for recovery; a seek still clears this ring.
                             while (playedPcm.size > 6050) playedPcm.removeFirst()
-                            dialogueFrameObserver?.invoke(dialogueStart, dialogueFrame, generation, boundaryCount, bits[head] == 1.toByte())
+                            val latestBitIdx = (head - 1 + bits.size) % bits.size
+                            dialogueFrameObserver?.invoke(dialogueStart, dialogueFrame, generation, boundaryCount, count > 0 && bits[latestBitIdx] == 1.toByte())
                             dialogueCount = 0
                         }
                     }
@@ -488,7 +489,7 @@ internal class PlaybackSpeechBuffer(
 internal fun downmixSpeechMono(channels: DoubleArray, channelCount: Int): Double = when {
     channelCount <= 0 || channels.isEmpty() -> 0.0
     channelCount == 1 -> channels[0]
-    channelCount <= 4 -> (channels[0] + channels[1]) * 0.5
+    channelCount < 5 -> (channels[0] + channels[1]) * 0.5
     else -> 0.60 * channels[2] + 0.20 * channels[0] + 0.20 * channels[1]
 }
 

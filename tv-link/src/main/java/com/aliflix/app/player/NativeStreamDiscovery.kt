@@ -18,6 +18,8 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
       if (window.__aliflixStreamDiscovery) return;
       window.__aliflixStreamDiscovery = true;
       let master = null, variant = null, variantAt = 0, reportedUrl = '', reportedRank = 0, releaseHint = '';
+      const capturedCaptions = [];
+      const seenCaptionUrls = new Set();
       const startedAt = Date.now();
       const isHls = url => /\.m3u8(?:[?#]|$)/i.test(String(url || ''));
       const isIgnoredMedia = url => {
@@ -33,6 +35,22 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
         if (!clean || clean.length > 260) return;
         if (hasReleaseTags(clean) && (!releaseHint || clean.length > releaseHint.length)) releaseHint = clean;
       };
+      const addCaption = (rawUrl, lang, label) => {
+        try {
+          if (capturedCaptions.length >= 60) return;
+          const resolved = new URL(String(rawUrl || '').trim(), location.href).href;
+          if (!/^https:\/\//i.test(resolved) || seenCaptionUrls.has(resolved)) return;
+          if (/\b(?:thumb|sprite|preview|storyboard|vtt_thumb)/i.test(resolved)) return;
+          const cleanLabel = String(label || lang || '').trim();
+          if (/\b(?:forced|thumbnails?|sprites?)\b/i.test(cleanLabel)) return;
+          seenCaptionUrls.add(resolved);
+          capturedCaptions.push({
+            file: resolved,
+            language: String(lang || cleanLabel || '').trim(),
+            label: cleanLabel || String(lang || '').trim()
+          });
+        } catch (_) {}
+      };
       const inspectDisposition = header => {
         if (!header) return;
         const m = /filename\*?=(?:UTF-8''|utf-8'')?"?([^";\r\n]+)"?/i.exec(String(header));
@@ -45,14 +63,21 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
           pickReleaseHint(document.title);
           const og = document.querySelector('meta[property="og:title"]');
           if (og) pickReleaseHint(og.getAttribute('content'));
+          document.querySelectorAll('track[src]').forEach(t => {
+            const kind = String(t.getAttribute('kind') || 'subtitles').toLowerCase();
+            if (kind === 'subtitles' || kind === 'captions' || !kind) {
+              addCaption(t.getAttribute('src'), t.getAttribute('srclang'), t.getAttribute('label'));
+            }
+          });
         } catch (_) {}
       };
       inspectDocHints();
       const reportStream = (url, mimeType, rank) => {
         const clean = String(url || '');
-        if (!/^https?:\/\//i.test(clean) || isIgnoredMedia(clean) || rank < reportedRank ||
-            (rank === reportedRank && clean === reportedUrl)) return;
+        if (!/^https?:\/\//i.test(clean) || isIgnoredMedia(clean) || rank < reportedRank) return;
         inspectDocHints();
+        const sameStream = rank === reportedRank && clean === reportedUrl;
+        if (sameStream && !releaseHint && capturedCaptions.length === 0) return;
         reportedRank = rank;
         reportedUrl = clean;
         const stream = {
@@ -61,7 +86,8 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
           referer: location.href,
           manifestKind: rank === 3 ? 'master' : rank === 2 ? 'variant' : 'direct',
           variantWaited: rank === 2 && variantAt > 0 && Date.now() - variantAt >= 450,
-          releaseHint: releaseHint || ''
+          releaseHint: releaseHint || '',
+          captions: capturedCaptions.slice(0, 60)
         };
         const bridge = window.AliflixPlaybackProgress;
         if (bridge && typeof bridge.postMessage === 'function') {
@@ -87,11 +113,42 @@ fun nativeStreamDiscoveryScript(reportVariantsImmediately: Boolean = false): Str
         if (typeof text !== 'string' || text.length > 262144) return;
         const trimmed = text.trimStart();
         if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
-        const matches = text.match(/"(?:fileName|filename|releaseName|release_name|file_title|title)"\s*:\s*"([^"\\]{4,220})"/gi);
-        if (!matches) return;
-        for (let i = 0; i < Math.min(matches.length, 6); i++) {
-          const inner = matches[i].replace(/^"[^"]+"\s*:\s*"/, '').replace(/"$/, '');
-          pickReleaseHint(inner);
+        const matches = text.match(/"(?:fileName|filename|releaseName|release_name|file_title|title|name|quality|label)"\s*:\s*"([^"\\]{4,220})"/gi);
+        if (matches) {
+          for (let i = 0; i < Math.min(matches.length, 10); i++) {
+            const inner = matches[i].replace(/^"[^"]+"\s*:\s*"/, '').replace(/"$/, '');
+            pickReleaseHint(inner);
+          }
+        }
+        if (/"(?:subtitles|captions|tracks)"\s*:/i.test(trimmed)) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            const visit = (node, depth) => {
+              if (!node || depth > 4 || capturedCaptions.length >= 60) return;
+              if (Array.isArray(node)) {
+                for (let i = 0; i < Math.min(node.length, 60); i++) visit(node[i], depth + 1);
+                return;
+              }
+              if (typeof node !== 'object') return;
+              const arr = node.subtitles || node.captions || node.tracks;
+              if (Array.isArray(arr)) {
+                for (let i = 0; i < Math.min(arr.length, 60); i++) {
+                  const item = arr[i];
+                  if (!item || typeof item !== 'object') continue;
+                  const kind = String(item.kind || item.type || '').toLowerCase();
+                  if (kind && !/sub|cap|vtt|srt/.test(kind)) continue;
+                  const u = item.file || item.url || item.src;
+                  if (typeof u === 'string' && /\.(?:vtt|srt|ass)(?:[?#]|$)|sub|cap/i.test(u)) {
+                    addCaption(u, item.language || item.lang || item.srclang || item.code, item.label || item.title || item.name);
+                  }
+                }
+              }
+              for (const k of ['data', 'result', 'stream', 'sources', 'media']) {
+                if (node[k]) visit(node[k], depth + 1);
+              }
+            };
+            visit(parsed, 0);
+          } catch (_) {}
         }
       };
       const originalFetch = window.fetch;

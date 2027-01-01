@@ -48,4 +48,36 @@ class MobileSubtitleTextTest {
         assertThrows(SubtitleException::class.java) { decodeMobileSubtitleText(file("ãÇ ÇáĐí ÊYÚáå åäÇ¿ - áÞÏ BÇÏÊ ÑÍÁÉ ÁÇ Êõñóì").toByteArray(), "EN") }
         assertFalse(subtitleLanguageIsPlausible(emptyList(), "EN"))
     }
+
+    @Test fun weightedReleaseMatchingPrioritizesGroupEditionFpsAndDemotesForcedSubtitles() {
+        fun track(id: String, release: String, fps: String? = null) = SubtitleTrack(
+            id, "EN", "English", release, "$release.srt", false, "srt", fps, "tok-$id",
+        )
+        val forced = track("forced", "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX.Forced")
+        val wrongEdition = track("dc", "Dune.2021.Directors.Cut.1080p.BluRay.x264-SPARKS", "25.0")
+        val exactMatch = track("exact", "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX", "23.976")
+        val genericWeb = track("web", "Dune.2021.1080p.WEBRip.x264-YTS", "23.976")
+
+        assertTrue(isForcedOrPartialSubtitleTrack(forced))
+        assertFalse(isForcedOrPartialSubtitleTrack(exactMatch))
+
+        val ranked = mobileSubtitleCandidates(
+            tracks = listOf(forced, wrongEdition, genericWeb, exactMatch),
+            language = "en",
+            season = null,
+            episode = null,
+            releaseHint = "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX",
+            preferredFps = 23.976f,
+        )
+        assertEquals(exactMatch, ranked.first())
+        assertFalse(forced in ranked)
+        assertTrue(
+            subtitleReleaseMatchScore(exactMatch, "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX", 23.976f) >
+                subtitleReleaseMatchScore(wrongEdition, "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX", 23.976f),
+        )
+        assertTrue(
+            subtitleReleaseMatchScore(exactMatch, "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX", 23.976f) >
+                subtitleReleaseMatchScore(forced, "Dune.2021.1080p.WEB-DL.DDP5.1-FLUX", 23.976f) + 400,
+        )
+    }
 }

@@ -16,6 +16,7 @@ interface WyzieTrack {
   release?: string;
   fileName?: string;
   format?: string;
+  fps?: string | number;
   isHearingImpaired?: boolean;
   source?: string;
   ai?: boolean;
@@ -70,23 +71,47 @@ async function unpackToken(encoded: string, key: CryptoKey): Promise<URL | null>
   }
 }
 
+const WYZIE_LANG_3_TO_2: Record<string, string> = {
+  eng: 'en', ara: 'ar', deu: 'de', ger: 'de', spa: 'es', fra: 'fr', fre: 'fr',
+  ita: 'it', por: 'pt', pob: 'pt', tur: 'tr', nld: 'nl', dut: 'nl', pol: 'pl',
+  rus: 'ru', ukr: 'uk', fas: 'fa', per: 'fa', hin: 'hi', ind: 'id', zho: 'zh',
+  chi: 'zh', jpn: 'ja', kor: 'ko', ell: 'el', gre: 'el', swe: 'sv', dan: 'da',
+  nor: 'no', fin: 'fi', ron: 'ro', rum: 'ro', ces: 'cs', cze: 'cs', hun: 'hu',
+  heb: 'he', vie: 'vi', tha: 'th',
+};
+
+function normalizeWyzieLang(raw: string | undefined): { full: string; base: string } | null {
+  if (!raw) return null;
+  const clean = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,4})*$/.test(clean)) return null;
+  const primary = clean.split('-')[0];
+  const base = primary.length === 3 ? (WYZIE_LANG_3_TO_2[primary] ?? '') : primary;
+  if (!/^[a-z]{2}$/.test(base)) return null;
+  const rest = clean.includes('-') ? clean.slice(clean.indexOf('-')) : '';
+  return { full: base + rest, base };
+}
+
 async function asTrack(row: WyzieTrack, requestedLanguage: string, key: CryptoKey): Promise<SubtitleTrackResponse | null> {
-  const language = row.language?.toLowerCase();
+  const normLang = normalizeWyzieLang(row.language);
   const file = row.url && wyzieFile(row.url);
-  if (!file || row.id == null || !language || !/^[a-z]{2}(-[a-z]{2})?$/.test(language) ||
-      (requestedLanguage && language.split('-')[0] !== requestedLanguage) || row.ai ||
+  if (!file || row.id == null || !normLang ||
+      (requestedLanguage && normLang.base !== requestedLanguage) || row.ai ||
       IMAGE_FORMATS.has(row.format?.toLowerCase() ?? '') ||
       row.match?.reasons?.some(reason => EPISODE_MISMATCH.has(reason)) || file.href.length > 630) return null;
   const downloadToken = await packToken(file, key);
   if (downloadToken.length > 900) return null;
+  const fpsVal = row.fps != null && String(row.fps).trim() && String(row.fps).trim() !== '0'
+    ? String(row.fps).trim()
+    : undefined;
   return {
     id: `wyzie:${row.source || 'subs'}:${row.id}`,
-    languageCode: language.toUpperCase(),
-    languageName: row.display || language.toUpperCase(),
-    releaseName: row.release || row.fileName || 'Wyzie subtitle',
+    languageCode: normLang.full.toUpperCase(),
+    languageName: row.display || normLang.base.toUpperCase(),
+    releaseName: row.release || row.fileName || `Wyzie ${row.source || 'subs'} ${row.id}`,
     fileName: row.fileName ? row.fileName.replace(/\.[^.]+$/, '') + '.vtt' : 'subtitle.vtt',
     hearingImpaired: row.isHearingImpaired === true,
     format: 'vtt',
+    ...(fpsVal ? { fps: fpsVal } : {}),
     downloadToken,
     hashMatched: row.match?.reasons?.includes('hash') === true,
   };
@@ -209,7 +234,8 @@ export async function downloadWyzieSubtitle(env: RecommendationEnv, token: strin
   const response = await fetchWyzie(target, false);
   if (!response.ok) throw wyzieError(response.status);
   const bytes = await readWyzieBody(response, 8_388_608);
-  if (!/^WEBVTT(?:[\s\r\n]|$)/.test(new TextDecoder().decode(bytes.subarray(0, 20)))) {
+  const head = new TextDecoder().decode(bytes.subarray(0, 24)).replace(/^\uFEFF/, '');
+  if (!/^WEBVTT(?:[\s\r\n]|$)/.test(head)) {
     throw new ServiceError('WYZIE_INVALID_FILE', 'This subtitle could not be read', 502, false);
   }
   return new Response(bytes, { headers: {

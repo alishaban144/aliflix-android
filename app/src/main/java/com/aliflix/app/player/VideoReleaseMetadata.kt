@@ -255,6 +255,9 @@ internal object VideoReleaseParser {
     private val NON_NAME_HINTS = setOf(
         "watch", "player", "embed", "video", "stream", "index", "master", "playlist", "chunklist", "segment",
     )
+    private val GENERIC_CDN_STEM_REGEX = Regex(
+        "(?i)^(?:video|stream|index|master|playlist|hls|chunklist|media|output|source|segment|manifest|file|movie|episode|ep|track|vid|v|hd|sd|uhd)[ ._\\-]*(?:\\d{3,4}[pi]?|4k|uhd|hd|sd|low|med|high)(?:[ ._\\-]*(?:hls|mp4|ts|m3u8|\\d+(?:\\.\\d+)?(?:gb|mb)))?$",
+    )
 
     fun cleanWrapperNoise(raw: String): String {
         var value = raw.trim()
@@ -274,7 +277,7 @@ internal object VideoReleaseParser {
         val clean = cleanWrapperNoise(raw)
         if (clean.length < 4) return false
         val lower = clean.lowercase(Locale.ROOT)
-        if (lower in NON_NAME_HINTS) return false
+        if (lower in NON_NAME_HINTS || GENERIC_CDN_STEM_REGEX.matches(clean)) return false
         return QUALITY_REGEX.containsMatchIn(clean) ||
             SOURCE_REGEX.containsMatchIn(clean) ||
             GROUP_REGEX.containsMatchIn(clean) ||
@@ -458,8 +461,10 @@ internal object VideoReleaseParser {
             prefScore + (bandwidth / 10_000)
         } ?: return null
 
-        val height = chosen["RESOLUTION"]?.substringAfter('x')?.toIntOrNull() ?: 0
-        val resolution = resolutionFromDimensions(0, height)
+        val resParts = chosen["RESOLUTION"]?.split('x', 'X')
+        val width = resParts?.getOrNull(0)?.trim()?.toIntOrNull() ?: 0
+        val height = resParts?.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
+        val resolution = resolutionFromDimensions(width, height)
         val codecs = chosen["CODECS"].orEmpty()
         val videoRange = chosen["VIDEO-RANGE"].orEmpty().uppercase(Locale.ROOT)
         val fpsRaw = chosen["FRAME-RATE"].orEmpty()
@@ -595,10 +600,59 @@ internal object VideoReleaseParser {
             else if (tool.contains("x265", true)) videoCodec = "x265"
         }
 
-        // 3. Scan MP4 Dolby Vision (dvcC / dvvC) and Atmos JOC (dec3) boxes.
+        // 3. Scan MP4 Dolby Vision (dvcC / dvvC), HEVC (hvcC), AVC (avcC), AV1 (av1C), VP9 (vpcC),
+        // HDR color (colr/mdcv), and audio boxes (dec3/dac3/ddts/mp4a/Opus/fLaC).
         if (indexOfAscii(bytes, "dvcC") >= 0 || indexOfAscii(bytes, "dvvC") >= 0) {
             dynamicRange = "DV"
             bitDepth = "10bit"
+        }
+        val hvccIdx = indexOfAscii(bytes, "hvcC")
+        if (hvccIdx >= 0) {
+            if (videoCodec.isBlank()) videoCodec = "HEVC"
+            // HEVCDecoderConfigurationRecord starts at hvccIdx + 4: byte +1 low 5 bits = general_profile_idc (2 = Main 10).
+            if (hvccIdx + 6 < bytes.size) {
+                val profileIdc = bytes[hvccIdx + 5].toInt() and 0x1F
+                if (profileIdc == 2 || profileIdc == 4) bitDepth = "10bit"
+            }
+            if (bitDepth.isBlank() && hvccIdx + 21 < bytes.size) {
+                val lumaBits = (bytes[hvccIdx + 20].toInt() and 0x03) + 8
+                if (lumaBits >= 10) bitDepth = "${lumaBits}bit"
+            }
+        }
+        val avccIdx = indexOfAscii(bytes, "avcC")
+        if (avccIdx >= 0) {
+            if (videoCodec.isBlank()) videoCodec = "H264"
+            if (avccIdx + 6 < bytes.size && (bytes[avccIdx + 5].toInt() and 0xFF) == 0x6E) {
+                bitDepth = "10bit"
+            }
+        }
+        if (videoCodec.isBlank() && indexOfAscii(bytes, "av1C") >= 0) {
+            videoCodec = "AV1"
+        }
+        if (videoCodec.isBlank() && indexOfAscii(bytes, "vpcC") >= 0) {
+            videoCodec = "VP9"
+        }
+        if (dynamicRange.isBlank()) {
+            val colrIdx = indexOfAscii(bytes, "colr")
+            if (colrIdx >= 0 && colrIdx + 14 < bytes.size &&
+                bytes[colrIdx + 4] == 'n'.code.toByte() && bytes[colrIdx + 5] == 'c'.code.toByte() &&
+                bytes[colrIdx + 6] == 'l'.code.toByte() && bytes[colrIdx + 7] == 'x'.code.toByte()
+            ) {
+                val transfer = ((bytes[colrIdx + 10].toInt() and 0xFF) shl 8) or (bytes[colrIdx + 11].toInt() and 0xFF)
+                when (transfer) {
+                    16 -> {
+                        dynamicRange = "HDR10"
+                        if (bitDepth.isBlank()) bitDepth = "10bit"
+                    }
+                    18 -> {
+                        dynamicRange = "HLG"
+                        if (bitDepth.isBlank()) bitDepth = "10bit"
+                    }
+                }
+            } else if (indexOfAscii(bytes, "mdcv") >= 0) {
+                dynamicRange = "HDR10"
+                if (bitDepth.isBlank()) bitDepth = "10bit"
+            }
         }
         val dec3Idx = indexOfAscii(bytes, "dec3")
         if (dec3Idx >= 0) {
@@ -612,6 +666,21 @@ internal object VideoReleaseParser {
             audioCodec = "DD"
         } else if (indexOfAscii(bytes, "ddts") >= 0) {
             audioCodec = "DTS"
+        } else if (indexOfAscii(bytes, "dOps") >= 0 || indexOfAscii(bytes, "OpusHead") >= 0) {
+            audioCodec = "Opus"
+        } else if (indexOfAscii(bytes, "dfLa") >= 0 || indexOfAscii(bytes, "fLaC") >= 0) {
+            audioCodec = "FLAC"
+        } else if (indexOfAscii(bytes, "mp4a") >= 0) {
+            audioCodec = "AAC"
+        }
+
+        // 3b. Scan MPEG-TS PMT (188-byte sync 0x47 packets) when container is MPEG-TS.
+        if ((videoCodec.isBlank() || audioCodec.isBlank()) && bytes.size >= 376 &&
+            bytes[0] == 0x47.toByte() && bytes[188] == 0x47.toByte()
+        ) {
+            val (tsVideo, tsAudio) = scanMpegTsPmtCodecs(bytes)
+            if (videoCodec.isBlank() && tsVideo.isNotBlank()) videoCodec = tsVideo
+            if (audioCodec.isBlank() && tsAudio.isNotBlank()) audioCodec = tsAudio
         }
 
         // 4. Check MKV EBML SegmentInfo Title element (0x7BA9) if EBML magic header matches.
@@ -672,13 +741,24 @@ internal object VideoReleaseParser {
         }
     }
 
-    fun resolutionFromDimensions(width: Int, height: Int): String = when {
-        height >= 2000 || width >= 3600 -> "2160p"
-        height >= 1350 || width >= 2450 -> "1440p"
-        height >= 960 || width >= 1750 -> "1080p"
-        height >= 640 || width >= 1180 -> "720p"
-        height >= 430 -> "480p"
-        height > 0 -> "${height}p"
+    fun standardResolutionHeight(width: Int, height: Int): Int = when {
+        height >= 2000 || width >= 3600 -> 2160
+        height >= 1350 || width >= 2450 -> 1440
+        height >= 960 || width >= 1750 -> 1080
+        height >= 640 || width >= 1180 -> 720
+        height >= 430 || width >= 800 -> 480
+        height >= 320 || width >= 600 -> 360
+        height > 0 -> height
+        else -> 0
+    }
+
+    fun resolutionFromDimensions(width: Int, height: Int): String = when (val std = standardResolutionHeight(width, height)) {
+        2160 -> "2160p"
+        1440 -> "1440p"
+        1080 -> "1080p"
+        720 -> "720p"
+        480 -> "480p"
+        in 1..Int.MAX_VALUE -> "${std}p"
         else -> ""
     }
 
@@ -813,6 +893,50 @@ internal object VideoReleaseParser {
             }
         }
         return null
+    }
+
+    private fun scanMpegTsPmtCodecs(bytes: ByteArray): Pair<String, String> {
+        var video = ""
+        var audio = ""
+        val maxPackets = minOf(bytes.size / 188, 128)
+        for (pkt in 0 until maxPackets) {
+            val base = pkt * 188
+            if (bytes[base] != 0x47.toByte()) continue
+            val pusi = (bytes[base + 1].toInt() and 0x40) != 0
+            if (!pusi) continue
+            val afc = (bytes[base + 3].toInt() shr 4) and 0x03
+            if (afc == 0 || afc == 2) continue
+            var pos = base + 4
+            if (afc == 3) {
+                val adaptLen = bytes[pos].toInt() and 0xFF
+                pos += 1 + adaptLen
+            }
+            if (pos >= base + 184) continue
+            val pointer = bytes[pos].toInt() and 0xFF
+            pos += 1 + pointer
+            if (pos + 12 >= base + 188) continue
+            val tableId = bytes[pos].toInt() and 0xFF
+            if (tableId != 0x02) continue // PMT table_id == 0x02
+            val sectionLen = ((bytes[pos + 1].toInt() and 0x0F) shl 8) or (bytes[pos + 2].toInt() and 0xFF)
+            val sectionEnd = minOf(base + 188, pos + 3 + sectionLen - 4)
+            val progInfoLen = ((bytes[pos + 10].toInt() and 0x0F) shl 8) or (bytes[pos + 11].toInt() and 0xFF)
+            var cursor = pos + 12 + progInfoLen
+            while (cursor + 5 <= sectionEnd) {
+                val streamType = bytes[cursor].toInt() and 0xFF
+                val esInfoLen = ((bytes[cursor + 3].toInt() and 0x0F) shl 8) or (bytes[cursor + 4].toInt() and 0xFF)
+                when (streamType) {
+                    0x1B -> if (video.isBlank()) video = "H264"
+                    0x24 -> if (video.isBlank()) video = "HEVC"
+                    0x0F, 0x11 -> if (audio.isBlank()) audio = "AAC"
+                    0x81 -> if (audio.isBlank()) audio = "DD"
+                    0x87 -> if (audio.isBlank()) audio = "DD+"
+                    0x82, 0x85, 0x86 -> if (audio.isBlank()) audio = "DTS"
+                }
+                cursor += 5 + esInfoLen
+            }
+            if (video.isNotBlank() && audio.isNotBlank()) break
+        }
+        return video to audio
     }
 
     private fun extractEbmlTitle(bytes: ByteArray): String? {

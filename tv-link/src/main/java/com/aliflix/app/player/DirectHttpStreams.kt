@@ -96,6 +96,15 @@ data class DirectStreamResult(
     val audioLanguages: List<String> = emptyList(),
     val subtitles: List<DirectSubtitleTrack> = emptyList(),
     val durationMs: Long = 0L,
+    val videoResolution: String = "",
+    val videoCodec: String = "",
+    val hdr: String = "",
+    val container: String = "",
+    val audioCodec: String = "",
+    val audioChannels: String = "",
+    val audioTitle: String = "",
+    val videoBitrateKbps: Int = 0,
+    val releaseTitle: String = "",
 )
 
 fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamResult? {
@@ -111,14 +120,18 @@ fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamR
     } else {
         "video/mp4"
     }
-    val audioArr = root.optJSONArray("audio")
-    val langs = if (audioArr != null) {
-        (0 until audioArr.length()).mapNotNull { i ->
-            audioArr.optJSONObject(i)?.optString("language")?.trim()?.lowercase(Locale.ROOT)
-                ?.takeIf { it.isNotBlank() }
-        }
-    } else emptyList()
     val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)
+    val audioArr = root.optJSONArray("audio")
+    val audioEntries = if (audioArr != null) {
+        (0 until audioArr.length()).mapNotNull { i -> audioArr.optJSONObject(i) }
+    } else emptyList()
+    val langs = audioEntries.mapNotNull { obj ->
+        obj.optString("language").trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() }
+    }
+    val primaryAudio = audioEntries.firstOrNull { obj ->
+        val l = obj.optString("language").trim().lowercase(Locale.ROOT)
+        normOrig.isNotBlank() && normOrig != "und" && languageMatches(l, normOrig)
+    } ?: audioEntries.firstOrNull()
     val hasExplicit = langs.any { it != "und" }
     val matchesOriginal = when {
         normOrig.isBlank() || normOrig == "und" -> true
@@ -142,6 +155,23 @@ fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamR
             DirectSubtitleTrack(subUrl, rawLang, title, hi)
         }.distinctBy { it.url }
     } else emptyList()
+    val qualityObj = root.optJSONObject("quality")
+    val videoResolution = qualityObj?.optString("resolution").orEmpty().trim()
+    val videoCodec = qualityObj?.optString("video_codec").orEmpty().trim()
+    val hdr = qualityObj?.optString("hdr").orEmpty().trim()
+        .takeUnless { it.equals("sdr", true) || it.equals("none", true) || it.equals("false", true) }.orEmpty()
+    val videoBitrateKbps = qualityObj?.optInt("video_bitrate_kbps", 0)?.coerceAtLeast(0) ?: 0
+    val container = root.optString("container").trim()
+    val audioCodec = primaryAudio?.optString("codec").orEmpty().trim()
+    val audioChannels = primaryAudio?.optString("channels").orEmpty().trim()
+    val audioTitle = primaryAudio?.optString("title").orEmpty().trim()
+    val releaseTitle = listOf(
+        root.optString("release_name"),
+        root.optString("releaseName"),
+        root.optString("filename"),
+        root.optString("file_name"),
+        streamObj.optString("filename"),
+    ).map(String::trim).firstOrNull { it.isNotBlank() }.orEmpty()
     return DirectStreamResult(
         url = url,
         mimeType = mimeType,
@@ -151,6 +181,15 @@ fun parsePunkflixJson(jsonText: String, originalLanguage: String): DirectStreamR
         audioLanguages = langs,
         subtitles = subtitles,
         durationMs = root.optLong("duration_ms", 0L).coerceAtLeast(0L),
+        videoResolution = videoResolution,
+        videoCodec = videoCodec,
+        hdr = hdr,
+        container = container,
+        audioCodec = audioCodec,
+        audioChannels = audioChannels,
+        audioTitle = audioTitle,
+        videoBitrateKbps = videoBitrateKbps,
+        releaseTitle = releaseTitle,
     )
 }
 
@@ -183,6 +222,17 @@ fun hasVixSrcAudioTracks(playlist: String): Boolean =
         val clean = it.trimStart()
         clean.startsWith("#EXT-X-MEDIA:", ignoreCase = true) && clean.contains("TYPE=AUDIO", ignoreCase = true)
     }
+
+fun extractHlsAudioLanguages(playlist: String): List<String> =
+    playlist.lineSequence()
+        .map(String::trimStart)
+        .filter { it.startsWith("#EXT-X-MEDIA:", ignoreCase = true) && it.contains("TYPE=AUDIO", ignoreCase = true) }
+        .mapNotNull { line ->
+            hlsLanguageAttrRegex.find(line)?.groupValues?.getOrNull(1)?.trim()?.lowercase(Locale.ROOT)
+                ?.takeIf { it.isNotBlank() && it != "und" }
+        }
+        .distinct()
+        .toList()
 
 fun rewriteVixSrcMasterAudio(playlist: String, originalLanguage: String): Pair<String, Boolean> {
     val normOrig = originalLanguage.trim().lowercase(Locale.ROOT)

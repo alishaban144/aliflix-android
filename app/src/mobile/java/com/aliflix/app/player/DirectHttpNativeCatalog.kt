@@ -119,6 +119,19 @@ internal object VixSrcNativeCatalog {
             bytes = rewritten.toByteArray(Charsets.UTF_8),
             contentType = "application/vnd.apple.mpegurl",
         )
+        val audioLangs = extractHlsAudioLanguages(rewritten)
+        val resolvedAudioLang = when {
+            matchesOriginal && hasSeparateAudio -> originalLang
+            !hasSeparateAudio -> "it"
+            else -> audioLangs.firstOrNull().orEmpty()
+        }
+        val hlsRelease = VideoReleaseParser.parseHlsMasterManifest(
+            manifest = rewritten,
+            title = media.title,
+            year = media.year.take(4).toIntOrNull(),
+            season = if (media.type == MediaType.TV) selection.seasonNumber else null,
+            episode = if (media.type == MediaType.TV) selection.episodeNumber else null,
+        )
         NativePlaybackRequest(
             url = masterUrl,
             mimeType = "application/x-mpegURL",
@@ -129,7 +142,8 @@ internal object VixSrcNativeCatalog {
             positionMs = positionMs,
             playing = true,
             selectionJson = selection.nativeJson(),
-            sourceAudioLanguage = if (matchesOriginal && hasSeparateAudio) originalLang else "",
+            sourceAudioLanguage = resolvedAudioLang,
+            releaseInfoJson = hlsRelease?.toJson().orEmpty(),
         )
     }
 }
@@ -176,8 +190,10 @@ internal object PunkflixNativeCatalog {
                 }
             }
         }.toString()
-        val sourceLang = hit.audioLanguages.firstOrNull { languageMatches(it, media.originalLanguage) }
+        val sourceLang = (hit.audioLanguages.firstOrNull { languageMatches(it, media.originalLanguage) }
+            ?: hit.audioLanguages.firstOrNull { it != "und" })
             ?.let(::normalizedAudioLanguage).orEmpty()
+        val releaseInfo = buildPunkflixReleaseInfo(selection, hit)
         NativePlaybackRequest(
             url = hit.url,
             mimeType = hit.mimeType,
@@ -190,6 +206,94 @@ internal object PunkflixNativeCatalog {
             selectionJson = selection.nativeJson(),
             sourceSubtitleOptions = captionsJson,
             sourceAudioLanguage = sourceLang,
+            detectedReleaseName = hit.releaseTitle.takeIf { VideoReleaseParser.looksInformativeReleaseName(it) }.orEmpty(),
+            releaseInfoJson = releaseInfo?.toJson().orEmpty(),
         )
+    }
+
+    private fun buildPunkflixReleaseInfo(
+        selection: PlaybackSelection,
+        hit: DirectStreamResult,
+    ): VideoReleaseInfo? {
+        val media = selection.media
+        val year = media.year.take(4).toIntOrNull()
+        val season = if (media.type == MediaType.TV) selection.seasonNumber else null
+        val episode = if (media.type == MediaType.TV) selection.episodeNumber else null
+        val parsedRelease = hit.releaseTitle.takeIf { VideoReleaseParser.looksInformativeReleaseName(it) }?.let {
+            VideoReleaseParser.parseReleaseString(
+                raw = it,
+                fallbackTitle = media.title,
+                fallbackYear = year,
+                season = season,
+                episode = episode,
+                confidence = ReleaseConfidence.EXACT_SOURCE,
+                sourceSignal = "punkflix-release",
+            )
+        }
+        val parsedAudioTitle = hit.audioTitle.takeIf { it.isNotBlank() }?.let {
+            VideoReleaseParser.parseReleaseString(
+                raw = it,
+                fallbackTitle = media.title,
+                fallbackYear = year,
+                season = season,
+                episode = episode,
+                confidence = ReleaseConfidence.STREAM_DETECTED,
+                sourceSignal = "punkflix-audio-title",
+            )
+        }
+        val normalizedVideoCodec = when {
+            hit.videoCodec.contains("hevc", true) || hit.videoCodec.contains("265", true) -> "HEVC"
+            hit.videoCodec.contains("av1", true) -> "AV1"
+            hit.videoCodec.contains("vp9", true) -> "VP9"
+            hit.videoCodec.contains("264", true) || hit.videoCodec.contains("avc", true) -> "H264"
+            else -> hit.videoCodec
+        }
+        val normalizedHdr = when {
+            hit.hdr.contains("vision", true) || hit.hdr.equals("dv", true) || hit.hdr.equals("dovi", true) -> "DV"
+            hit.hdr.contains("10+", true) -> "HDR10+"
+            hit.hdr.contains("hdr10", true) -> "HDR10"
+            hit.hdr.contains("hlg", true) -> "HLG"
+            hit.hdr.contains("hdr", true) -> "HDR"
+            else -> ""
+        }
+        val normalizedAudioCodec = when {
+            hit.audioCodec.contains("truehd", true) -> "TrueHD"
+            hit.audioCodec.contains("dts", true) -> if (hit.audioTitle.contains("master", true) || hit.audioCodec.contains("ma", true)) "DTS-HD.MA" else "DTS"
+            hit.audioCodec.contains("eac3", true) || hit.audioCodec.contains("ec-3", true) || hit.audioCodec.contains("ddp", true) -> "DD+"
+            hit.audioCodec.contains("ac3", true) || hit.audioCodec.contains("ac-3", true) -> "DD"
+            hit.audioCodec.contains("aac", true) -> "AAC"
+            hit.audioCodec.contains("opus", true) -> "Opus"
+            hit.audioCodec.contains("flac", true) -> "FLAC"
+            else -> parsedAudioTitle?.audioCodec.orEmpty()
+        }
+        val normalizedChannels = when {
+            hit.audioChannels.contains("7.1") || hit.audioChannels == "8" -> "7.1"
+            hit.audioChannels.contains("5.1") || hit.audioChannels == "6" -> "5.1"
+            hit.audioChannels.contains("2.0") || hit.audioChannels == "2" -> "2.0"
+            else -> parsedAudioTitle?.audioChannels.orEmpty()
+        }
+        val normalizedRes = when (hit.videoResolution.uppercase(java.util.Locale.ROOT)) {
+            "4K", "UHD" -> "2160p"
+            else -> hit.videoResolution.lowercase(java.util.Locale.ROOT)
+        }
+        val atmos = if (hit.audioTitle.contains("atmos", true) || hit.audioCodec.contains("atmos", true)) "Atmos" else parsedAudioTitle?.audioObjectTag.orEmpty()
+        val structured = VideoReleaseInfo(
+            title = media.title,
+            year = year,
+            season = season,
+            episode = episode,
+            resolution = normalizedRes,
+            bitDepth = if (normalizedHdr.isNotBlank()) "10bit" else "",
+            dynamicRange = normalizedHdr,
+            sourceType = parsedAudioTitle?.sourceType?.takeIf { it.isNotBlank() } ?: if (normalizedRes.isNotBlank()) "WEB" else "",
+            edition = parsedAudioTitle?.edition.orEmpty(),
+            audioCodec = normalizedAudioCodec,
+            audioChannels = normalizedChannels,
+            audioObjectTag = atmos,
+            videoCodec = normalizedVideoCodec,
+            confidence = ReleaseConfidence.STREAM_DETECTED,
+            sourceSignal = "punkflix-json",
+        ).takeIf { it.hasTechnicalSignals() }
+        return VideoReleaseParser.mergeReleaseInfo(parsedRelease, VideoReleaseParser.mergeReleaseInfo(parsedAudioTitle, structured))
     }
 }

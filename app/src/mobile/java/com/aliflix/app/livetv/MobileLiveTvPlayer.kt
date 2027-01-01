@@ -210,6 +210,7 @@ internal fun MobileLiveTvPlayer(
         ) {
             if (useYoutube && channel.primaryYoutubeUrl != null) {
                 val ytUrl = channel.primaryYoutubeUrl!!
+                val webViewDestroyed = remember(ytUrl) { java.util.concurrent.atomic.AtomicBoolean(false) }
                 AndroidView(
                     factory = { ctx ->
                         WebView(ctx).apply {
@@ -226,10 +227,14 @@ internal fun MobileLiveTvPlayer(
                                 }
                                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                                     view.post {
-                                        (view.parent as? ViewGroup)?.removeView(view)
-                                        view.stopLoading()
-                                        view.webChromeClient = null
-                                        view.destroy()
+                                        if (webViewDestroyed.compareAndSet(false, true)) {
+                                            runCatching {
+                                                (view.parent as? ViewGroup)?.removeView(view)
+                                                view.stopLoading()
+                                                view.webChromeClient = null
+                                                view.destroy()
+                                            }
+                                        }
                                         failed = true
                                     }
                                     return true
@@ -239,16 +244,20 @@ internal fun MobileLiveTvPlayer(
                         }
                     },
                     update = { wv ->
-                        if (wv.tag != ytUrl) {
+                        if (!webViewDestroyed.get() && wv.tag != ytUrl) {
                             wv.tag = ytUrl
                             wv.loadDataWithBaseURL("https://www.youtube-nocookie.com", youtubeEmbedHtml(ytUrl), "text/html", "UTF-8", null)
                         }
                     },
                     onRelease = { wv ->
-                        wv.stopLoading()
-                        wv.loadUrl("about:blank")
-                        wv.webChromeClient = null
-                        wv.destroy()
+                        if (webViewDestroyed.compareAndSet(false, true)) {
+                            runCatching {
+                                wv.stopLoading()
+                                wv.loadUrl("about:blank")
+                                wv.webChromeClient = null
+                                wv.destroy()
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxSize(),
                 )

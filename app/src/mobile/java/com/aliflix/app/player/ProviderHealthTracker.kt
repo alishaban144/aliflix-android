@@ -127,9 +127,21 @@ internal class ProviderHealthStore(
         loaded = false
         records.clear()
         ensureLoaded()
-        existing.forEach { (k, v) ->
-            records[k] = v
-            newStorage.save(k, encode(v))
+        existing.forEach { (k, mem) ->
+            val disk = records[k]
+            val merged = if (disk == null) mem else ProviderHealthSnapshot(
+                ewmaMs = when {
+                    mem.ewmaMs > 0L && disk.ewmaMs > 0L -> (disk.ewmaMs * 65L + mem.ewmaMs * 35L) / 100L
+                    mem.ewmaMs > 0L -> mem.ewmaMs
+                    else -> disk.ewmaMs
+                },
+                successes = disk.successes + mem.successes,
+                consecutiveFailures = if (mem.lastSuccessAtMs >= disk.lastSuccessAtMs) mem.consecutiveFailures else disk.consecutiveFailures,
+                cooldownUntilMs = maxOf(disk.cooldownUntilMs, mem.cooldownUntilMs),
+                lastSuccessAtMs = maxOf(disk.lastSuccessAtMs, mem.lastSuccessAtMs),
+            )
+            records[k] = merged
+            newStorage.save(k, encode(merged))
         }
     }
 
@@ -191,6 +203,9 @@ internal class ProviderHealthStore(
         val now = nowMs()
         if (server.isNotBlank()) {
             updateKey(key(provider, server)) { old -> nextFailureState(old, now) }
+            if (provider in SINGLE_ROUTE_PROVIDERS || server.equals(provider.displayName, ignoreCase = true)) {
+                updateKey(key(provider, "")) { old -> nextFailureState(old, now) }
+            }
         } else {
             updateKey(key(provider, "")) { old -> nextFailureState(old, now) }
         }

@@ -496,24 +496,48 @@ internal class TvDirectCatalogs(http: OkHttpClient) {
             null to fallback
         }
 
-    suspend fun resolveMiruroEmbed(media: TvMedia, episode: Int): TvProviderCandidate? = withContext(Dispatchers.IO) {
+    suspend fun resolveMiruroEmbed(media: TvMedia, season: Int = 1, episode: Int): TvProviderCandidate? = withContext(Dispatchers.IO) {
         if (!media.isJapaneseAnimeTv()) return@withContext null
         val entries = loadMiruroSitemap()
         if (entries.isEmpty()) return@withContext null
         val targetNorm = normalizeCatalogueTitle(media.title)
+        val cleanSeason = season.coerceAtLeast(1)
+        val ordinal = when (cleanSeason) {
+            2 -> "2nd"
+            3 -> "3rd"
+            else -> "${cleanSeason}th"
+        }
+        val seasonMatchRegex = Regex("(?i)(?:^|[^a-z0-9])(?:season[-\\s]?$cleanSeason|${ordinal}[-\\s]?season|s$cleanSeason|part[-\\s]?$cleanSeason)(?:[^a-z0-9]|$)")
+        val otherSeasonRegex = Regex("(?i)(?:^|[^a-z0-9])(?:season[-\\s]?[2-9]|(?:2nd|3rd|[4-9]th)[-\\s]?season|part[-\\s]?[2-9]|ova|movie)(?:[^a-z0-9]|$)")
         val candidates = entries.filter { (_, slug) ->
             val sn = normalizeCatalogueTitle(slug.replace('-', ' '))
             sn == targetNorm || (targetNorm.length >= 4 && (sn.contains(targetNorm) || targetNorm.contains(sn)))
-        }.take(6)
+        }.sortedBy { (_, slug) ->
+            val raw = slug.replace('-', ' ')
+            when {
+                cleanSeason > 1 && seasonMatchRegex.containsMatchIn(raw) -> 0
+                cleanSeason == 1 && !otherSeasonRegex.containsMatchIn(raw) -> 0
+                cleanSeason == 1 -> 2
+                else -> 1
+            }
+        }.take(8)
         for ((id, slug) in candidates) {
             currentCoroutineContext().ensureActive()
+            val rawSlug = slug.replace('-', ' ')
+            if (cleanSeason > 1 && !seasonMatchRegex.containsMatchIn(rawSlug) && candidates.any { seasonMatchRegex.containsMatchIn(it.second.replace('-', ' ')) }) {
+                continue
+            }
             val infoHtml = attemptOrNull {
                 sessionHttp.fetch(getReq("$MIRURO_BASE/info/$id/$slug", "$MIRURO_BASE/")).toString(Charsets.UTF_8)
             } ?: continue
             val normTitle = normalizeCatalogueTitle(media.title)
             val h1 = Jsoup.parse(infoHtml).selectFirst("h1")?.text().orEmpty()
-            if (normalizeCatalogueTitle(h1) != normTitle && !infoHtml.contains(media.title, ignoreCase = true)) continue
-            if (media.year.length == 4 && media.year !in infoHtml) continue
+            val normH1 = normalizeCatalogueTitle(h1)
+            val titleOk = normH1 == normTitle ||
+                (normTitle.length >= 4 && normH1.contains(normTitle)) ||
+                infoHtml.contains(media.title, ignoreCase = true)
+            if (!titleOk) continue
+            if (cleanSeason == 1 && media.year.length == 4 && media.year !in infoHtml) continue
             val watchUrl = "$MIRURO_BASE/watch/$id/$slug?ep=${episode.coerceAtLeast(1)}"
             return@withContext TvProviderCandidate("Miruro", watchUrl, "$MIRURO_BASE/")
         }

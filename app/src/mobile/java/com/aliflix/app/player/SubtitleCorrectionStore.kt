@@ -134,7 +134,7 @@ internal class SubtitleCorrectionStore(context: Context) {
         val array = json.optJSONArray("regions") ?: JSONArray()
         val regions = (0 until array.length()).map { i -> array.getJSONArray(i).let { TimingRegion(it.getInt(0), it.getDouble(1)) } }
         if (json.optInt("schema") != SUBTITLE_CORRECTION_SCHEMA || !offset.isFinite() || offset !in -600.0..600.0 || rate !in .9..1.1 || score !in .46..1.00001 ||
-            regions.size > 8 || regions.any { it.firstCue < 0 || !it.offset.isFinite() || it.offset !in -600.0..600.0 } ||
+            regions.size > 24 || regions.any { it.firstCue < 0 || !it.offset.isFinite() || it.offset !in -600.0..600.0 } ||
             regions.zipWithNext().any { it.first.firstCue >= it.second.firstCue }) null
         else AudioSubtitleCorrection(offset, rate, score, regions, json.optString("model", "offset"))
     }.getOrNull()
